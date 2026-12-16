@@ -31,10 +31,11 @@ object StatusText {
         ServicePhase.IDLE -> "중지됨"
     }
 
-    /** 화면의 릴레이 설정 줄. 예: `릴레이: 설정됨 · https://relay.example.workers.dev` */
+    /** 화면의 릴레이 설정 줄. 예: `릴레이: 설정됨 · https://relay.example.workers.dev · 대기 중` */
     fun relayLine(snapshot: RemoteSnapshot): String {
         val configured = snapshot.relayUrl.isNotBlank() && snapshot.relayConfigured
         if (!configured) return "릴레이: 미설정"
-        return "릴레이: 설정됨 · ${snapshot.relayUrl}"
+        val base = "릴레이: 설정됨 · ${snapshot.relayUrl}"
+        return if (snapshot.relayNote.isBlank()) base else "$base · ${snapshot.relayNote}"
     }
 }
