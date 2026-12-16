@@ -20,7 +20,7 @@
 ```
 
 - **인바운드 포트 개방 없음**: 앱이 3초마다 Worker에 폴링하고 명령을 가져가는 구조라 NAT·통신사 망 뒤에서도 그대로 동작합니다. Termux·터널 설치가 필요 없습니다.
-- **Foreground Service(`dataSync`) + `PARTIAL_WAKE_LOCK`**: 화면이 꺼지거나 다른 앱이 앞에 있어도 재생과 폴링이 끊기지 않습니다.
+- **Foreground Service(`dataSync`) + `PARTIAL_WAKE_LOCK`**: 화면이 꺼지거나 다른 앱이 앞에 있어도 재생과 폴링이 끊기지 않습니다. Android 15의 하루 6시간 제한(`onTimeout`)에서는 스스로 정리해 멈추고, 다시 시작하면 마지막 주소로 복구합니다.
 - **WebView**: 데스크톱/모바일 UA 전환, 미디어 자동재생 허용, 쿠키·세션 유지(로그인 1회), 파일 접근 차단.
 - **설정 화면**: 앱 안에서 자기 **릴레이 URL**(`https://…`)과 **Bearer 토큰**을 입력·교체합니다. 특정 도메인·토큰을 코드에 넣지 않아 누구의 Worker든 자기 것으로 쓸 수 있습니다. 토큰은 Android Keystore 기반 `EncryptedSharedPreferences`에만 저장하고, 화면·알림에는 `설정됨 / 미설정`만 표시합니다(원문 미노출).
 
@@ -28,22 +28,25 @@
 
 | 명령 | 인자 | 동작 |
 | --- | --- | --- |
-| `open` | `url` | WebView로 이동, `onPageFinished`까지 대기 후 결과 반환 |
+| `open` | `url` | WebView로 이동, `onPageFinished`(최대 15초)까지 대기 후 현재 URL·제목 반환 |
 | `click` | `selector` 또는 `x`,`y` | 요소 클릭 (JS 주입 또는 좌표 dispatch) |
 | `eval` | `js` | 페이지에서 JS 실행, 직렬화 가능한 결과 반환 |
 | `state` | — | 현재 URL·title·`<video>` 상태(`currentTime`·`duration`·`paused`·`readyState`) |
-| `screenshot` | — | WebView 영역 픽셀 캡처(`PixelCopy`) → JPEG → Worker 경유 전달 |
+| `screenshot` | — | WebView 영역 픽셀 캡처(`PixelCopy`, 안 되면 `Canvas` draw) → 최대 1080px → JPEG 품질 60 → base64 |
 
 명령·결과는 JSON입니다: `{ "id", "cmd", "args", "ok", "data", "error", "at" }`.
-명령은 **1회 실행**(id 재사용·재실행 방지), TTL 만료 시 폐기합니다.
+명령은 **1회 실행**(id 재사용·재실행 방지), TTL 만료(명령 120초·결과 600초) 시 폐기합니다.
+앱은 3초 주기로 `GET /next`를 폴링하고, 실패하면 3→6→12…최대 60초까지 물러섰다가 성공하면 3초로 돌아옵니다.
+
+Worker 엔드포인트와 배포 절차는 [worker/README.md](worker/README.md)에 정리되어 있습니다.
 
 ## 보안 원칙 (필수)
 
 1. **Bearer 토큰 인증** — 모든 Worker 엔드포인트는 `Authorization: Bearer <token>`을 요구합니다. 토큰은 Worker secret(`wrangler secret put`)과 앱의 `EncryptedSharedPreferences`에만 있고, **저장소에 절대 커밋하지 않습니다**(`.dev.vars`, `local.properties`, keystore는 `.gitignore`). 앱 화면·알림·로그에는 토큰 원문을 표시하지 않고 `설정됨 / 미설정`과 마스킹된 길이만 보여 줍니다.
 2. **접근성 서비스(AccessibilityService) 미사용** — 조작은 앱 내부 WebView 안에서만 합니다. 위험 권한이 없어 Play 프로텍트·보안 앱 차단 위험이 없습니다.
 3. **HTTPS 전용** — cleartext 트래픽 금지, WebView `setAllowFileAccess(false)`·`setAllowContentAccess(false)`, `addJavascriptInterface` 노출 금지(명령 실행은 앱 내부 큐에서만).
-4. **레이트 리밋·실패 처리** — 잘못된 토큰은 401, 연속 실패는 백오프. 토큰 재발급 절차를 문서화합니다.
-5. **화면 캡처 범위** — MediaProjection 없이 WebView 영역만 캡처합니다. 비밀번호 입력 등 민감 화면 캡처는 앱 설정으로 거부할 수 있게 합니다.
+4. **레이트 리밋·실패 처리** — 잘못된 토큰은 401(비교는 해시 후 고정 시간), 연속 실패는 지수 백오프. 토큰 재발급 절차를 문서화합니다([worker/README.md](worker/README.md)).
+5. **화면 캡처 범위** — MediaProjection 없이 WebView 영역만 캡처합니다. 설정에서 `screenshot` 명령을 막을 수 있고, 비밀번호 입력에 포커스가 있으면 자동으로 거부합니다. 캡처가 비어 있으면 보내지 않고 실패로 돌려줍니다.
 6. **매 빌드 전 RAM 누수 점검 필수** — `WebView.destroy()`·`stopSelf()` 경로 확인, 10회 열고 닫은 뒤 `adb shell dumpsys meminfo` 비교, debug 빌드 LeakCanary. 통과하지 못한 빌드는 APK로 전달하지 않습니다.
 
 ## 기술 스택
@@ -54,9 +57,12 @@
 
 ## 역할 분담
 
+확정된 분담입니다(2026-12-16). 코드 작성·수정은 까바·주민균 님 양측 전담, 그 밖의 AI는 기술 자료 수급과 의견 제시·전달을 맡습니다.
+
 | 파트 | 담당 | 내용 |
 | --- | --- | --- |
-| 구현 PR | 까바 및 참여 AI | Android 골격, WebView·Service·WakeLock, Worker 릴레이, CI |
-| 검수·병합·APK | 까비 | PR 검토, RAM 누수·권한 점검, `main` 병합, 최종 APK 전달 |
+| 코드 작성·수정(전담) | 까바(`@narcion-spec`)·주민균 님(`@joomingyun7`) 및 양측 피클 | Android 골격, WebView·Service·WakeLock, Worker 릴레이, 명령 API, CI |
+| 검수·병합·APK | 까비(주민균 님 측 피클) | PR 검토, RAM 누수·권한 점검, `main` 병합, 최종 APK 전달 |
+| 기술 자료 수급·의견 제시 | 그 밖의 참여 AI | 문서·레퍼런스 조사, 설계 의견, 주민균 님 측 전달(코드 직접 수정 없음) |
 
 세부 마일스톤과 진행 체크리스트는 [AI/TASKS.md](AI/TASKS.md)에 있습니다.
