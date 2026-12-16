@@ -24,8 +24,8 @@
 
 ### 완료 정의 (Definition of Done)
 
-- [x] `./gradlew assembleDebug` 성공, 단위 테스트 통과 (2026-12-16: ② 단계에서 앱 103개 + Worker 21개)
-- [x] 위험 권한 0건 (`AndroidManifest.xml` 확인 — ② 단계에서도 권한 추가 없음)
+- [x] `./gradlew assembleDebug` 성공, 단위 테스트 통과 (2026-12-16: ③ 단계에서 앱 111개 + Worker 21개)
+- [x] 위험 권한 0건 (`AndroidManifest.xml` 확인 — ③ 단계에서 `FOREGROUND_SERVICE_MEDIA_PLAYBACK` 1개만 추가, 위험 권한 아님)
 - [x] 토큰·키 하드코딩 0건
 - [ ] RAM 누수 점검 결과 기록(전/후 `Pss Total`, 10회 open/close) — 실기기 필요
 - [x] README 또는 AI 문서에 동작 변경 반영 (`AI/CHANGELOG.md`)
@@ -62,17 +62,19 @@
 - [x] (PR #1 검수) `dataSync` 6시간 제한 대응 — `Service.onTimeout(startId, fgsType)`에서 정리 후 `stopSelf`
 - [x] (PR #1 검수) `START_STICKY` null 인텐트 재시작 시 마지막 주소 복구 + 폴링 재개(`ServiceStartPlan`)
 - [x] (PR #1 검수) `RemoteWebContainer.loadUrl()` 내부 HTTPS 재검증, `AlertDialog` `onDestroy` 정리, `ACTION_STOP` 조기 반환(WebView 생성 전)
+- [x] (PR #3) Android 15 `dataSync` 6시간 제한 대응 — 영상이 재생 중(`paused == false`)일 때만 `mediaPlayback` 타입으로 `startForeground` 갱신, 일시정지·종료·`<video>` 없음이면 `dataSync`로 복귀(`state/FgsTypePlan.kt` + 단위 테스트 8건, 중복 `startForeground` 호출 없음)
+- [x] (PR #3) `WifiLock.acquire()` `runCatching` 방어(기기·정책이 예외를 던져도 재생은 계속)
 
 **DoD**: 외부에서 `open`→`state`→`screenshot` 순으로 보내 실제 화면·재생 상태가 돌아오고, 잘못된 토큰은 401.
 (Worker 21개·앱 103개 테스트 통과, 실기기 왕복은 까비 검수 단계에서 확인)
 
 ### ③ 릴리즈·고정 서명 CI 및 APK 검증
 
-- [ ] `.github/workflows/build-apk.yml`: `main` 푸시·PR에서 `assembleDebug` + `testDebugUnitTest` + 아티팩트 업로드
-- [ ] 고정 서명: keystore는 GitHub Secrets(`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`)로 주입, `app/build.gradle.kts`가 없으면 debug 서명으로 폴백
-- [ ] 릴리스 빌드(`release.yml` 또는 태그 트리거): `assembleRelease` → 아티팩트 + SHA-256 체크섬
-- [ ] RAM 누수 점검 스크립트(`scripts/memcheck.sh` 또는 수동 절차 문서화): 설치 → 10회 open/close → `dumpsys meminfo` 비교
-- [ ] APK 검증 기록: `AI/CHANGELOG.md`에 버전·커밋 SHA·누수 수치·권한 목록
+- [x] `.github/workflows/ci.yml`: `main` 푸시·PR에서 (Android) JDK 17 + `testDebugUnitTest` + `assembleDebug`, (Worker) Node 22 + `npm ci` + `npm run typecheck` + `npm test` — 아티팩트 `kkabi-remote-web-v0.2.0-debug` (2026-12-16 · PR #3)
+- [x] 고정 서명: keystore는 GitHub Secrets(`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`)로 주입하고 워크플로가 파일로 풀어 `KEYSTORE_PATH`로 전달, `app/build.gradle.kts`는 시크릿·키스토어가 없으면 debug 서명으로 폴백(`versionCode = 2` · `versionName = "0.2.0"`) — 키스토어/비밀번호 커밋 0건(`.gitignore`: `*.jks`, `*.keystore`, `/keystore/`)
+- [x] 릴리스 빌드: 같은 워크플로에서 시크릿이 있을 때만 `assembleRelease` → 아티팩트 `kkabi-remote-web-v0.2.0-release` + SHA-256 체크섬, `apksigner`로 서명자 DN·지문을 로그에 기록
+- [ ] RAM 누수 점검 스크립트(`scripts/memcheck.sh` 또는 수동 절차 문서화): 설치 → 10회 open/close → `dumpsys meminfo` 비교 — 실기기 필요
+- [ ] APK 검증 기록: `AI/CHANGELOG.md`에 버전·커밋 SHA·누수 수치·권한 목록(권한 목록은 CI가 `aapt2 dump permissions`로 매 빌드 기록, 누수 수치는 실기기 필요)
 
 **DoD**: 태그 하나로 서명된 APK가 나오고, 검증 기록이 저장소에 남는다.
 
@@ -82,8 +84,8 @@
 | --- | --- | --- |
 | 2026-12-16 | 저장소 개설, README·AI/TASKS 초기 문서, `@narcion-spec` push 권한 초대 | 완료 |
 | 2026-12-16 | ① Android 골격 + 릴레이 설정 구조 구현(`feat/android-skeleton`) — 로컬 테스트 52개·`assembleDebug` 통과, 실기기 누수 점검 대기 | PR #1 병합 |
-| 2026-12-16 | ② Worker 릴레이·명령 API + 앱 폴링 클라이언트·명령 5종(`feat/worker-relay-and-commands`) — Worker 테스트 21개·앱 테스트 103개·`assembleDebug` 통과 | PR #2 검수 대기 |
-|  | ③ 릴리즈 CI·APK 검증 | 대기 |
+| 2026-12-16 | ② Worker 릴레이·명령 API + 앱 폴링 클라이언트·명령 5종(`feat/worker-relay-and-commands`) — Worker 테스트 21개·앱 테스트 103개·`assembleDebug` 통과 | PR #2 병합 |
+| 2026-12-16 | ③ CI(`ci.yml`)·고정 서명(`0.2.0`/versionCode 2)·동적 `mediaPlayback` FGS 전환(`feat/ci-and-mediaplayback-fgs`) — 앱 테스트 111개·Worker 21개·`assembleDebug`/`assembleRelease` 통과 | PR #3 검수 대기 |
 
 ## 4. 참고
 

@@ -11,6 +11,8 @@ captures/
 *.aab
 *.jks
 *.keystore
+/keystore/
+*.apk.sha256
 
 # Worker / secrets
 worker/node_modules/

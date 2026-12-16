@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.kkabi.remoteweb.R
 import com.kkabi.remoteweb.relay.RelayPollSettings
@@ -26,8 +27,11 @@ import com.kkabi.remoteweb.relay.SecretStoreFactory
 import com.kkabi.remoteweb.relay.ServiceStartAction
 import com.kkabi.remoteweb.relay.ServiceStartPlan
 import com.kkabi.remoteweb.relay.WebCommandRunner
+import com.kkabi.remoteweb.state.FgsMode
+import com.kkabi.remoteweb.state.FgsTypePlan
 import com.kkabi.remoteweb.state.NotificationThrottle
 import com.kkabi.remoteweb.state.PlaybackProbe
+import com.kkabi.remoteweb.state.PlaybackStatus
 import com.kkabi.remoteweb.state.RemoteSnapshot
 import com.kkabi.remoteweb.state.RemoteWebState
 import com.kkabi.remoteweb.state.ServiceLifecycle
@@ -43,14 +47,15 @@ import com.kkabi.remoteweb.web.ScreenCapture
 /**
  * 앱 범위 WebView를 붙잡고 화면이 꺼져도 재생·폴링이 이어지게 하는 Foreground Service.
  *
- * - `foregroundServiceType="dataSync"` + `PARTIAL_WAKE_LOCK`(+ 가능하면 `WifiLock`)
+ * - `foregroundServiceType="dataSync|mediaPlayback"` + `PARTIAL_WAKE_LOCK`(+ 가능하면 `WifiLock`)
  * - 알림에 현재 URL과 재생 상태/시간 표시, 알림의 "중지"로 정리
  * - 중계가 설정돼 있으면 [RelayPoller]가 3초 주기로 명령을 가져와 실행한다
  * - 정리는 [ServiceLifecycle]이 한 번만 허용하고, 실제 정리([cleanup])는 여기서 수행
  *
  * Android 15(API 35)부터 `dataSync` Foreground Service는 하루 6시간 제한이 있다.
- * 시간이 다 되면 시스템이 [onTimeout]을 부르므로 그때 WebView·폴링·락을 스스로 정리해
- * 강제 종료(크래시) 대신 "다시 시작하면 되는 상태"로 남긴다.
+ * 그래서 영상이 재생되는 동안에는 `mediaPlayback` 타입(제한 없음)으로 올리고, 재생이 멈추면
+ * `dataSync`로 내린다([FgsTypePlan]). 시간이 다 되면 시스템이 [onTimeout]을 부르므로 그때
+ * WebView·폴링·락을 스스로 정리해 강제 종료(크래시) 대신 "다시 시작하면 되는 상태"로 남긴다.
  */
 class RemoteService : Service() {
 
@@ -93,6 +98,9 @@ class RemoteService : Service() {
     private var stateListener: ((RemoteSnapshot) -> Unit)? = null
     private var publishedUrl: String = ""
 
+    /** 지금 선언된 Foreground Service 타입. 아직 `startForeground` 전이면 `null`. */
+    private var fgsMode: FgsMode? = null
+
     private val commandRunner by lazy { WebCommandRunner(applicationContext) }
     private var poller: RelayPoller? = null
 
@@ -126,7 +134,8 @@ class RemoteService : Service() {
         )
 
         lifecycle.startRequested()
-        startForeground(NOTIFICATION_ID, buildNotification(RemoteWebState.store.snapshot()))
+        // 시작은 항상 dataSync — 재생이 확인되면 [applyPlaybackMode]가 mediaPlayback으로 올린다.
+        applyForegroundMode(FgsMode.DATA_SYNC)
         lifecycle.foregroundStarted()
         acquireLocks()
 
@@ -251,6 +260,37 @@ class RemoteService : Service() {
             RemoteWebState.store.update {
                 it.copy(playback = playback, url = view.url ?: it.url)
             }
+            applyPlaybackMode(playback)
+        }
+    }
+
+    /**
+     * 재생 상태에 따라 Foreground Service 타입을 올리고/내린다.
+     * 영상이 재생 중이 아니면(일시정지·종료·`<video>` 없음) `dataSync`로 돌아가고,
+     * 이미 같은 타입이면 `startForeground`를 다시 부르지 않는다([FgsTypePlan.nextMode]).
+     */
+    private fun applyPlaybackMode(playback: PlaybackStatus?) {
+        if (lifecycle.phase != ServicePhase.RUNNING) return
+        val current = fgsMode ?: return
+        val next = FgsTypePlan.nextMode(current, playback) ?: return
+        applyForegroundMode(next)
+    }
+
+    /**
+     * `startForeground`를 요청한 타입으로 다시 선언한다.
+     * 실패해도(권한·시스템 정책) 서비스는 이전 타입으로 계속 돌고, 까닭을 상태 줄에 남긴다.
+     */
+    private fun applyForegroundMode(mode: FgsMode) {
+        if (mode == fgsMode) return
+        val notification = buildNotification(RemoteWebState.store.snapshot())
+        runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, FgsTypePlan.typeOf(mode))
+        }.onSuccess {
+            fgsMode = mode
+        }.onFailure { error ->
+            RemoteWebState.store.update {
+                it.copy(lastCommand = "Foreground 타입 전환 실패(${mode.name}): ${error.javaClass.simpleName}")
+            }
         }
     }
 
@@ -305,10 +345,13 @@ class RemoteService : Service() {
             } else {
                 WifiManager.WIFI_MODE_FULL_HIGH_PERF
             }
-            wifiLock = wifi?.createWifiLock(mode, WIFI_LOCK_TAG)?.apply {
-                setReferenceCounted(false)
-                acquire()
-            }
+            // 기기·정책에 따라 WifiLock 획득이 예외를 던질 수 있다 — 없어도 재생은 되므로 방어한다.
+            wifiLock = runCatching {
+                wifi?.createWifiLock(mode, WIFI_LOCK_TAG)?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }.getOrNull()
         }
     }
 
@@ -377,7 +420,9 @@ class RemoteService : Service() {
     }
 
     private fun stopForegroundCompat() {
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        // 다음 시작에서 타입을 다시 선언하도록 기억을 지운다(타입은 stopForeground와 함께 사라진다).
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        fgsMode = null
         throttle.reset()
         publishedUrl = ""
     }
