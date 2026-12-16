@@ -24,6 +24,8 @@ data class RemoteSnapshot(
     val relayConfigured: Boolean = false,
     /** 중계 폴링 상태 한 줄(대기 중·실행·오류). 토큰은 들어가지 않는다. */
     val relayNote: String = "",
+    /** 폴링 상세(최근 확인 시각·연속 실패·HTTP 코드·다음 재시도). 아직 폴링 전이면 `null`. */
+    val poll: PollReport? = null,
     val updatedAtMillis: Long = 0L,
 ) {
     val running: Boolean get() = phase == ServicePhase.RUNNING || phase == ServicePhase.STARTING

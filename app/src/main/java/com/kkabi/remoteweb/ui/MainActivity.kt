@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -20,12 +21,15 @@ import com.kkabi.remoteweb.relay.SecretStoreFactory
 import com.kkabi.remoteweb.service.RemoteService
 import com.kkabi.remoteweb.state.RemoteSnapshot
 import com.kkabi.remoteweb.state.RemoteWebState
+import com.kkabi.remoteweb.state.ScreenAwakePolicy
+import com.kkabi.remoteweb.state.ScreenAwakeSettings
 import com.kkabi.remoteweb.state.ServicePhase
 import com.kkabi.remoteweb.state.StatusText
 import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.state.UrlValidator
 import com.kkabi.remoteweb.web.RemoteSettings
 import com.kkabi.remoteweb.web.RemoteWebContainer
+import com.kkabi.remoteweb.web.ScreenAwakeStore
 
 /**
  * 상태 표시 + 수동 조작 + 중계 설정 화면.
@@ -40,6 +44,15 @@ class MainActivity : AppCompatActivity() {
 
     /** 릴레이 설정 시트. 화면이 사라질 때(회전·종료) 반드시 닫아 창 누수를 막는다. */
     private var relayDialog: AlertDialog? = null
+
+    /**
+     * 액티비티가 화면에 보이는 중인가(`onStart`~`onStop`).
+     * Activity/Window 객체를 밖(Service·싱글톤)에 넘기지 않고, 이 boolean만으로 화면 정책을 계산한다.
+     */
+    private var screenActive = false
+
+    /** 화면 설정(메모리 캐시). 1초마다 상태를 그리므로 매번 SharedPreferences를 읽지 않는다. */
+    private var screenSettings: ScreenAwakeSettings = ScreenAwakeSettings.DEFAULT
 
     private val stateListener: (RemoteSnapshot) -> Unit = { snapshot ->
         // 상태는 폴링 스레드에서도 바뀌므로 화면 갱신은 항상 메인 스레드로 모은다.
@@ -72,17 +85,23 @@ class MainActivity : AppCompatActivity() {
 
         RelaySettings.publish(this)
         render(RemoteWebState.store.snapshot())
+        setUpScreenAwakeToggles()
         ensureNotificationPermission()
     }
 
     override fun onStart() {
         super.onStart()
+        screenActive = true
         RelaySettings.publish(this)
         RemoteWebState.store.addListener(stateListener)
         RemoteWebContainer.attachTo(binding.webHost)
+        applyScreenAwake(RemoteWebState.store.snapshot())
     }
 
     override fun onStop() {
+        screenActive = false
+        // 앱을 벗어나면 화면 켜 둠 플래그와 밝기를 바로 놓아 기기 기본 절전·기본 밝기로 돌아간다.
+        applyScreenAwake(RemoteWebState.store.snapshot())
         RemoteWebState.store.removeListener(stateListener)
         // 서비스가 재생 중이면 화면에서 떼지 않는다(백그라운드 재생 유지). 화면이 사라질 때만 뗀다.
         if (!RemoteWebState.store.snapshot().running) RemoteWebContainer.detach()
@@ -113,9 +132,56 @@ class MainActivity : AppCompatActivity() {
         binding.lastCommandLine.text =
             getString(R.string.label_last_command_prefix, snapshot.lastCommand.ifBlank { "없음" })
         binding.relayLine.text = StatusText.relayLine(snapshot)
+        binding.pollLine.text = StatusText.pollLine(snapshot)
         binding.uaButton.text = getString(R.string.ua_button_format, snapshot.uaMode.label)
         binding.startButton.isEnabled = !snapshot.running
         binding.stopButton.isEnabled = snapshot.phase != ServicePhase.IDLE
+        applyScreenAwake(snapshot)
+    }
+
+    // ---- 화면 꺼짐 방지 · 최저 밝기 -----------------------------------------
+
+    private fun setUpScreenAwakeToggles() {
+        screenSettings = ScreenAwakeStore.load(this)
+        binding.keepScreenCheck.isChecked = screenSettings.keepScreenOn
+        binding.dimScreenCheck.isChecked = screenSettings.dimScreen
+        binding.keepScreenCheck.setOnCheckedChangeListener { _, checked ->
+            saveScreenAwake(screenSettings.copy(keepScreenOn = checked))
+        }
+        binding.dimScreenCheck.setOnCheckedChangeListener { _, checked ->
+            saveScreenAwake(screenSettings.copy(dimScreen = checked))
+        }
+    }
+
+    /** 토글을 저장소에 남겨 화면 회전·재생성·앱 재시작 뒤에도 유지되게 하고, 지금 창에 바로 반영한다. */
+    private fun saveScreenAwake(settings: ScreenAwakeSettings) {
+        screenSettings = settings
+        ScreenAwakeStore.save(this, settings)
+        applyScreenAwake(RemoteWebState.store.snapshot())
+    }
+
+    /**
+     * 창에 `FLAG_KEEP_SCREEN_ON`과 `screenBrightness`를 적용한다.
+     *
+     * 실행 중이고 화면이 앞에 있을 때만 화면을 잡고, 그 밖에는 플래그를 지우고
+     * `BRIGHTNESS_OVERRIDE_NONE`(-1f)으로 기기 기본 밝기를 되돌린다.
+     * Activity/Window 참조를 필드나 싱글톤에 보관하지 않고 그때그때 `window`만 쓴다.
+     */
+    private fun applyScreenAwake(snapshot: RemoteSnapshot) {
+        // 상태 갱신은 runOnUiThread로 늦게 도착할 수 있다 — 이미 끝나는 중인 화면이면 창을 건드리지 않는다.
+        if (isFinishing || isDestroyed) return
+        val plan = ScreenAwakePolicy.plan(screenSettings, active = screenActive, running = snapshot.running)
+        if (plan.keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        val target = ScreenAwakePolicy.brightnessOverride(plan)
+        val attrs = window.attributes
+        if (attrs.screenBrightness != target) {
+            attrs.screenBrightness = target
+            window.attributes = attrs
+        }
     }
 
     // ---- 동작 -------------------------------------------------------------

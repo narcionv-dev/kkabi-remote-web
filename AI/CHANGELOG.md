@@ -2,6 +2,48 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-17 · 0.3.0 (versionCode 3) · `feat/keep-screen-on-v030`
+
+**범위**: 사용자 요청 "안 꺼지게 업데이트"(2026-12-16 16:48) — 화면 꺼짐 방지·최저 밝기·폴링 상태 상세. PR #5, `main` `84a92a3`에서 분기.
+
+### A. 화면 꺼짐 방지 (`FLAG_KEEP_SCREEN_ON`)
+
+- `state/ScreenAwake.kt`(순수 Kotlin): `ScreenAwakeSettings`(keepScreenOn·dimScreen, 기본 둘 다 ON)과 `ScreenAwakePolicy.plan(settings, active, running)` — **화면이 앞에 있고(`onStart`~`onStop`) 서비스가 실행 중(시작 중 포함)** 일 때만 화면을 잡는다. 중지·앱 이탈 시 `false`
+- `MainActivity`: `onStart`·`render(상태 갱신)`에서 `applyScreenAwake()` → `window.addFlags(FLAG_KEEP_SCREEN_ON)`; 중지(`ACTION_STOP`·서비스 정리로 `phase == IDLE`)나 `onStop`에서는 `clearFlags`로 해제
+
+### B. 최저 밝기(번인·발열·배터리 절감)
+
+- 같은 정책이 `brightness = 0.01f`(=`DIM_BRIGHTNESS`)를 지시하면 `window.attributes.screenBrightness`에 적용
+- 토글을 끄거나 서비스·액티비티를 벗어나면 `brightnessOverride()`가 `WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE`(**-1f**)을 돌려주어 **기기 기본 밝기로 원복**(밝기 오버라이드 잔류 없음)
+- `web/ScreenAwakeStore.kt`: 두 토글을 `SharedPreferences`(`screen_awake_settings`)에 저장 — 화면 회전·Activity 재생성·앱 재시작 뒤에도 유지(저장값 없으면 기본 ON)
+- 누수 방지: Activity/Window 참조를 Service·싱글톤·저장소에 두지 않고, `screenActive` boolean과 설정 값만으로 판단. 토글 상태는 Activity 필드(값 객체)로 캐시해 1초 주기 상태 갱신에서 SharedPreferences를 다시 읽지 않음
+
+### C. 폴링 상태 상세
+
+- `state/PollReport.kt`: `PollPhase`(NOT_CONFIGURED·IDLE·EXECUTING·ERROR·STOPPED)·`PollReport`(최근 확인 시각, 연속 실패, HTTP 코드, 다음 재시도 간격, 실행 명령, 사유)·`PollReportText`(화면용 `line`, 알림용 `compact`)
+- `RelayPoller`: `RelayStatus`가 `atMillis`·`httpStatus`·`failures`·`nextDelayMillis`를 들고 `report`로 내보낸다. 오류는 백오프를 먼저 계산해 "몇 초 뒤 재시도"를 함께 남김(응답 없음이면 HTTP 코드 생략)
+- `RemoteService.publishRelayStatus()`: `relayNote`(한 줄 요약)와 `poll`(상세)을 함께 상태에 올리고, `cleanup()`에서 `poll = null`로 정리. 알림 본문은 `재생 상태 · URL` + 폴링 한 줄(토큰·Authorization은 어느 쪽에도 넣지 않음)
+- `MainActivity`: 상태 카드에 `폴링:` 줄 추가(릴레이 미설정/아직 기록 없음/정상 대기/실행 중/오류)
+
+### D. 버전·문서
+
+- `app/build.gradle.kts`: `versionCode = 3`, `versionName = "0.3.0"`
+- `README.md`(화면 꺼짐 방지·상태 표시), `AI/TASKS.md`(④ 마일스톤·진행 기록), 이 파일 갱신
+
+### 검증 결과
+
+| 항목 | 결과 |
+| --- | --- |
+| `./gradlew testDebugUnitTest` | 통과 — **139개**, 실패 0 (기존 111 + 신규 28: `ScreenAwakePolicyTest` 10·`PollReportTextTest` 12·`RelayStatusReportTest` 6) |
+| `./gradlew assembleDebug` | 성공 — `app/build/outputs/apk/debug/app-debug.apk`, `versionName 0.3.0` / `versionCode 3` |
+| APK 권한(`aapt2 dump permissions`) | 7개 — `INTERNET`, `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `POST_NOTIFICATIONS`, `WAKE_LOCK`. 0.2.0과 동일, 위험 권한 추가 0건 |
+| 토큰 노출 | 폴링 상세·알림 본문 모두 시각·횟수·HTTP 코드·간격만. 테스트로 `Bearer`/`Authorization` 미포함 확인 |
+
+### 남은 점검 (병합 전)
+
+- 실기기: VOD 재생 중 자동 슬립 없이 유지되는지, 두 토글을 끄면 플래그·밝기가 즉시 원복되는지, 화면 회전·앱 재시작 뒤 토글 상태가 유지되는지
+- 실기기 RAM 누수(10회 open/close, `dumpsys meminfo`) — ① 단계부터 남아 있는 항목
+
 ## 2026-12-16 · Worker 큐 단일 키 전환 (KV `list` 무료 한도 장애 복구) · `fix/kv-single-key-queue`
 
 **증상**: 두 Worker(`kkabi-remote-web-relay`, `kkabi-remote-web-relay-kkaba`)의 `GET /next`가 `500`(Cloudflare error 1101).

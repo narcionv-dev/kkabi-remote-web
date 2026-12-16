@@ -24,7 +24,7 @@
 
 ### 완료 정의 (Definition of Done)
 
-- [x] `./gradlew assembleDebug` 성공, 단위 테스트 통과 (2026-12-16: ③ 단계에서 앱 111개 + Worker 21개)
+- [x] `./gradlew assembleDebug` 성공, 단위 테스트 통과 (2026-12-16: ③ 단계에서 앱 111개 + Worker 21개 / 2026-12-17: ④ 단계에서 앱 139개)
 - [x] 위험 권한 0건 (`AndroidManifest.xml` 확인 — ③ 단계에서 `FOREGROUND_SERVICE_MEDIA_PLAYBACK` 1개만 추가, 위험 권한 아님)
 - [x] 토큰·키 하드코딩 0건
 - [ ] RAM 누수 점검 결과 기록(전/후 `Pss Total`, 10회 open/close) — 실기기 필요
@@ -78,6 +78,20 @@
 
 **DoD**: 태그 하나로 서명된 APK가 나오고, 검증 기록이 저장소에 남는다.
 
+### ④ 화면 꺼짐 방지 · 최저 밝기 · 폴링 상태 (사용자 요청 2026-12-16 16:48, PR #5 · `0.3.0`)
+
+- [x] `state/ScreenAwake.kt`: `ScreenAwakeSettings`(기본 둘 다 ON)·`ScreenAwakePolicy.plan(settings, active, running)` — 화면이 앞에 있고 서비스가 실행 중일 때만 `FLAG_KEEP_SCREEN_ON`, 그 밖에는 해제. `brightnessOverride(plan)`는 밝기 없음일 때 `BRIGHTNESS_OVERRIDE_NONE`(-1f)
+- [x] `web/ScreenAwakeStore.kt`: 두 토글을 `SharedPreferences`(`screen_awake_settings`)에 저장 → 화면 회전·재생성·앱 재시작 뒤에도 유지
+- [x] `MainActivity`: `onStart`/`onStop`/상태 갱신(`render`)마다 `applyScreenAwake()` — 실행 중이면 화면을 잡고, 중지·앱 이탈 시 플래그를 지우고 밝기를 `-1f`로 원복(기기 기본 밝기 보존). Activity/Window 참조를 Service·싱글톤에 넣지 않고 boolean·설정 값만 사용
+- [x] 상태 화면에 "화면 꺼짐 방지"·"최저 밝기로 켜 두기" 체크박스 추가(기본 ON, 바로 바로 반영)
+- [x] `state/PollReport.kt`: 폴링 상세(최근 확인 시각·연속 실패·HTTP 코드·다음 재시도 간격·실행 명령)와 문구(`PollReportText.line`/`compact`)
+- [x] `RelayPoller`: `RelayStatus`가 상세 값을 들고 `report`로 내보냄(`connect`/HTTP 상태 코드, 백오프 횟수, 다음 간격). `RemoteService`가 `relayNote`와 `poll`을 함께 갱신하고 알림 본문에도 한 줄 덧붙임(토큰 제외)
+- [x] 버전 `versionCode 3`·`versionName "0.3.0"`
+- [x] 테스트: `ScreenAwakePolicyTest`(10)·`PollReportTextTest`(12)·`RelayStatusReportTest`(6) — 앱 총 139개
+- [ ] 실기기 확인(까비 검수): VOD 재생 중 화면이 꺼지지 않는지, 토글 끄면 기본 밝기로 돌아오는지, 회전해도 토글이 유지되는지
+
+**DoD**: 재생 중 화면이 자동으로 꺼지지 않고, 중지·앱 이탈 시 절전·밝기가 원래대로 돌아오며, 폴링 상태가 화면·알림에서 보인다.
+
 ## 3. 진행 기록
 
 | 날짜 | 내용 | 상태 |
@@ -86,6 +100,7 @@
 | 2026-12-16 | ① Android 골격 + 릴레이 설정 구조 구현(`feat/android-skeleton`) — 로컬 테스트 52개·`assembleDebug` 통과, 실기기 누수 점검 대기 | PR #1 병합 |
 | 2026-12-16 | ② Worker 릴레이·명령 API + 앱 폴링 클라이언트·명령 5종(`feat/worker-relay-and-commands`) — Worker 테스트 21개·앱 테스트 103개·`assembleDebug` 통과 | PR #2 병합 |
 | 2026-12-16 | ③ CI(`ci.yml`)·고정 서명(`0.2.0`/versionCode 2)·동적 `mediaPlayback` FGS 전환(`feat/ci-and-mediaplayback-fgs`) — 앱 테스트 111개·Worker 21개·`assembleDebug`/`assembleRelease` 통과 | PR #3 검수 대기 |
+| 2026-12-17 | ④ 화면 꺼짐 방지(`FLAG_KEEP_SCREEN_ON`)·최저 밝기 토글·폴링 상태 상세(`0.3.0`/versionCode 3, `feat/keep-screen-on-v030`) — 앱 테스트 139개·`assembleDebug` 통과 | PR #5 검수 대기 |
 
 ## 4. 참고
 
