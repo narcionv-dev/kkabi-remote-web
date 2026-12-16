@@ -242,7 +242,14 @@ class RemoteService : Service() {
         RemoteWebContainer.destroy()
         releaseLocks()
         RemoteWebState.store.update {
-            it.copy(phase = ServicePhase.IDLE, playback = null, url = "", title = "", relayNote = "")
+            it.copy(
+                phase = ServicePhase.IDLE,
+                playback = null,
+                url = "",
+                title = "",
+                relayNote = "",
+                poll = null,
+            )
         }
         stopForegroundCompat()
     }
@@ -324,7 +331,9 @@ class RemoteService : Service() {
     }
 
     private fun publishRelayStatus(status: RelayStatus) {
-        RemoteWebState.store.update { it.copy(relayNote = status.label) }
+        // 한 줄 요약(relayNote)과 상세(poll: 최근 확인 시각·연속 실패·HTTP 코드·다음 재시도)를 함께 올린다.
+        // RelayStatus/PollReport 에는 토큰이 들어가지 않는다.
+        RemoteWebState.store.update { it.copy(relayNote = status.label, poll = status.report) }
     }
 
     // ---- 락 ---------------------------------------------------------------

@@ -2,17 +2,42 @@ package com.kkabi.remoteweb.relay
 
 import android.os.Handler
 import android.os.HandlerThread
+import com.kkabi.remoteweb.state.PollPhase
+import com.kkabi.remoteweb.state.PollReport
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** 폴링 설정 한 벌. 토큰은 화면·로그로 나가지 않도록 여기서만 쓴다. */
 data class RelayPollSettings(val relayUrl: String, val token: String)
 
-/** 폴링 상태(화면 표시용). */
+/**
+ * 폴링 상태(화면 표시용).
+ *
+ * 한 줄 요약([label])과 함께, 화면·알림에 쓸 상세([report]: 최근 확인 시각·연속 실패·HTTP 코드·
+ * 다음 재시도 간격)를 같이 들고 다닌다. 토큰·Authorization 헤더는 여기에 담지 않는다.
+ */
 sealed class RelayStatus {
     data object NotConfigured : RelayStatus()
-    data class Idle(val atMillis: Long) : RelayStatus()
-    data class Executing(val command: CommandName) : RelayStatus()
-    data class Error(val reason: String) : RelayStatus()
+
+    data class Idle(
+        val atMillis: Long,
+        val httpStatus: Int = 204,
+        val nextDelayMillis: Long = RelayPoller.POLL_INTERVAL_MILLIS,
+    ) : RelayStatus()
+
+    data class Executing(
+        val command: CommandName,
+        val atMillis: Long = System.currentTimeMillis(),
+        val httpStatus: Int = 200,
+    ) : RelayStatus()
+
+    data class Error(
+        val reason: String,
+        val atMillis: Long = System.currentTimeMillis(),
+        val failures: Int = 1,
+        val httpStatus: Int = 0,
+        val nextDelayMillis: Long = RelayPoller.POLL_INTERVAL_MILLIS,
+    ) : RelayStatus()
+
     data object Stopped : RelayStatus()
 
     val label: String
@@ -22,6 +47,35 @@ sealed class RelayStatus {
             is Executing -> "${command.label} 실행"
             is Error -> "오류: $reason"
             Stopped -> "중지됨"
+        }
+
+    /** 화면·알림에 보여 줄 폴링 상세. 토큰은 들어가지 않는다. */
+    val report: PollReport
+        get() = when (this) {
+            NotConfigured -> PollReport(PollPhase.NOT_CONFIGURED)
+            Stopped -> PollReport(PollPhase.STOPPED)
+            is Idle -> PollReport(
+                phase = PollPhase.IDLE,
+                lastPollAtMillis = atMillis,
+                lastHttpStatus = httpStatus,
+                nextDelayMillis = nextDelayMillis,
+            )
+
+            is Executing -> PollReport(
+                phase = PollPhase.EXECUTING,
+                lastPollAtMillis = atMillis,
+                lastHttpStatus = httpStatus,
+                commandLabel = command.label,
+            )
+
+            is Error -> PollReport(
+                phase = PollPhase.ERROR,
+                lastPollAtMillis = atMillis,
+                consecutiveFailures = failures,
+                lastHttpStatus = httpStatus,
+                nextDelayMillis = nextDelayMillis,
+                reason = reason,
+            )
         }
 }
 
@@ -86,46 +140,90 @@ class RelayPoller(
         }
 
         val response = clientFor(config).fetchNext()
+        val httpStatus = httpStatusOf(response)
         when (val step = PollPlanner.plan(response, recentIds)) {
             PollStep.Idle -> {
                 backoff.reset()
-                onStatus(RelayStatus.Idle(System.currentTimeMillis()))
+                onStatus(
+                    RelayStatus.Idle(
+                        atMillis = System.currentTimeMillis(),
+                        httpStatus = httpStatus,
+                        nextDelayMillis = pollIntervalMillis,
+                    ),
+                )
                 schedule(pollIntervalMillis)
             }
 
             is PollStep.Skip -> {
                 backoff.reset()
-                onStatus(RelayStatus.Idle(System.currentTimeMillis()))
+                onStatus(
+                    RelayStatus.Idle(
+                        atMillis = System.currentTimeMillis(),
+                        httpStatus = httpStatus,
+                        nextDelayMillis = SKIP_NEXT_MILLIS,
+                    ),
+                )
                 schedule(SKIP_NEXT_MILLIS)
             }
 
             is PollStep.Error -> {
-                onStatus(RelayStatus.Error(step.reason))
-                schedule(if (step.retryable) backoff.nextDelayMillis() else pollIntervalMillis)
+                // 재시도할 실패면 백오프를 먼저 계산해 "몇 초 뒤 재시도"를 화면에 같이 남긴다.
+                val delayMillis = if (step.retryable) backoff.nextDelayMillis() else pollIntervalMillis
+                onStatus(
+                    RelayStatus.Error(
+                        reason = step.reason,
+                        atMillis = System.currentTimeMillis(),
+                        failures = backoff.attempt.coerceAtLeast(1),
+                        httpStatus = httpStatus,
+                        nextDelayMillis = delayMillis,
+                    ),
+                )
+                schedule(delayMillis)
             }
 
             is PollStep.Run -> {
                 backoff.reset()
-                runCommand(clientFor(config), step.command)
+                runCommand(clientFor(config), step.command, httpStatus)
             }
         }
     }
 
-    private fun runCommand(client: RelayClient, command: RelayCommand) {
-        onStatus(RelayStatus.Executing(command.cmd))
+    private fun runCommand(client: RelayClient, command: RelayCommand, httpStatus: Int) {
+        onStatus(RelayStatus.Executing(command.cmd, System.currentTimeMillis(), httpStatus))
         runner.run(command) { outcome ->
             handler?.post {
                 val body = ResultPayload.encode(command, outcome, System.currentTimeMillis())
                 val response = client.postResult(body)
                 if (response is RelayResponse.Failed) {
-                    onStatus(RelayStatus.Error("결과 전송 실패: ${response.reason}"))
-                    schedule(if (response.retryable) backoff.nextDelayMillis() else pollIntervalMillis)
+                    val delayMillis = if (response.retryable) backoff.nextDelayMillis() else pollIntervalMillis
+                    onStatus(
+                        RelayStatus.Error(
+                            reason = "결과 전송 실패: ${response.reason}",
+                            atMillis = System.currentTimeMillis(),
+                            failures = backoff.attempt.coerceAtLeast(1),
+                            httpStatus = response.status,
+                            nextDelayMillis = delayMillis,
+                        ),
+                    )
+                    schedule(delayMillis)
                 } else {
-                    onStatus(RelayStatus.Idle(System.currentTimeMillis()))
+                    onStatus(
+                        RelayStatus.Idle(
+                            atMillis = System.currentTimeMillis(),
+                            httpStatus = httpStatusOf(response),
+                            nextDelayMillis = AFTER_RESULT_MILLIS,
+                        ),
+                    )
                     schedule(AFTER_RESULT_MILLIS)
                 }
             }
         }
+    }
+
+    /** 응답의 HTTP 상태 코드. 응답을 받지 못했으면 0. */
+    private fun httpStatusOf(response: RelayResponse): Int = when (response) {
+        is RelayResponse.Ok -> response.status
+        is RelayResponse.Failed -> response.status
     }
 
     private fun schedule(delayMillis: Long) {

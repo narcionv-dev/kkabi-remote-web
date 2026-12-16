@@ -6,6 +6,11 @@
     <string name="label_title_placeholder">제목: —</string>
     <string name="label_playback_placeholder">재생: —</string>
     <string name="label_last_command_placeholder">마지막: 없음</string>
+    <string name="label_poll_placeholder">폴링: —</string>
+
+    <!-- 화면 꺼짐 방지·최저 밝기 토글(기본 ON, 설정은 회전·재시작 뒤에도 유지) -->
+    <string name="screen_keep_on_label">화면 꺼짐 방지</string>
+    <string name="screen_dim_label">최저 밝기로 켜 두기</string>
 
     <string name="label_url_prefix">URL: %1$s</string>
     <string name="label_title_prefix">제목: %1$s</string>
