@@ -1,0 +1,3 @@
+# 로컬 개발용 예시 — 실제 값은 .dev.vars 에만 두고 커밋하지 않는다(.gitignore에 포함).
+# 복사: cp .dev.vars.example .dev.vars
+RELAY_TOKEN=replace-with-a-long-random-token-at-least-32-chars

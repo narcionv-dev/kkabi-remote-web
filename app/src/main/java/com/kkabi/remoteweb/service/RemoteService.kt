@@ -17,32 +17,47 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.kkabi.remoteweb.R
+import com.kkabi.remoteweb.relay.RelayPollSettings
+import com.kkabi.remoteweb.relay.RelayPoller
+import com.kkabi.remoteweb.relay.RelaySettings
+import com.kkabi.remoteweb.relay.RelayStatus
+import com.kkabi.remoteweb.relay.RecentCommandIds
+import com.kkabi.remoteweb.relay.SecretStoreFactory
+import com.kkabi.remoteweb.relay.ServiceStartAction
+import com.kkabi.remoteweb.relay.ServiceStartPlan
+import com.kkabi.remoteweb.relay.WebCommandRunner
+import com.kkabi.remoteweb.state.NotificationThrottle
 import com.kkabi.remoteweb.state.PlaybackProbe
 import com.kkabi.remoteweb.state.RemoteSnapshot
 import com.kkabi.remoteweb.state.RemoteWebState
 import com.kkabi.remoteweb.state.ServiceLifecycle
 import com.kkabi.remoteweb.state.ServicePhase
 import com.kkabi.remoteweb.state.StatusText
-import com.kkabi.remoteweb.state.NotificationThrottle
 import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.state.UrlValidator
 import com.kkabi.remoteweb.ui.MainActivity
 import com.kkabi.remoteweb.web.RemoteSettings
 import com.kkabi.remoteweb.web.RemoteWebContainer
+import com.kkabi.remoteweb.web.ScreenCapture
 
 /**
  * 앱 범위 WebView를 붙잡고 화면이 꺼져도 재생·폴링이 이어지게 하는 Foreground Service.
  *
  * - `foregroundServiceType="dataSync"` + `PARTIAL_WAKE_LOCK`(+ 가능하면 `WifiLock`)
  * - 알림에 현재 URL과 재생 상태/시간 표시, 알림의 "중지"로 정리
+ * - 중계가 설정돼 있으면 [RelayPoller]가 3초 주기로 명령을 가져와 실행한다
  * - 정리는 [ServiceLifecycle]이 한 번만 허용하고, 실제 정리([cleanup])는 여기서 수행
+ *
+ * Android 15(API 35)부터 `dataSync` Foreground Service는 하루 6시간 제한이 있다.
+ * 시간이 다 되면 시스템이 [onTimeout]을 부르므로 그때 WebView·폴링·락을 스스로 정리해
+ * 강제 종료(크래시) 대신 "다시 시작하면 되는 상태"로 남긴다.
  */
 class RemoteService : Service() {
 
     companion object {
-        const val ACTION_START = "com.kkabi.remoteweb.action.START"
-        const val ACTION_STOP = "com.kkabi.remoteweb.action.STOP"
-        const val ACTION_OPEN = "com.kkabi.remoteweb.action.OPEN"
+        const val ACTION_START = ServiceStartPlan.ACTION_START
+        const val ACTION_STOP = ServiceStartPlan.ACTION_STOP
+        const val ACTION_OPEN = ServiceStartPlan.ACTION_OPEN
         const val EXTRA_URL = "com.kkabi.remoteweb.extra.URL"
 
         private const val CHANNEL_ID = "remote_web_service"
@@ -78,6 +93,12 @@ class RemoteService : Service() {
     private var stateListener: ((RemoteSnapshot) -> Unit)? = null
     private var publishedUrl: String = ""
 
+    private val commandRunner by lazy { WebCommandRunner(applicationContext) }
+    private var poller: RelayPoller? = null
+
+    /** 폴러를 다시 만들 때도(설정 변경·명령 재시작) 처리한 id를 기억하게 서비스가 들고 있는다. */
+    private val recentCommandIds = RecentCommandIds()
+
     private val tick = object : Runnable {
         override fun run() {
             if (lifecycle.phase != ServicePhase.RUNNING) return
@@ -89,38 +110,64 @@ class RemoteService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        val listener: (RemoteSnapshot) -> Unit = { snapshot -> publishNotification(snapshot) }
+        val listener: (RemoteSnapshot) -> Unit = { snapshot ->
+            // 상태 저장소는 폴링 스레드에서도 갱신되므로 알림 발행은 메인 스레드로 모은다.
+            handler.post { publishNotification(snapshot) }
+        }
         stateListener = listener
         RemoteWebState.store.addListener(listener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val plan = ServiceStartPlan.decide(
+            action = intent?.action,
+            extraUrl = intent?.getStringExtra(EXTRA_URL),
+            lastUrl = RemoteSettings.loadLastUrl(this),
+        )
+
         lifecycle.startRequested()
         startForeground(NOTIFICATION_ID, buildNotification(RemoteWebState.store.snapshot()))
         lifecycle.foregroundStarted()
         acquireLocks()
+
+        // 중지 요청은 WebView를 만들기 전에 먼저 걸러 낸다(불필요한 생성·재생 방지).
+        if (plan is ServiceStartAction.Stop) {
+            stopAndCleanup("알림 중지")
+            return START_NOT_STICKY
+        }
+
         ensureWebView()
 
-        when (intent?.action) {
-            ACTION_STOP -> {
-                stopAndCleanup("알림 중지")
-                return START_NOT_STICKY
-            }
-
-            ACTION_OPEN -> openRequested(intent.getStringExtra(EXTRA_URL))
-            else -> Unit
+        when (plan) {
+            is ServiceStartAction.Open -> openRequested(plan.url)
+            is ServiceStartAction.Resume -> resumeRequested(plan.lastUrl)
+            ServiceStartAction.Stop -> Unit
         }
 
         markRunning()
         handler.removeCallbacks(tick)
         handler.postDelayed(tick, TICK_MILLIS)
+        startPolling()
         return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * Android 15+: `dataSync` Foreground Service의 하루 6시간 한도가 끝나면 시스템이 부른다.
+     * 여기서 정리하지 않으면 프로세스가 강제 종료된다. 남은 상태를 알리고 스스로 멈춘다.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        RemoteWebState.store.update {
+            it.copy(lastCommand = "시스템 제한으로 중지됨(Android 15 dataSync 6시간) — 다시 시작해 주세요")
+        }
+        stopAndCleanup("시스템 제한 종료")
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
         handler.removeCallbacks(tick)
+        stopPolling()
         stateListener?.let { RemoteWebState.store.removeListener(it) }
         stateListener = null
         if (lifecycle.destroyed()) cleanup()
@@ -137,11 +184,33 @@ class RemoteService : Service() {
                 RemoteWebState.store.update {
                     it.copy(url = url, lastCommand = "열기 요청", phase = ServicePhase.RUNNING)
                 }
+                // 컨테이너가 내부에서 한 번 더 HTTPS를 확인한다(중복 검증이지만 값이 싸다).
                 RemoteWebContainer.loadUrl(url)
             }
 
             is UrlCheck.Invalid -> RemoteWebState.store.update {
                 it.copy(lastCommand = "열기 실패: ${checked.reason}")
+            }
+        }
+    }
+
+    /**
+     * `START_STICKY`로 인텐트 없이 되살아난 경우(프로세스 재시작) 마지막 주소를 다시 연다.
+     * 이게 없으면 서비스만 떠 있고 아무 페이지도 없는 반쪽 상태가 된다.
+     */
+    private fun resumeRequested(lastUrl: String?) {
+        RemoteWebContainer.setUserAgentMode(RemoteSettings.loadUserAgentMode(this), reload = false)
+        val url = lastUrl?.trim()?.takeIf { it.isNotEmpty() } ?: run {
+            RemoteWebState.store.update { it.copy(lastCommand = "재시작됨 · 열 주소 없음") }
+            return
+        }
+        when (RemoteWebContainer.loadUrl(url)) {
+            is UrlCheck.Valid -> RemoteWebState.store.update {
+                it.copy(url = url, lastCommand = "재시작 · 마지막 주소 복구")
+            }
+
+            is UrlCheck.Invalid -> RemoteWebState.store.update {
+                it.copy(lastCommand = "복구 실패: 주소를 다시 입력하세요")
             }
         }
     }
@@ -157,28 +226,22 @@ class RemoteService : Service() {
         stopSelf()
     }
 
-    /** WebView 파괴 + 락 해제 + 상태 초기화. 여러 번 불려도 안전하게 각 자원을 한 번만 정리한다. */
+    /** 폴링 중지 → WebView 파괴 → 락 해제 → 상태 초기화. 여러 번 불려도 안전하다. */
     private fun cleanup() {
         handler.removeCallbacks(tick)
+        stopPolling()
         RemoteWebContainer.destroy()
         releaseLocks()
         RemoteWebState.store.update {
-            it.copy(phase = ServicePhase.IDLE, playback = null, url = "", title = "")
+            it.copy(phase = ServicePhase.IDLE, playback = null, url = "", title = "", relayNote = "")
         }
         stopForegroundCompat()
     }
 
     private fun ensureWebView() {
-        RemoteWebContainer.obtain()
-        // 화면이 붙어 있지 않아도 재생되도록 크기를 0이 아닌 값으로 유지한다(WebView 렌더링 요구사항).
-        val view = RemoteWebContainer.peek() ?: return
-        if (view.parent == null && (view.width == 0 || view.height == 0)) {
-            view.measure(
-                android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
-                android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY),
-            )
-            view.layout(0, 0, view.measuredWidth, view.measuredHeight)
-        }
+        val view = RemoteWebContainer.obtain()
+        // 화면이 붙어 있지 않아도 재생·캡처가 되도록 크기를 0이 아닌 값으로 유지한다.
+        ScreenCapture.ensureMeasured(view)
     }
 
     private fun probePlayback() {
@@ -189,6 +252,39 @@ class RemoteService : Service() {
                 it.copy(playback = playback, url = view.url ?: it.url)
             }
         }
+    }
+
+    // ---- 중계 폴링 ----------------------------------------------------------
+
+    private fun startPolling() {
+        // 이미 돌고 있으면 그대로 둔다(설정은 매 주기 다시 읽으므로 재시작이 필요 없다).
+        if (poller?.isRunning == true) return
+        stopPolling()
+        val created = RelayPoller(
+            settings = { currentPollSettings() },
+            runner = commandRunner,
+            recentIds = recentCommandIds,
+            onStatus = { status -> publishRelayStatus(status) },
+        )
+        poller = created
+        created.start()
+    }
+
+    private fun stopPolling() {
+        poller?.stop()
+        poller = null
+    }
+
+    /** 매 폴링마다 현재 설정을 다시 읽는다 — 실행 중에 설정을 바꿔도 다음 주기에 반영된다. */
+    private fun currentPollSettings(): RelayPollSettings? {
+        val config = RelaySettings.load(this)
+        if (!config.isConfigured) return null
+        val token = SecretStoreFactory.get(this).getToken() ?: return null
+        return RelayPollSettings(relayUrl = config.relayUrl, token = token)
+    }
+
+    private fun publishRelayStatus(status: RelayStatus) {
+        RemoteWebState.store.update { it.copy(relayNote = status.label) }
     }
 
     // ---- 락 ---------------------------------------------------------------

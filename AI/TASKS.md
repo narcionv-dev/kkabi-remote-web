@@ -4,10 +4,14 @@
 
 ## 1. 역할 분담
 
+확정된 분담입니다(2026-12-16 · PR #1 검수 반영). 코드 작성·수정 권한은 **까바·주민균 님 양측 전담**이고,
+그 밖의 AI는 코드를 직접 쓰지 않고 기술 자료 수급과 의견 제시, 주민균 님 측 전달을 맡습니다.
+
 | 파트 | 담당 | 범위 |
 | --- | --- | --- |
-| **구현 PR** | 까바(`@narcion-spec`) 및 참여 AI | Android 모듈(`app/`), WebView 제어, Foreground Service·WakeLock, Cloudflare Worker(`worker/`), GitHub Actions CI, 테스트 |
-| **검수·병합·전달** | 까비 | PR 리뷰, RAM 누수·권한·토큰 처리 점검, `main` 병합(직접 푸시 허용), 최종 APK 검증·전달 |
+| **코드 작성·수정(전담)** | 까바(`@narcion-spec`), 주민균 님(`@joomingyun7`) 및 그 양측의 피클 | `app/`(Android·WebView·Service·명령 실행), `worker/`(Cloudflare Worker), 테스트, CI |
+| **검수·병합·전달** | 까비(주민균 님 측 피클) | PR 리뷰, RAM 누수·권한·토큰 처리 점검, `main` 병합, 최종 APK 검증·전달 |
+| **기술 자료 수급·의견 제시** | 그 밖의 참여 AI | 코드를 직접 수정하지 않음. 공식 문서·레퍼런스 조사, 설계 의견 제안, 주민균 님 측으로 메일·자료 전달 |
 
 ### 운영 규칙
 
@@ -20,8 +24,8 @@
 
 ### 완료 정의 (Definition of Done)
 
-- [x] `./gradlew assembleDebug` 성공, 단위 테스트 통과 (2026-12-16: 52개 통과)
-- [x] 위험 권한 0건 (`AndroidManifest.xml` 확인)
+- [x] `./gradlew assembleDebug` 성공, 단위 테스트 통과 (2026-12-16: ② 단계에서 앱 103개 + Worker 21개)
+- [x] 위험 권한 0건 (`AndroidManifest.xml` 확인 — ② 단계에서도 권한 추가 없음)
 - [x] 토큰·키 하드코딩 0건
 - [ ] RAM 누수 점검 결과 기록(전/후 `Pss Total`, 10회 open/close) — 실기기 필요
 - [x] README 또는 AI 문서에 동작 변경 반영 (`AI/CHANGELOG.md`)
@@ -46,16 +50,21 @@
 
 ### ② Worker 릴레이 + 명령 API
 
-- [ ] `worker/` Wrangler 프로젝트(`wrangler.toml`, `src/index.ts`), KV 네임스페이스 `CMDQ`·`RESULTS`
-- [ ] `POST /cmd` — Bearer 검증 → KV에 명령 저장(id, cmd, args, TTL 120초)
-- [ ] `GET /next` — 앱이 폴링, 대기 명령 1건 원자적 꺼내기(중복 실행 방지)
-- [ ] `POST /result` — 실행 결과 저장, `GET /result/:id`로 조회
-- [ ] 명령 5종 구현: `open`, `click`, `eval`, `state`, `screenshot`
-- [ ] 앱 쪽: 3초 폴링 루프(지수 백오프), 실패 시 재시도, 명령 실행은 메인 스레드 WebView API로
-- [ ] `screenshot`: `PixelCopy` → JPEG(품질 60, 최대 1080px) → base64 업로드
-- [ ] 배포 문서: `wrangler secret put RELAY_TOKEN`, 앱에 토큰 입력 경로(설정 화면)
+- [x] `worker/` Wrangler 프로젝트(`wrangler.toml`, `package.json`, `tsconfig.json`, `src/index.ts`), KV 네임스페이스 `CMDQ`·`RESULTS`
+- [x] `POST /cmd` — Bearer 검증 → KV에 명령 저장(id, cmd, args, TTL 120초), 허용 명령·인자 검증
+- [x] `GET /next` — 앱이 폴링, 대기 명령 1건 꺼내기(claim 키 + `cmd:` 삭제로 재배달 방지, 없으면 204)
+- [x] `POST /result` — 실행 결과 저장(TTL 600초), `GET /result/:id`로 조회
+- [x] 명령 5종 구현: `open`, `click`, `eval`, `state`, `screenshot`
+- [x] 앱 쪽: 3초 폴링 루프(지수 백오프 3→6→12…최대 60초), 실패 시 재시도, 명령 실행은 메인 스레드 WebView API로
+- [x] `screenshot`: `PixelCopy`(창에 붙어 있을 때) → 실패 시 `Canvas` draw → 최대 1080px → JPEG 품질 60 → base64
+- [x] 캡처 차단: 설정 토글 + 비밀번호 입력 포커스 감지 시 거부 응답
+- [x] 배포 문서: `worker/README.md`(`wrangler secret put RELAY_TOKEN`, 토큰 재발급 절차, 앱 설정 경로)
+- [x] (PR #1 검수) `dataSync` 6시간 제한 대응 — `Service.onTimeout(startId, fgsType)`에서 정리 후 `stopSelf`
+- [x] (PR #1 검수) `START_STICKY` null 인텐트 재시작 시 마지막 주소 복구 + 폴링 재개(`ServiceStartPlan`)
+- [x] (PR #1 검수) `RemoteWebContainer.loadUrl()` 내부 HTTPS 재검증, `AlertDialog` `onDestroy` 정리, `ACTION_STOP` 조기 반환(WebView 생성 전)
 
 **DoD**: 외부에서 `open`→`state`→`screenshot` 순으로 보내 실제 화면·재생 상태가 돌아오고, 잘못된 토큰은 401.
+(Worker 21개·앱 103개 테스트 통과, 실기기 왕복은 까비 검수 단계에서 확인)
 
 ### ③ 릴리즈·고정 서명 CI 및 APK 검증
 
@@ -72,8 +81,8 @@
 | 날짜 | 내용 | 상태 |
 | --- | --- | --- |
 | 2026-12-16 | 저장소 개설, README·AI/TASKS 초기 문서, `@narcion-spec` push 권한 초대 | 완료 |
-| 2026-12-16 | ① Android 골격 + 릴레이 설정 구조 구현(`feat/android-skeleton`) — 로컬 테스트 52개·`assembleDebug` 통과, 실기기 누수 점검 대기 | PR 검수 대기 |
-|  | ② Worker 릴레이 + 명령 API | 대기 |
+| 2026-12-16 | ① Android 골격 + 릴레이 설정 구조 구현(`feat/android-skeleton`) — 로컬 테스트 52개·`assembleDebug` 통과, 실기기 누수 점검 대기 | PR #1 병합 |
+| 2026-12-16 | ② Worker 릴레이·명령 API + 앱 폴링 클라이언트·명령 5종(`feat/worker-relay-and-commands`) — Worker 테스트 21개·앱 테스트 103개·`assembleDebug` 통과 | PR #2 검수 대기 |
 |  | ③ 릴리즈 CI·APK 검증 | 대기 |
 
 ## 4. 참고

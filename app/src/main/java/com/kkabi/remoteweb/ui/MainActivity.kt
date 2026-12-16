@@ -38,7 +38,13 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
 
-    private val stateListener: (RemoteSnapshot) -> Unit = { snapshot -> render(snapshot) }
+    /** 릴레이 설정 시트. 화면이 사라질 때(회전·종료) 반드시 닫아 창 누수를 막는다. */
+    private var relayDialog: AlertDialog? = null
+
+    private val stateListener: (RemoteSnapshot) -> Unit = { snapshot ->
+        // 상태는 폴링 스레드에서도 바뀌므로 화면 갱신은 항상 메인 스레드로 모은다.
+        runOnUiThread { render(snapshot) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -84,8 +90,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        dismissRelayDialog()
         RemoteWebContainer.detach()
         super.onDestroy()
+    }
+
+    /** `onDestroy` 시 열린 AlertDialog를 그대로 두면 WindowLeaked가 나고 Activity가 붙잡힌다. */
+    private fun dismissRelayDialog() {
+        val dialog = relayDialog ?: return
+        relayDialog = null
+        runCatching { if (dialog.isShowing) dialog.dismiss() }
     }
 
     // ---- 화면 -------------------------------------------------------------
@@ -127,11 +141,13 @@ class MainActivity : AppCompatActivity() {
 
     /** 릴레이 URL과 Bearer 토큰을 입력·교체하는 시트. 누구의 Worker든 자기 값을 넣어 쓸 수 있다. */
     private fun showRelaySettings() {
+        dismissRelayDialog()
         val view = DialogRelaySettingsBinding.inflate(layoutInflater)
         val storedTokenPresent = SecretStoreFactory.get(this).getToken().isNullOrBlank().not()
         val storedUrl = RelaySettings.load(this).relayUrl
 
         view.relayUrlInput.setText(storedUrl)
+        view.blockCaptureCheck.isChecked = RelaySettings.isCaptureBlocked(this)
         view.relayTokenInput.hint =
             if (storedTokenPresent) getString(R.string.relay_token_keep_hint) else getString(R.string.relay_token_hint)
         view.relayTokenState.text = getString(
@@ -159,6 +175,7 @@ class MainActivity : AppCompatActivity() {
                     is RelayCheck.No -> toast(tokenCheck.reason)
                     RelayCheck.Ok -> {
                         val newToken = view.relayTokenInput.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                        RelaySettings.setCaptureBlocked(this, view.blockCaptureCheck.isChecked)
                         val saved = RelaySettings.save(this, typedUrl, newToken)
                         view.relayTokenInput.setText("")
                         toast(
@@ -178,6 +195,10 @@ class MainActivity : AppCompatActivity() {
                 dialog.dismiss()
             }
         }
+        dialog.setOnDismissListener {
+            if (relayDialog === dialog) relayDialog = null
+        }
+        relayDialog = dialog
         dialog.show()
     }
 

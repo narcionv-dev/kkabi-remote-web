@@ -22,6 +22,8 @@ data class RemoteSnapshot(
     val relayUrl: String = "",
     /** Bearer 토큰은 값이 아니라 "설정됨" 여부만 갖는다(원문 노출 금지). */
     val relayConfigured: Boolean = false,
+    /** 중계 폴링 상태 한 줄(대기 중·실행·오류). 토큰은 들어가지 않는다. */
+    val relayNote: String = "",
     val updatedAtMillis: Long = 0L,
 ) {
     val running: Boolean get() = phase == ServicePhase.RUNNING || phase == ServicePhase.STARTING

@@ -8,6 +8,8 @@
     <string name="relay_token_state_placeholder">저장된 토큰 없음</string>
     <string name="relay_token_state">저장된 토큰: %1$s</string>
     <string name="relay_security_note">토큰은 기기 Keystore로 암호화해 저장하고, 화면·알림·로그에는 원문을 표시하지 않습니다.</string>
+    <string name="relay_block_capture">화면 캡처</string>
+    <string name="relay_block_capture_label">screenshot 명령 거부(민감한 화면 보호)</string>
     <string name="relay_save">저장</string>
     <string name="relay_clear">설정 삭제</string>
     <string name="relay_saved">릴레이 설정을 저장했습니다</string>
