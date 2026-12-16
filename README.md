@@ -20,7 +20,7 @@
 ```
 
 - **인바운드 포트 개방 없음**: 앱이 3초마다 Worker에 폴링하고 명령을 가져가는 구조라 NAT·통신사 망 뒤에서도 그대로 동작합니다. Termux·터널 설치가 필요 없습니다.
-- **Foreground Service(`dataSync`) + `PARTIAL_WAKE_LOCK`**: 화면이 꺼지거나 다른 앱이 앞에 있어도 재생과 폴링이 끊기지 않습니다. Android 15의 하루 6시간 제한(`onTimeout`)에서는 스스로 정리해 멈추고, 다시 시작하면 마지막 주소로 복구합니다.
+- **Foreground Service(`dataSync|mediaPlayback`) + `PARTIAL_WAKE_LOCK`**: 화면이 꺼지거나 다른 앱이 앞에 있어도 재생과 폴링이 끊기지 않습니다. 영상이 **재생 중일 때만 `mediaPlayback`** 타입으로 올리고, 일시정지·종료되면 `dataSync`로 내립니다(Android 15의 `dataSync` 하루 6시간 제한을 피하면서, 놀 때는 재생 서비스로 선언하지 않음). 재생 중에도 시스템이 `onTimeout`을 부르면 스스로 정리해 멈추고, 다시 시작하면 마지막 주소로 복구합니다.
 - **WebView**: 데스크톱/모바일 UA 전환, 미디어 자동재생 허용, 쿠키·세션 유지(로그인 1회), 파일 접근 차단.
 - **설정 화면**: 앱 안에서 자기 **릴레이 URL**(`https://…`)과 **Bearer 토큰**을 입력·교체합니다. 특정 도메인·토큰을 코드에 넣지 않아 누구의 Worker든 자기 것으로 쓸 수 있습니다. 토큰은 Android Keystore 기반 `EncryptedSharedPreferences`에만 저장하고, 화면·알림에는 `설정됨 / 미설정`만 표시합니다(원문 미노출).
 
@@ -53,7 +53,7 @@ Worker 엔드포인트와 배포 절차는 [worker/README.md](worker/README.md)�
 
 - Android: Kotlin, minSdk 26 / targetSdk 35, AGP 8.7.x, Gradle 8.9
 - 모듈: `app/` (Android), `worker/` (Cloudflare Worker, Wrangler)
-- APK: `main` 푸시 시 GitHub Actions에서 자동 빌드 → Actions 아티팩트
+- APK: `main` 푸시·PR에서 GitHub Actions(`.github/workflows/ci.yml`)가 단위 테스트·`assembleDebug`·Worker 검사를 돌리고 APK를 아티팩트(`kkabi-remote-web-v{versionName}`)로 올립니다. 고정 서명 키를 Secrets(`KEYSTORE_BASE64`·`KEYSTORE_PASSWORD`·`KEY_ALIAS`·`KEY_PASSWORD`)에 넣으면 release APK도 그 키로 서명해 SHA-256과 함께 올립니다(없으면 debug 서명으로 폴백)
 
 ## 역할 분담
 

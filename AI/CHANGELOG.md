@@ -2,7 +2,51 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
-## 2026-12-16 · 0.2.0 (debug) · `feat/worker-relay-and-commands`
+## 2026-12-16 · 0.2.0 (versionCode 2) · `feat/ci-and-mediaplayback-fgs`
+
+**범위**: MVP ③ 릴리즈·고정 서명 CI + 동적 `mediaPlayback` Foreground Service 전환 + ② 단계 검수 후 요청 3건.
+
+### A. 동적 `mediaPlayback` FGS 전환 (Android 15 대응)
+
+- `AndroidManifest.xml`: `FOREGROUND_SERVICE_MEDIA_PLAYBACK` 권한 추가, `RemoteService` `foregroundServiceType="dataSync|mediaPlayback"`(빌드된 APK에서 `0x3` 확인)
+- `state/FgsTypePlan.kt`(순수 Kotlin): `desiredMode(playback)` — `paused == false`면 `MEDIA_PLAYBACK`, 일시정지·종료·`<video>` 없음이면 `DATA_SYNC`. `nextMode(current, playback)` — 같은 타입이면 `null`(1초 주기 상태 읽기에서 `startForeground` 중복 호출 방지). `typeOf()`는 `ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC`(1)/`..._MEDIA_PLAYBACK`(2)와 같은 값(`javap -constants`로 확인)
+- `RemoteService`: 시작 시 항상 `dataSync`로 `ServiceCompat.startForeground`, 1초 재생 상태 확인에서 타입이 바뀔 때만 재선언. 전환이 실패해도(권한·시스템 정책) 이전 타입으로 계속 돌고 상태 줄에 까닭 기록. `cleanup()`에서 타입 기억을 지워 다음 시작이 `dataSync`로 다시 선언되게 함. `onTimeout(startId, fgsType)` 폴백(`stopSelf`)은 그대로 유지
+- 단위 테스트 8건(`FgsTypePlanTest`): 재생 중/일시정지/null, 버퍼링(`readyState` 0·2), 중복 호출 없음, 재생 종료 후 복귀, 타입 값, 재생↔정지 반복에서 전환 1회씩
+
+### B. ② 단계 검수 후 요청 3건
+
+1. `app/build.gradle.kts`: `versionCode = 2`, `versionName = "0.2.0"` 동기화. `KEYSTORE_PATH`(또는 `KEYSTORE_FILE`)·`KEYSTORE_PASSWORD`·`KEY_ALIAS`·`KEY_PASSWORD`가 모두 있고 키스토어 파일이 실제로 있을 때만 `signingConfigs.release`를 만들고, 없으면 `debug` 서명으로 폴백(빌드가 깨지지 않음). 키스토어·비밀번호는 커밋하지 않음(`.gitignore`에 `*.jks`·`*.keystore`·`/keystore/`·`*.apk.sha256`)
+2. `RemoteService`: `WifiLock.acquire()`를 `runCatching { ... }.getOrNull()`로 방어 — 락을 못 잡아도 재생은 계속
+3. `.github/workflows/ci.yml` 신규:
+   - 트리거: `push`(`main`) · `pull_request`(`main`), 같은 ref의 이전 실행은 취소(`concurrency`)
+   - `android` 작업: `actions/setup-java` JDK 17(temurin) + `android-actions/setup-android` → `./gradlew testDebugUnitTest` → `./gradlew assembleDebug` → (시크릿 있으면) 키스토어 base64 복원 후 `assembleRelease` → APK를 `kkabi-remote-web-v{versionName}-debug.apk` / `-release.apk`로 이름 정리(+release SHA-256) → `apksigner`로 서명자 DN·SHA-256 기록 → `aapt2 dump permissions`로 권한·`foregroundServiceType` 기록 및 위험 권한(`accessibility`·`SYSTEM_ALERT_WINDOW`·`READ_SMS`) 포함 시 실패 → 아티팩트 업로드(debug 필수, release는 있을 때만)
+   - `worker` 작업: Node 22 + `npm ci`(`worker/package-lock.json` 캐시) → `npm run typecheck` → `npm test`
+
+### C. 문서
+
+- `AI/TASKS.md` ③ 체크박스·진행 기록·DoD 갱신, `AI/CHANGELOG.md`(이 항목)·`README.md`(FGS 타입 설명·CI 줄) 갱신
+
+### 검증 결과
+
+| 항목 | 결과 |
+| --- | --- |
+| `./gradlew testDebugUnitTest` | 통과 — **111개**, 실패 0 (기존 103 + 신규 8) |
+| `./gradlew assembleDebug` | 성공 — `app/build/outputs/apk/debug/app-debug.apk`, `versionName 0.2.0` / `versionCode 2` |
+| `./gradlew assembleRelease` (시크릿 env + 테스트 키스토어) | 성공 — `apksigner verify --print-certs` = `CN=kkabi test, O=kkabi, C=KR`(고정 키로 서명됨을 확인). 같은 명령을 env 없이 돌리면 `CN=Android Debug`(폴백 확인) |
+| Worker `npm run typecheck` | 통과 — `tsc --noEmit`(src·test) |
+| Worker `npm test` | 통과 — **21개** |
+| `npm ci --dry-run` | 통과 — `package-lock.json` 동기화 정상(CI의 `npm ci` 가능) |
+| APK 권한(빌드 산출물 `aapt2 dump permissions`) | 7개 — `INTERNET`, `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `POST_NOTIFICATIONS`, `WAKE_LOCK`. 위험 권한 0건 |
+| `foregroundServiceType` | `0x3` = `dataSync|mediaPlayback` |
+
+### 남은 점검 (병합 전)
+
+- GitHub Actions에서 이 워크플로 첫 실행 로그 확인(PR #3 체크에서 확인)
+- 실기기 확인: VOD 재생 중 알림·`dumpsys activity service`에서 FGS 타입이 `mediaPlayback`으로 바뀌는지, 일시정지하면 `dataSync`로 돌아오는지
+- 실기기 RAM 누수(10회 open/close, `dumpsys meminfo`) — ① 단계부터 남아 있는 항목
+- 실제 배포용 고정 키스토어를 GitHub Secrets(`KEYSTORE_BASE64` 등)에 넣어야 release APK가 그 키로 서명됨(지금은 시크릿이 없으면 debug 서명)
+
+## 2026-12-16 · 0.1.0 (debug, ② 단계) · `feat/worker-relay-and-commands`
 
 **범위**: MVP ② Cloudflare Worker 릴레이·명령 API + 앱 폴링 클라이언트·명령 5종 실행기,
 그리고 PR #1 검수 참고사항 3건 반영.
