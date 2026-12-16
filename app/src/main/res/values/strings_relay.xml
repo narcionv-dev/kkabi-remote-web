@@ -1,0 +1,19 @@
+<resources>
+    <string name="relay_dialog_title">중계(Cloudflare Worker) 설정</string>
+    <string name="relay_url_label">릴레이 URL</string>
+    <string name="relay_url_hint">https://relay.example.workers.dev</string>
+    <string name="relay_token_label">Bearer 토큰</string>
+    <string name="relay_token_hint">Worker secret과 같은 값</string>
+    <string name="relay_token_keep_hint">비워 두면 저장된 토큰을 그대로 씁니다</string>
+    <string name="relay_token_state_placeholder">저장된 토큰 없음</string>
+    <string name="relay_token_state">저장된 토큰: %1$s</string>
+    <string name="relay_security_note">토큰은 기기 Keystore로 암호화해 저장하고, 화면·알림·로그에는 원문을 표시하지 않습니다.</string>
+    <string name="relay_save">저장</string>
+    <string name="relay_clear">설정 삭제</string>
+    <string name="relay_saved">릴레이 설정을 저장했습니다</string>
+    <string name="relay_saved_partial">저장했지만 아직 미설정 항목이 있습니다</string>
+    <string name="relay_cleared">릴레이 설정을 삭제했습니다</string>
+    <string name="action_cancel">취소</string>
+    <string name="action_relay_settings">릴레이 설정</string>
+    <string name="label_relay_placeholder">릴레이: 미설정</string>
+</resources>

@@ -1,0 +1,198 @@
+package com.kkabi.remoteweb.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.inputmethod.EditorInfo
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import com.kkabi.remoteweb.R
+import com.kkabi.remoteweb.databinding.ActivityMainBinding
+import com.kkabi.remoteweb.databinding.DialogRelaySettingsBinding
+import com.kkabi.remoteweb.relay.RelayCheck
+import com.kkabi.remoteweb.relay.RelayConfigValidator
+import com.kkabi.remoteweb.relay.RelaySettings
+import com.kkabi.remoteweb.relay.SecretMasking
+import com.kkabi.remoteweb.relay.SecretStoreFactory
+import com.kkabi.remoteweb.service.RemoteService
+import com.kkabi.remoteweb.state.RemoteSnapshot
+import com.kkabi.remoteweb.state.RemoteWebState
+import com.kkabi.remoteweb.state.ServicePhase
+import com.kkabi.remoteweb.state.StatusText
+import com.kkabi.remoteweb.state.UrlCheck
+import com.kkabi.remoteweb.state.UrlValidator
+import com.kkabi.remoteweb.web.RemoteSettings
+import com.kkabi.remoteweb.web.RemoteWebContainer
+
+/**
+ * 상태 표시 + 수동 조작 + 중계 설정 화면.
+ *
+ * WebView는 여기서 만들지 않고 [RemoteWebContainer]가 가진 것을 잠깐 붙였다 뗀다.
+ * 그래서 화면을 돌리거나 앱을 뒤로 보내도 재생 중인 WebView가 파괴되지 않는다.
+ * Bearer 토큰은 화면 상태에 넣지 않고 "설정됨/미설정"만 보여 준다.
+ */
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+
+    private val stateListener: (RemoteSnapshot) -> Unit = { snapshot -> render(snapshot) }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        binding.urlInput.setText(RemoteSettings.loadLastUrl(this))
+
+        binding.startButton.setOnClickListener {
+            ensureNotificationPermission()
+            RemoteService.start(this)
+        }
+        binding.stopButton.setOnClickListener { RemoteService.stop(this) }
+        binding.openButton.setOnClickListener { openFromInput() }
+        binding.uaButton.setOnClickListener { toggleUserAgent() }
+        binding.relaySettingsButton.setOnClickListener { showRelaySettings() }
+        binding.urlInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO) {
+                openFromInput()
+                true
+            } else {
+                false
+            }
+        }
+
+        RelaySettings.publish(this)
+        render(RemoteWebState.store.snapshot())
+        ensureNotificationPermission()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        RelaySettings.publish(this)
+        RemoteWebState.store.addListener(stateListener)
+        RemoteWebContainer.attachTo(binding.webHost)
+    }
+
+    override fun onStop() {
+        RemoteWebState.store.removeListener(stateListener)
+        // 서비스가 재생 중이면 화면에서 떼지 않는다(백그라운드 재생 유지). 화면이 사라질 때만 뗀다.
+        if (!RemoteWebState.store.snapshot().running) RemoteWebContainer.detach()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        RemoteWebContainer.detach()
+        super.onDestroy()
+    }
+
+    // ---- 화면 -------------------------------------------------------------
+
+    private fun render(snapshot: RemoteSnapshot) {
+        binding.statusLine.text = StatusText.connectionLine(snapshot)
+        binding.urlLine.text = getString(R.string.label_url_prefix, snapshot.url.ifBlank { "—" })
+        binding.titleLine.text = getString(R.string.label_title_prefix, snapshot.title.ifBlank { "—" })
+        binding.playbackLine.text =
+            getString(R.string.label_playback_prefix, snapshot.playback?.label ?: "—")
+        binding.lastCommandLine.text =
+            getString(R.string.label_last_command_prefix, snapshot.lastCommand.ifBlank { "없음" })
+        binding.relayLine.text = StatusText.relayLine(snapshot)
+        binding.uaButton.text = getString(R.string.ua_button_format, snapshot.uaMode.label)
+        binding.startButton.isEnabled = !snapshot.running
+        binding.stopButton.isEnabled = snapshot.phase != ServicePhase.IDLE
+    }
+
+    // ---- 동작 -------------------------------------------------------------
+
+    private fun openFromInput() {
+        when (val checked = UrlValidator.check(binding.urlInput.text?.toString())) {
+            is UrlCheck.Valid -> {
+                binding.urlInput.setText(checked.url)
+                ensureNotificationPermission()
+                RemoteService.open(this, checked.url)
+            }
+
+            is UrlCheck.Invalid -> toast(checked.reason)
+        }
+    }
+
+    private fun toggleUserAgent() {
+        val next = RemoteWebContainer.userAgentMode.toggled()
+        RemoteWebContainer.setUserAgentMode(next, reload = true)
+        RemoteSettings.saveUserAgentMode(this, next)
+        toast(getString(R.string.ua_changed, next.label))
+    }
+
+    /** 릴레이 URL과 Bearer 토큰을 입력·교체하는 시트. 누구의 Worker든 자기 값을 넣어 쓸 수 있다. */
+    private fun showRelaySettings() {
+        val view = DialogRelaySettingsBinding.inflate(layoutInflater)
+        val storedTokenPresent = SecretStoreFactory.get(this).getToken().isNullOrBlank().not()
+        val storedUrl = RelaySettings.load(this).relayUrl
+
+        view.relayUrlInput.setText(storedUrl)
+        view.relayTokenInput.hint =
+            if (storedTokenPresent) getString(R.string.relay_token_keep_hint) else getString(R.string.relay_token_hint)
+        view.relayTokenState.text = getString(
+            R.string.relay_token_state,
+            SecretMasking.mask(SecretStoreFactory.get(this).getToken()),
+        )
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.relay_dialog_title)
+            .setView(view.root)
+            .setPositiveButton(R.string.relay_save, null)
+            .setNeutralButton(R.string.relay_clear, null)
+            .setNegativeButton(R.string.action_cancel, null)
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val urlCheck = RelayConfigValidator.checkUrl(view.relayUrlInput.text?.toString())
+                if (urlCheck is UrlCheck.Invalid) {
+                    toast(urlCheck.reason)
+                    return@setOnClickListener
+                }
+                val typedUrl = (urlCheck as UrlCheck.Valid).url
+                when (val tokenCheck = RelayConfigValidator.check(typedUrl, view.relayTokenInput.text?.toString(), storedTokenPresent)) {
+                    is RelayCheck.No -> toast(tokenCheck.reason)
+                    RelayCheck.Ok -> {
+                        val newToken = view.relayTokenInput.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                        val saved = RelaySettings.save(this, typedUrl, newToken)
+                        view.relayTokenInput.setText("")
+                        toast(
+                            getString(
+                                if (saved.isConfigured) R.string.relay_saved else R.string.relay_saved_partial,
+                            ),
+                        )
+                        dialog.dismiss()
+                    }
+                }
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                RelaySettings.clear(this)
+                view.relayUrlInput.setText("")
+                view.relayTokenInput.setText("")
+                toast(getString(R.string.relay_cleared))
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
+    }
+
+    private fun ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private companion object {
+        const val REQUEST_NOTIFICATIONS = 1001
+    }
+}
