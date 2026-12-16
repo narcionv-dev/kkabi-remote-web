@@ -1,0 +1,27 @@
+# 까비 리모트 웹 중계 Worker — Wrangler 설정
+#
+# 배포 전에 KV 네임스페이스를 만들고 아래 id를 채웁니다(worker/README.md 참고).
+#   npx wrangler kv namespace create CMDQ
+#   npx wrangler kv namespace create RESULTS
+# 토큰은 파일에 쓰지 않고 secret으로 넣습니다: npx wrangler secret put RELAY_TOKEN
+name = "kkabi-remote-web-relay"
+main = "src/index.ts"
+compatibility_date = "2024-12-01"
+
+# 명령 큐(최대 120초) — 앱이 3초 주기로 비워 간다.
+[[kv_namespaces]]
+binding = "CMDQ"
+id = "REPLACE_WITH_CMDQ_NAMESPACE_ID"
+
+# 실행 결과(최대 10분) — 원격에서 /result/:id 로 확인한다.
+[[kv_namespaces]]
+binding = "RESULTS"
+id = "REPLACE_WITH_RESULTS_NAMESPACE_ID"
+
+# 선택: 기본값을 바꾸고 싶을 때만 [vars]로 덮어쓴다(토큰은 절대 여기 두지 않는다).
+# [vars]
+# COMMAND_TTL_SECONDS = "120"
+# RESULT_TTL_SECONDS = "600"
+
+[observability]
+enabled = true

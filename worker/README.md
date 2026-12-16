@@ -1,0 +1,116 @@
+# 까비 리모트 웹 중계 Worker
+
+공기계 안드로이드 앱과 원격(까비/원격 브라우저) 사이를 잇는 Cloudflare Worker입니다.
+앱이 **3초마다 `GET /next`로 폴링**해 명령을 가져가므로 기기 쪽 포트를 열 필요가 없습니다.
+
+```
+[원격]  POST /cmd  ──▶  KV CMDQ (TTL 120초)  ◀── 3초 폴링  GET /next  [공기계 앱]
+[원격]  GET /result/:id  ◀──  KV RESULTS (TTL 600초)  ◀──  POST /result  [공기계 앱]
+```
+
+## API
+
+모든 경로에 `Authorization: Bearer <RELAY_TOKEN>`이 필요합니다. 토큰이 없거나 틀리면 `401`.
+
+| 메서드·경로 | 본문 / 쿼리 | 응답 |
+| --- | --- | --- |
+| `POST /cmd` | `{ "cmd": "open", "args": { "url": "https://…" }, "id": "선택" }` | `202 { ok, id, cmd, at }` |
+| `GET /next` | — | `200 { command: { id, cmd, args, at } }` · 대기 없음이면 `204` |
+| `POST /result` | `{ "id": "…", "cmd": "open", "ok": true, "data": {…}, "error": null }` | `201 { ok, id, at }` |
+| `GET /result/:id` | — | `200 { id, cmd, ok, data, error, at }` · 없으면 `404` |
+| `GET /health` | — | `200 { ok, service, time }` (앱 설정 확인용) |
+
+### 명령 5종
+
+| 명령 | 인자 | 앱이 하는 일 |
+| --- | --- | --- |
+| `open` | `url` (https 필수) | WebView로 이동, `onPageFinished`(최대 15초) 뒤 `{ url, title }` |
+| `click` | `selector` 또는 `x`,`y` | CSS 요소 JS 클릭 또는 좌표 `MotionEvent` 전달 |
+| `eval` | `js` | `evaluateJavascript` 실행 결과(직렬화 가능 값) |
+| `state` | — | `{ url, title, video: { currentTime, duration, paused, readyState } }` |
+| `screenshot` | — | WebView 캡처 → 최대 1080px → JPEG 품질 60 → base64. 민감 화면이면 거부 |
+
+`open`의 `url`은 `https://`만 받습니다(앱도 같은 검사를 한 번 더 합니다).
+허용 목록에 없는 명령, 인자 누락은 `400`으로 거부하고 큐에 넣지 않습니다.
+
+## 처음 배포
+
+```bash
+cd worker
+npm install
+
+# 1) KV 네임스페이스 2개를 만들고 나온 id를 wrangler.toml에 채운다
+npx wrangler kv namespace create CMDQ
+npx wrangler kv namespace create RESULTS
+
+# 2) 토큰을 secret으로 넣는다(파일·git에 남기지 않는다)
+#    아래 명령이 물어보면 토큰을 붙여 넣는다. 생성은 예: openssl rand -base64 32
+npx wrangler secret put RELAY_TOKEN
+
+# 3) 배포
+npx wrangler deploy
+#    → https://kkabi-remote-web-relay.<계정>.workers.dev
+```
+
+배포 후 확인:
+
+```bash
+TOKEN='<위에서 넣은 토큰>'
+BASE='https://kkabi-remote-web-relay.<계정>.workers.dev'
+
+curl -s -o /dev/null -w '%{http_code}\n' "$BASE/health"                    # 401 (토큰 없음)
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/health"                   # {"ok":true,...}
+curl -s -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+     -d '{"cmd":"state","id":"smoke-1"}' "$BASE/cmd"                       # 202
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/next"                     # {"command":{...}}
+```
+
+## 앱에 넣기
+
+안드로이드 앱 → 상단 **릴레이 설정** → Worker 주소(`https://…workers.dev`)와 토큰을 붙여 넣고 저장.
+토큰은 Android Keystore 기반 `EncryptedSharedPreferences`에만 저장되고, 화면에는 `설정됨/미설정`만 표시됩니다.
+
+## 토큰 재발급(유출 의심 시)
+
+```bash
+npx wrangler secret put RELAY_TOKEN      # 새 값 입력 → 즉시 이전 토큰은 401
+```
+
+그다음 앱 설정에서 토큰만 새 값으로 바꿔 저장합니다(URL은 그대로).
+여러 기기를 쓰는 경우에도 같은 방식으로 한 번에 교체됩니다.
+
+## 로컬 개발
+
+```bash
+cp .dev.vars.example .dev.vars     # RELAY_TOKEN=... (git에 커밋되지 않음)
+npx wrangler dev --local           # KV는 로컬 미니플레어로 대체됨
+```
+
+## 테스트
+
+```bash
+npm test          # node --test — KV를 메모리로 흉내 내 fetch 핸들러를 그대로 검증 (Node 22.18+)
+npm run typecheck # tsc --noEmit (src + test)
+```
+
+테스트가 확인하는 것: 토큰 없음/오류/형식 오류 `401`, `RELAY_TOKEN` 미설정 시 전면 차단,
+명령 검증(허용 목록·인자·https), TTL 120초, FIFO 순서, 한 번 꺼낸 명령 재배달 방지,
+결과 저장·조회·404, 메서드/경로 오류, 큰 본문 `413`.
+
+## 중복 실행 방지에 대해 (정직한 한계)
+
+KV에는 원자적 pop/CAS가 없습니다. 그래서 `/next`는
+
+1. `claim:<id>` 키에 내 토큰을 쓰고
+2. 다시 읽어 내 값이 남아 있는지 확인한 뒤
+3. `cmd:` 키를 지웁니다.
+
+동시에 두 폴러가 같은 명령을 집으면 한쪽은 2)에서 자기 토큰이 아닌 값을 보고 건너뜁니다.
+다만 KV의 최종 일관성 때문에 **완전한 원자성은 보장되지 않습니다**. 그래서 앱도 최근 처리한
+명령 id 집합(`RecentCommandIds`)으로 한 번 더 걸러 이중 실행을 막습니다.
+엄격한 1회 실행이 꼭 필요해지면 Durable Object로 옮기면 되고, 위 API 계약은 그대로 쓸 수 있습니다.
+
+## 저장소에 넣지 않는 것
+
+`.dev.vars`, 실제 KV id가 채워진 개인 설정, 토큰 원문, `node_modules/`, `.wrangler/`는 커밋하지 않습니다.
+`wrangler.toml`에는 id 자리표시자(`REPLACE_WITH_...`)만 둡니다.
