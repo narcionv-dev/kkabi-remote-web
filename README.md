@@ -1,0 +1,61 @@
+# 까비 리모트 웹 (kkabi-remote-web)
+
+공기계 안드로이드폰을 한국 회선(집·매장 와이파이)에 물려 두고, 원격에서 **웹 페이지 열기 · 클릭 · 입력 · 재생 상태 확인 · 화면 캡처**를 지시해 대신 실행하는 앱입니다.
+
+협회 보수교육 VOD처럼 **한국 회선에서만 정상 재생되는 콘텐츠**를 공기계가 실제로 재생하고, 까비가 Worker 중계를 통해 원격으로 조작·확인합니다.
+
+## 왜 필요한가
+
+2026-12-16 아침, 원격 브라우저에서 협회 보수교육 VOD(`vod.optic.or.kr`)가 0초에서 멈췄습니다. 원인은 로그인·코덱이 아니라 **회선 속도**였습니다 — 영상이 1080p 단일 화질(약 4.6Mbps)인데 10초짜리 조각 하나를 받는 데 85초 이상 걸려, 다운로드가 재생 속도를 따라가지 못했습니다. 원격 브라우저의 서버 위치·회선은 바꿀 수 없으므로, **한국 회선에 물린 실제 기기**가 재생을 맡는 쪽으로 방향을 정했습니다.
+
+앱은 **본인 계정의 실제 재생·시청을 돕는 도구**입니다. 시청 없이 진도율·출석을 조작하는 용도로는 쓰지 않습니다(그런 요청은 구현하지 않습니다).
+
+## 구성
+
+```
+[까비 / 원격 브라우저]          [Cloudflare Worker 중계]            [공기계 Android 앱]
+ 명령 생성  ───────────────▶  POST /cmd   (Bearer 인증)  ──▶  KV 큐
+ 결과 확인  ◀───────────────  GET /result/:id  ◀──  앱: GET /next → 실행 → POST /result
+                                                         (3초 주기 폴링)
+```
+
+- **인바운드 포트 개방 없음**: 앱이 3초마다 Worker에 폴링하고 명령을 가져가는 구조라 NAT·통신사 망 뒤에서도 그대로 동작합니다. Termux·터널 설치가 필요 없습니다.
+- **Foreground Service(`dataSync`) + `PARTIAL_WAKE_LOCK`**: 화면이 꺼지거나 다른 앱이 앞에 있어도 재생과 폴링이 끊기지 않습니다.
+- **WebView**: 데스크톱/모바일 UA 전환, 미디어 자동재생 허용, 쿠키·세션 유지(로그인 1회), 파일 접근 차단.
+
+## 명령 API (MVP)
+
+| 명령 | 인자 | 동작 |
+| --- | --- | --- |
+| `open` | `url` | WebView로 이동, `onPageFinished`까지 대기 후 결과 반환 |
+| `click` | `selector` 또는 `x`,`y` | 요소 클릭 (JS 주입 또는 좌표 dispatch) |
+| `eval` | `js` | 페이지에서 JS 실행, 직렬화 가능한 결과 반환 |
+| `state` | — | 현재 URL·title·`<video>` 상태(`currentTime`·`duration`·`paused`·`readyState`) |
+| `screenshot` | — | WebView 영역 픽셀 캡처(`PixelCopy`) → JPEG → Worker 경유 전달 |
+
+명령·결과는 JSON입니다: `{ "id", "cmd", "args", "ok", "data", "error", "at" }`.
+명령은 **1회 실행**(id 재사용·재실행 방지), TTL 만료 시 폐기합니다.
+
+## 보안 원칙 (필수)
+
+1. **Bearer 토큰 인증** — 모든 Worker 엔드포인트는 `Authorization: Bearer <token>`을 요구합니다. 토큰은 Worker secret(`wrangler secret put`)과 앱의 `EncryptedSharedPreferences`에만 있고, **저장소에 절대 커밋하지 않습니다**(`.dev.vars`, `local.properties`, keystore는 `.gitignore`).
+2. **접근성 서비스(AccessibilityService) 미사용** — 조작은 앱 내부 WebView 안에서만 합니다. 위험 권한이 없어 Play 프로텍트·보안 앱 차단 위험이 없습니다.
+3. **HTTPS 전용** — cleartext 트래픽 금지, WebView `setAllowFileAccess(false)`·`setAllowContentAccess(false)`, `addJavascriptInterface` 노출 금지(명령 실행은 앱 내부 큐에서만).
+4. **레이트 리밋·실패 처리** — 잘못된 토큰은 401, 연속 실패는 백오프. 토큰 재발급 절차를 문서화합니다.
+5. **화면 캡처 범위** — MediaProjection 없이 WebView 영역만 캡처합니다. 비밀번호 입력 등 민감 화면 캡처는 앱 설정으로 거부할 수 있게 합니다.
+6. **매 빌드 전 RAM 누수 점검 필수** — `WebView.destroy()`·`stopSelf()` 경로 확인, 10회 열고 닫은 뒤 `adb shell dumpsys meminfo` 비교, debug 빌드 LeakCanary. 통과하지 못한 빌드는 APK로 전달하지 않습니다.
+
+## 기술 스택
+
+- Android: Kotlin, minSdk 26 / targetSdk 35, AGP 8.7.x, Gradle 8.9
+- 모듈: `app/` (Android), `worker/` (Cloudflare Worker, Wrangler)
+- APK: `main` 푸시 시 GitHub Actions에서 자동 빌드 → Actions 아티팩트
+
+## 역할 분담
+
+| 파트 | 담당 | 내용 |
+| --- | --- | --- |
+| 구현 PR | 까바 및 참여 AI | Android 골격, WebView·Service·WakeLock, Worker 릴레이, CI |
+| 검수·병합·APK | 까비 | PR 검토, RAM 누수·권한 점검, `main` 병합, 최종 APK 전달 |
+
+세부 마일스톤과 진행 체크리스트는 [AI/TASKS.md](AI/TASKS.md)에 있습니다.
