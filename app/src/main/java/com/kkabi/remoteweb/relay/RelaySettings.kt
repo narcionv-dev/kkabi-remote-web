@@ -14,6 +14,7 @@ object RelaySettings {
 
     private const val PREFS = "relay_settings"
     private const val KEY_URL = "relay_url"
+    private const val KEY_BLOCK_CAPTURE = "block_capture"
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -22,6 +23,16 @@ object RelaySettings {
         relayUrl = prefs(context).getString(KEY_URL, "").orEmpty(),
         tokenConfigured = !SecretStoreFactory.get(context).getToken().isNullOrBlank(),
     )
+
+    /**
+     * 화면 캡처 차단 토글(`screenshot` 명령 거부). 기본은 허용하지만, 비밀번호 입력 같은
+     * 민감 화면이 걱정되면 설정에서 켜 둔다. 켜면 명령은 이유와 함께 거부된다.
+     */
+    fun isCaptureBlocked(context: Context): Boolean = prefs(context).getBoolean(KEY_BLOCK_CAPTURE, false)
+
+    fun setCaptureBlocked(context: Context, blocked: Boolean) {
+        prefs(context).edit().putBoolean(KEY_BLOCK_CAPTURE, blocked).apply()
+    }
 
     /** [token]이 null이면 저장된 토큰을 그대로 둔다. 반환값은 저장 후 설정 상태. */
     fun save(context: Context, relayUrl: String, token: String?): RelayConfig {

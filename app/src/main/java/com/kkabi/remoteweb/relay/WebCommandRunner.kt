@@ -1,0 +1,288 @@
+package com.kkabi.remoteweb.relay
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.webkit.WebView
+import com.kkabi.remoteweb.state.PlaybackProbe
+import com.kkabi.remoteweb.state.UrlCheck
+import com.kkabi.remoteweb.web.RemoteSettings
+import com.kkabi.remoteweb.web.RemoteWebContainer
+import com.kkabi.remoteweb.web.ScreenCapture
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** 명령 실행기. [RelayPoller]가 폴링 스레드에서 부르고, 구현이 메인 스레드로 옮겨 실행한다. */
+interface CommandRunner {
+    fun run(command: RelayCommand, callback: (CommandOutcome) -> Unit)
+}
+
+/**
+ * 명령 5종 실행기.
+ *
+ * WebView API는 전부 메인 스레드에서만 만질 수 있으므로 [run]은 곧바로 메인 핸들러로 넘긴다.
+ * 결과 콜백은 메인 스레드에서 한 번만 불린다(중복·늦은 콜백은 [OnceCallback]이 막는다).
+ */
+class WebCommandRunner(
+    private val context: Context,
+    private val mainHandler: Handler = Handler(Looper.getMainLooper()),
+) : CommandRunner {
+
+    override fun run(command: RelayCommand, callback: (CommandOutcome) -> Unit) {
+        val once = OnceCallback(callback)
+        mainHandler.post {
+            try {
+                execute(command, once)
+            } catch (t: Throwable) {
+                once.fail("실행 오류(${t.javaClass.simpleName})")
+            }
+        }
+    }
+
+    private fun execute(command: RelayCommand, once: OnceCallback) {
+        val invalid = CommandParser.validate(command)
+        if (invalid != null) {
+            once.fail(invalid)
+            return
+        }
+        when (command.cmd) {
+            CommandName.OPEN -> open(command, once)
+            CommandName.CLICK -> click(command, once)
+            CommandName.EVAL -> eval(command, once)
+            CommandName.STATE -> state(once)
+            CommandName.SCREENSHOT -> screenshot(once)
+        }
+    }
+
+    // ---- open --------------------------------------------------------------
+
+    private fun open(command: RelayCommand, once: OnceCallback) {
+        val url = command.url
+        if (url == null) {
+            once.fail("open에는 url이 필요합니다")
+            return
+        }
+        when (val checked = RemoteWebContainer.loadUrl(url)) {
+            is UrlCheck.Invalid -> once.fail(checked.reason)
+
+            is UrlCheck.Valid -> {
+                RemoteSettings.saveLastUrl(context, checked.url)
+                // 로딩을 시작하기 전에 대기열에 먼저 넣는다(빠른 페이지에서 완료 신호를 놓치지 않게).
+                RemoteWebContainer.awaitPageFinished(PAGE_TIMEOUT_MILLIS) { event ->
+                    if (event.ok) {
+                        once.succeed(mapOf("url" to event.url, "title" to event.title))
+                    } else {
+                        once.fail(event.error ?: "페이지 로딩 실패")
+                    }
+                }
+                RemoteWebContainer.loadUrl(checked.url)
+            }
+        }
+    }
+
+    // ---- click -------------------------------------------------------------
+
+    private fun click(command: RelayCommand, once: OnceCallback) {
+        val selector = command.selector
+        if (selector != null) {
+            clickBySelector(selector, once)
+            return
+        }
+        val x = command.x
+        val y = command.y
+        if (x == null || y == null) {
+            once.fail("click에는 selector 또는 x·y가 필요합니다")
+            return
+        }
+        clickByPoint(x, y, once)
+    }
+
+    private fun clickBySelector(selector: String, once: OnceCallback) {
+        val view = RemoteWebContainer.obtain()
+        val script = "(function(){" +
+            "var sel=" + Json.stringify(selector) + ";" +
+            "var el=null;try{el=document.querySelector(sel);}catch(e){return JSON.stringify({ok:false,reason:'selector 형식 오류'});}" +
+            "if(!el){return JSON.stringify({ok:false,reason:'요소를 찾지 못했습니다'});}" +
+            "try{el.scrollIntoView({block:'center',inline:'center'});}catch(e){}" +
+            "var r=el.getBoundingClientRect();var cx=r.left+r.width/2;var cy=r.top+r.height/2;" +
+            "var opts={bubbles:true,cancelable:true,view:window,clientX:cx,clientY:cy};" +
+            "['pointerover','mouseover','mousedown','mouseup','click'].forEach(function(t){" +
+            "try{el.dispatchEvent(new MouseEvent(t,opts));}catch(e){}});" +
+            "return JSON.stringify({ok:true,tag:String(el.tagName||'')," +
+            "text:String((el.innerText||el.value||'')).slice(0,120)," +
+            "x:Math.round(cx),y:Math.round(cy)});})()"
+
+        val cancel = withTimeout(EVAL_TIMEOUT_MILLIS, once) { "요소 클릭 시간 초과" }
+        view.evaluateJavascript(script) { raw ->
+            cancel()
+            val parsed = StateProbe.parse(raw)
+            if (parsed == null) {
+                once.fail("요소 클릭 결과를 읽지 못했습니다")
+                return@evaluateJavascript
+            }
+            if (parsed["ok"] == true) {
+                once.succeed(
+                    mapOf(
+                        "tag" to parsed["tag"],
+                        "text" to parsed["text"],
+                        "x" to parsed["x"],
+                        "y" to parsed["y"],
+                    ),
+                )
+            } else {
+                once.fail(parsed["reason"]?.toString()?.takeIf { it.isNotBlank() } ?: "요소를 클릭하지 못했습니다")
+            }
+        }
+    }
+
+    private fun clickByPoint(x: Int, y: Int, once: OnceCallback) {
+        val view: WebView = RemoteWebContainer.obtain()
+        ScreenCapture.ensureMeasured(view)
+        val downTime = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x.toFloat(), y.toFloat(), 0)
+        val up = MotionEvent.obtain(downTime, downTime + TAP_HOLD_MILLIS, MotionEvent.ACTION_UP, x.toFloat(), y.toFloat(), 0)
+        try {
+            view.requestFocus()
+            view.dispatchTouchEvent(down)
+            view.dispatchTouchEvent(up)
+        } finally {
+            down.recycle()
+            up.recycle()
+        }
+        once.succeed(mapOf("x" to x, "y" to y, "clicked" to true))
+    }
+
+    // ---- eval --------------------------------------------------------------
+
+    private fun eval(command: RelayCommand, once: OnceCallback) {
+        val js = command.js
+        if (js.isNullOrBlank()) {
+            once.fail("eval에는 js가 필요합니다")
+            return
+        }
+        val view = RemoteWebContainer.obtain()
+        val cancel = withTimeout(EVAL_TIMEOUT_MILLIS, once) { "스크립트 실행 시간 초과" }
+        view.evaluateJavascript(js) { raw ->
+            cancel()
+            once.succeed(mapOf("result" to decodeJsValue(raw)))
+        }
+    }
+
+    // ---- state -------------------------------------------------------------
+
+    private fun state(once: OnceCallback) {
+        val view = RemoteWebContainer.obtain()
+        val cancel = withTimeout(EVAL_TIMEOUT_MILLIS, once) { "상태 확인 시간 초과" }
+        view.evaluateJavascript(StateProbe.SCRIPT) { raw ->
+            cancel()
+            val data = StateProbe.parse(raw)
+            if (data == null) {
+                once.succeed(
+                    mapOf(
+                        "url" to (view.url ?: ""),
+                        "title" to (view.title ?: ""),
+                        "video" to null,
+                    ),
+                )
+            } else {
+                once.succeed(
+                    mapOf(
+                        "url" to (data["url"] ?: view.url ?: ""),
+                        "title" to (data["title"] ?: view.title ?: ""),
+                        "readyState" to data["readyState"],
+                        "video" to data["video"],
+                    ),
+                )
+            }
+        }
+    }
+
+    // ---- screenshot --------------------------------------------------------
+
+    private fun screenshot(once: OnceCallback) {
+        val blocked = RelaySettings.isCaptureBlocked(context)
+        if (blocked) {
+            once.fail("설정에서 화면 캡처를 막아 두었습니다")
+            return
+        }
+
+        val view = RemoteWebContainer.obtain()
+        ScreenCapture.ensureMeasured(view)
+        val cancel = withTimeout(CAPTURE_TIMEOUT_MILLIS, once) { "화면 캡처 시간 초과" }
+        view.evaluateJavascript(ScreenshotPolicy.PASSWORD_FOCUS_SCRIPT) { raw ->
+            val decision = ScreenshotPolicy.decide(
+                blockedBySetting = blocked,
+                passwordFieldFocused = ScreenshotPolicy.passwordFocused(raw),
+            )
+            if (decision is CaptureDecision.Deny) {
+                cancel()
+                once.fail(decision.reason)
+                return@evaluateJavascript
+            }
+            ScreenCapture.capture(view, RemoteWebContainer.peekWindow(), mainHandler) { bitmap ->
+                cancel()
+                if (bitmap == null) {
+                    once.fail("화면을 캡처하지 못했습니다")
+                    return@capture
+                }
+                if (ScreenCapture.isBlank(bitmap)) {
+                    bitmap.recycle()
+                    once.fail("화면이 비어 있어 캡처를 보내지 않았습니다(앱을 화면에 띄운 뒤 다시 시도)")
+                    return@capture
+                }
+                val image = ScreenCapture.encodeJpeg(bitmap)
+                bitmap.recycle()
+                if (image == null) {
+                    once.fail("JPEG 변환에 실패했습니다")
+                    return@capture
+                }
+                once.succeed(
+                    mapOf(
+                        "format" to "jpeg",
+                        "width" to image.width,
+                        "height" to image.height,
+                        "quality" to image.quality,
+                        "base64" to image.base64,
+                    ),
+                )
+            }
+        }
+    }
+
+    // ---- 도우미 -------------------------------------------------------------
+
+    /** 제한 시간이 지나면 실패로 확정한다. 반환값은 콜백에서 불러 타이머를 끄는 함수. */
+    private fun withTimeout(timeoutMillis: Long, once: OnceCallback, reason: () -> String): () -> Unit {
+        val runnable = Runnable { once.fail(reason()) }
+        mainHandler.postDelayed(runnable, timeoutMillis)
+        return { mainHandler.removeCallbacks(runnable) }
+    }
+
+    private class OnceCallback(private val delegate: (CommandOutcome) -> Unit) {
+        private val delivered = AtomicBoolean(false)
+
+        fun deliver(outcome: CommandOutcome) {
+            if (delivered.compareAndSet(false, true)) delegate(outcome)
+        }
+
+        fun succeed(data: Map<String, Any?>) = deliver(CommandOutcome.Success(data))
+
+        fun fail(reason: String) = deliver(CommandOutcome.Failure(reason))
+    }
+
+    companion object {
+        const val PAGE_TIMEOUT_MILLIS = 15_000L
+        const val EVAL_TIMEOUT_MILLIS = 10_000L
+        const val CAPTURE_TIMEOUT_MILLIS = 15_000L
+        const val TAP_HOLD_MILLIS = 50L
+
+        /** `evaluateJavascript` 결과를 값으로 푼다. 문자열은 한 번 더 감싸여 오므로 벗겨 낸다. */
+        fun decodeJsValue(raw: String?): Any? {
+            val text = raw?.trim() ?: return null
+            if (text.isEmpty() || text == "null") return null
+            val unwrapped = PlaybackProbe.unwrap(text) ?: return text
+            return Json.parseOrNull(unwrapped) ?: unwrapped
+        }
+    }
+}

@@ -1,0 +1,51 @@
+package com.kkabi.remoteweb.relay
+
+import com.kkabi.remoteweb.state.PlaybackProbe
+
+/**
+ * 페이지 전체 상태(`state` 명령) 읽기·파싱.
+ * `<video>` 상태는 기존 [PlaybackProbe]와 같은 값을 쓰고, URL·title·문서 준비 상태를 함께 담는다.
+ */
+object StateProbe {
+
+    const val SCRIPT: String =
+        "(function(){var v=document.querySelector('video');var video=null;" +
+            "if(v){video={currentTime:(v.currentTime||0),duration:(v.duration||0),paused:!!v.paused," +
+            "readyState:(v.readyState||0),muted:!!v.muted};}" +
+            "return JSON.stringify({url:String(location.href||''),title:String(document.title||'')," +
+            "readyState:String(document.readyState||''),video:video});})()"
+
+    /** `evaluateJavascript` 결과(JSON으로 한 번 더 감싸인 문자열)를 객체로 푼다. */
+    fun parse(raw: String?): Map<String, Any?>? {
+        val unwrapped = PlaybackProbe.unwrap(raw) ?: return null
+        if (unwrapped.isBlank() || unwrapped == "null") return null
+        val value = Json.parseOrNull(unwrapped)
+        if (value !is Map<*, *>) return null
+        return value.entries.associate { it.key.toString() to it.value }
+    }
+
+    /** 화면에 보여 줄 한 줄 요약(마지막 명령 표시에 쓴다). */
+    fun summary(data: Map<String, Any?>?): String {
+        if (data == null) return "상태 없음"
+        val video = data["video"] as? Map<*, *>
+        if (video == null) return "영상 없음"
+        val paused = video["paused"] as? Boolean ?: true
+        val current = (video["currentTime"] as? Number)?.toDouble() ?: 0.0
+        val duration = (video["duration"] as? Number)?.toDouble() ?: 0.0
+        return (if (paused) "일시정지" else "재생 중") +
+            " · ${formatClock(current)} / ${formatClock(duration)}"
+    }
+
+    private fun formatClock(sec: Double): String {
+        if (sec.isNaN() || sec < 0.0) return "00:00"
+        val total = sec.toLong()
+        val hours = total / 3600
+        val minutes = (total % 3600) / 60
+        val seconds = total % 60
+        return if (hours > 0) {
+            "%d:%02d:%02d".format(hours, minutes, seconds)
+        } else {
+            "%02d:%02d".format(minutes, seconds)
+        }
+    }
+}
