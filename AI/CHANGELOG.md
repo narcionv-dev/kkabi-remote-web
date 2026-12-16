@@ -2,6 +2,22 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-16 · Worker 큐 단일 키 전환 (KV `list` 무료 한도 장애 복구) · `fix/kv-single-key-queue`
+
+**증상**: 두 Worker(`kkabi-remote-web-relay`, `kkabi-remote-web-relay-kkaba`)의 `GET /next`가 `500`(Cloudflare error 1101).
+
+**원인**: `store.ts`의 `takeNextCommand`가 폴링마다 `env.CMDQ.list()`를 호출 — 무료 플랜 `list` 1,000회/일 한도 초과(3초 폴링 = 28,800회/일).
+
+**수정** (`worker/src/store.ts`, `worker/test/worker.test.ts`, `worker/README.md`):
+
+- 큐를 **키 하나 `queue`에 `RelayCommand[]` JSON 배열**로 저장. `get`/`put`/`delete`만 사용, `list` 완전 제거, `claim:` 키도 제거
+- `enqueueCommand`: `queue`를 읽어 만료 항목 정리 → 새 명령 추가(`at` 오름차순, 같은 `at`은 `id` 순) → `put`(TTL 120초)
+- `takeNextCommand`: `queue`를 읽어 **비었으면 즉시 `null`(쓰기·삭제 0회)**. 만료·깨진 항목은 걸러내고 가장 오래된 1건을 꺼낸 뒤 남은 배열을 `put`(비었으면 `delete`). 깨진 JSON/배열이 아니면 키를 지우고 `204`(500으로 터지지 않음)
+- `expirationTtl`은 KV 최소값(60초)을 지키도록 `Math.max(60, ttl)`
+- 테스트: 메모리 KV에서 `list`를 아예 없애(호출 시 실패) `list` 0회를 강제. 빈 큐 폴링 get 1회·put 0·delete 0, FIFO, 같은 `at` 정렬, 만료·깨진 항목 정리, 200건 연속 수신, 왕복 — **28건 통과**, `tsc --noEmit`(src·test) 통과
+
+**남은 점검**: 없음(두 Worker 재배포·실서버 왕복 검증 완료).
+
 ## 2026-12-16 · 0.2.0 (versionCode 2) · `feat/ci-and-mediaplayback-fgs`
 
 **범위**: MVP ③ 릴리즈·고정 서명 CI + 동적 `mediaPlayback` Foreground Service 전환 + ② 단계 검수 후 요청 3건.

@@ -52,7 +52,7 @@
 
 - [x] `worker/` Wrangler 프로젝트(`wrangler.toml`, `package.json`, `tsconfig.json`, `src/index.ts`), KV 네임스페이스 `CMDQ`·`RESULTS`
 - [x] `POST /cmd` — Bearer 검증 → KV에 명령 저장(id, cmd, args, TTL 120초), 허용 명령·인자 검증
-- [x] `GET /next` — 앱이 폴링, 대기 명령 1건 꺼내기(claim 키 + `cmd:` 삭제로 재배달 방지, 없으면 204)
+- [x] `GET /next` — 앱이 폴링, 대기 명령 1건 꺼내기(단일 키 `queue` 배열에서 1건 제거, 없으면 204 — KV `list` 미사용으로 무료 한도 회피)
 - [x] `POST /result` — 실행 결과 저장(TTL 600초), `GET /result/:id`로 조회
 - [x] 명령 5종 구현: `open`, `click`, `eval`, `state`, `screenshot`
 - [x] 앱 쪽: 3초 폴링 루프(지수 백오프 3→6→12…최대 60초), 실패 시 재시도, 명령 실행은 메인 스레드 WebView API로
