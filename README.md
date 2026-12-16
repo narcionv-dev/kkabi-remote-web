@@ -22,6 +22,7 @@
 - **인바운드 포트 개방 없음**: 앱이 3초마다 Worker에 폴링하고 명령을 가져가는 구조라 NAT·통신사 망 뒤에서도 그대로 동작합니다. Termux·터널 설치가 필요 없습니다.
 - **Foreground Service(`dataSync`) + `PARTIAL_WAKE_LOCK`**: 화면이 꺼지거나 다른 앱이 앞에 있어도 재생과 폴링이 끊기지 않습니다.
 - **WebView**: 데스크톱/모바일 UA 전환, 미디어 자동재생 허용, 쿠키·세션 유지(로그인 1회), 파일 접근 차단.
+- **설정 화면**: 앱 안에서 자기 **릴레이 URL**(`https://…`)과 **Bearer 토큰**을 입력·교체합니다. 특정 도메인·토큰을 코드에 넣지 않아 누구의 Worker든 자기 것으로 쓸 수 있습니다. 토큰은 Android Keystore 기반 `EncryptedSharedPreferences`에만 저장하고, 화면·알림에는 `설정됨 / 미설정`만 표시합니다(원문 미노출).
 
 ## 명령 API (MVP)
 
@@ -38,7 +39,7 @@
 
 ## 보안 원칙 (필수)
 
-1. **Bearer 토큰 인증** — 모든 Worker 엔드포인트는 `Authorization: Bearer <token>`을 요구합니다. 토큰은 Worker secret(`wrangler secret put`)과 앱의 `EncryptedSharedPreferences`에만 있고, **저장소에 절대 커밋하지 않습니다**(`.dev.vars`, `local.properties`, keystore는 `.gitignore`).
+1. **Bearer 토큰 인증** — 모든 Worker 엔드포인트는 `Authorization: Bearer <token>`을 요구합니다. 토큰은 Worker secret(`wrangler secret put`)과 앱의 `EncryptedSharedPreferences`에만 있고, **저장소에 절대 커밋하지 않습니다**(`.dev.vars`, `local.properties`, keystore는 `.gitignore`). 앱 화면·알림·로그에는 토큰 원문을 표시하지 않고 `설정됨 / 미설정`과 마스킹된 길이만 보여 줍니다.
 2. **접근성 서비스(AccessibilityService) 미사용** — 조작은 앱 내부 WebView 안에서만 합니다. 위험 권한이 없어 Play 프로텍트·보안 앱 차단 위험이 없습니다.
 3. **HTTPS 전용** — cleartext 트래픽 금지, WebView `setAllowFileAccess(false)`·`setAllowContentAccess(false)`, `addJavascriptInterface` 노출 금지(명령 실행은 앱 내부 큐에서만).
 4. **레이트 리밋·실패 처리** — 잘못된 토큰은 401, 연속 실패는 백오프. 토큰 재발급 절차를 문서화합니다.

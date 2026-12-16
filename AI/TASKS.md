@@ -20,25 +20,29 @@
 
 ### 완료 정의 (Definition of Done)
 
-- [ ] `./gradlew assembleDebug` 성공, 단위 테스트 통과
-- [ ] 위험 권한 0건 (`AndroidManifest.xml` 확인)
-- [ ] 토큰·키 하드코딩 0건
-- [ ] RAM 누수 점검 결과 기록(전/후 `Pss Total`, 10회 open/close)
-- [ ] README 또는 AI 문서에 동작 변경 반영
+- [x] `./gradlew assembleDebug` 성공, 단위 테스트 통과 (2026-12-16: 52개 통과)
+- [x] 위험 권한 0건 (`AndroidManifest.xml` 확인)
+- [x] 토큰·키 하드코딩 0건
+- [ ] RAM 누수 점검 결과 기록(전/후 `Pss Total`, 10회 open/close) — 실기기 필요
+- [x] README 또는 AI 문서에 동작 변경 반영 (`AI/CHANGELOG.md`)
 
 ## 2. MVP 마일스톤
 
 ### ① Android 골격 (Gradle + WebView + WakeLock + ForegroundService)
 
-- [ ] `app/` 모듈 생성: Kotlin, minSdk 26, targetSdk 35, AGP 8.7.x, Gradle 8.9, `namespace = com.kkabi.remoteweb`
-- [ ] `MainActivity`: 상태 표시 화면(연결 상태, 현재 URL, 마지막 명령, 재생 시간) + 수동 URL 입력
-- [ ] `WebView`: JS·DOM storage·미디어 자동재생 허용, 쿠키 유지, 데스크톱/모바일 UA 전환, `setAllowFileAccess(false)`
-- [ ] `RemoteService`: Foreground Service(`dataSync`) + `PARTIAL_WAKE_LOCK` + `WifiLock`(옵션), 알림에 현재 URL·재생 시간 표시, 알림에서 중지
-- [ ] WebView는 Activity가 아니라 앱 범위 컨테이너가 소유(서비스 유지 중 화면 회전·백그라운드에서 재생이 끊기지 않게)
-- [ ] 권한: `INTERNET`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `POST_NOTIFICATIONS`, `WAKE_LOCK` 만 사용
-- [ ] 종료 시 정리: WebView `destroy()`, WakeLock 해제, Service `stopSelf()`
+- [x] `app/` 모듈 생성: Kotlin, minSdk 26, targetSdk 35, AGP 8.7.x, Gradle 8.9, `namespace = com.kkabi.remoteweb`
+- [x] `MainActivity`: 상태 표시 화면(연결 상태, 현재 URL, 마지막 명령, 재생 시간) + 수동 URL 입력
+- [x] `WebView`: JS·DOM storage·미디어 자동재생 허용, 쿠키 유지, 데스크톱/모바일 UA 전환, `setAllowFileAccess(false)`
+- [x] `RemoteService`: Foreground Service(`dataSync`) + `PARTIAL_WAKE_LOCK` + `WifiLock`(옵션), 알림에 현재 URL·재생 시간 표시, 알림에서 중지
+- [x] WebView는 Activity가 아니라 앱 범위 컨테이너가 소유(서비스 유지 중 화면 회전·백그라운드에서 재생이 끊기지 않게)
+- [x] 권한: `INTERNET`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `POST_NOTIFICATIONS`, `WAKE_LOCK` 만 사용(+ `ACCESS_NETWORK_STATE`)
+- [x] 종료 시 정리: WebView `destroy()`, WakeLock 해제, Service `stopSelf()`
+- [x] (까비 요청 2026-12-16) 릴레이 URL + Bearer 토큰 설정 시트 — 앱 내에서 입력·교체, 특정 도메인·토큰 하드코딩 없음, `https://` 검증
+- [x] (까비 요청 2026-12-16) 토큰 보안 저장 — Android Keystore 기반 `EncryptedSharedPreferences`(`EncryptedSecretStore`), 미지원/테스트용 `InMemorySecretStore` 분리, 화면·알림·로그 마스킹
+- [x] (까비 요청 2026-12-16) 상태 화면에 릴레이 `설정됨`/`미설정` 표시(폴링 루프는 ② 단계)
 
 **DoD**: 공기계에 설치해 URL을 열고, 화면을 꺼도 영상이 계속 재생되며, 앱 종료 후 메모리 누수 0.
+(로컬 빌드·단위 테스트 통과. 실기기 재생·누수 점검은 까비 검수 단계에서 확인)
 
 ### ② Worker 릴레이 + 명령 API
 
@@ -68,12 +72,13 @@
 | 날짜 | 내용 | 상태 |
 | --- | --- | --- |
 | 2026-12-16 | 저장소 개설, README·AI/TASKS 초기 문서, `@narcion-spec` push 권한 초대 | 완료 |
-|  | ① Android 골격 | 대기 |
+| 2026-12-16 | ① Android 골격 + 릴레이 설정 구조 구현(`feat/android-skeleton`) — 로컬 테스트 52개·`assembleDebug` 통과, 실기기 누수 점검 대기 | PR 검수 대기 |
 |  | ② Worker 릴레이 + 명령 API | 대기 |
 |  | ③ 릴리즈 CI·APK 검증 | 대기 |
 
 ## 4. 참고
 
 - 사용자 선택(2026-12-16 10:29): 공기계 원격 실행 앱 중 **웹·VOD 전용 APK** 방식, 연결 통로는 **방법 A(Cloudflare Worker 중계)**.
+- 까비 요청(2026-12-16): ① 단계에 **범용 릴레이 설정 구조**(누구나 자기 Worker URL·Bearer 토큰 입력, 토큰은 Keystore 암호화 저장·마스킹, 상태 화면에 설정됨/미설정)를 함께 넣는다.
 - 대상 기기: 공기계 안드로이드폰, 한국 회선(집·매장 와이파이) 상시 연결.
 - 주 사용 목적: 협회 보수교육 VOD 재생 확인, 이후 웹 기반 업무(체험단·설문·쇼핑 등) 자동화에도 같은 API를 재사용할 수 있음.

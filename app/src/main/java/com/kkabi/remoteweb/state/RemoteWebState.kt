@@ -1,0 +1,76 @@
+package com.kkabi.remoteweb.state
+
+import java.util.concurrent.CopyOnWriteArrayList
+
+/** 서비스 생명주기 단계. 알림·화면 표시 문구가 이 값을 따른다. */
+enum class ServicePhase {
+    IDLE,
+    STARTING,
+    RUNNING,
+    STOPPING,
+}
+
+/** 앱 전체가 공유하는 상태 스냅샷. 불변이라 어느 스레드에서 읽어도 안전하다. */
+data class RemoteSnapshot(
+    val phase: ServicePhase = ServicePhase.IDLE,
+    val url: String = "",
+    val title: String = "",
+    val uaMode: UserAgentMode = UserAgentMode.DESKTOP,
+    val lastCommand: String = "없음",
+    val playback: PlaybackStatus? = null,
+    /** 중계 URL. 비밀 정보가 아니므로 그대로 보여도 된다. */
+    val relayUrl: String = "",
+    /** Bearer 토큰은 값이 아니라 "설정됨" 여부만 갖는다(원문 노출 금지). */
+    val relayConfigured: Boolean = false,
+    val updatedAtMillis: Long = 0L,
+) {
+    val running: Boolean get() = phase == ServicePhase.RUNNING || phase == ServicePhase.STARTING
+}
+
+/**
+ * Activity·Service·(다음 단계의) 중계 루프가 같은 상태를 보게 하는 인메모리 저장소.
+ *
+ * 갱신은 [update]로만 하고, 바뀐 뒤에 리스너에게 알린다. 리스너 목록은 복사 후 순회하므로
+ * 콜백 안에서 등록을 풀어도 안전하다. Android 클래스에 기대지 않아 JVM 테스트로 검증한다.
+ */
+class RemoteWebStateStore {
+
+    private val listeners = CopyOnWriteArrayList<(RemoteSnapshot) -> Unit>()
+
+    @Volatile
+    private var current: RemoteSnapshot = RemoteSnapshot()
+
+    fun snapshot(): RemoteSnapshot = current
+
+    fun addListener(listener: (RemoteSnapshot) -> Unit) {
+        listeners.add(listener)
+        listener(current)
+    }
+
+    fun removeListener(listener: (RemoteSnapshot) -> Unit) {
+        listeners.remove(listener)
+    }
+
+    fun update(nowMillis: Long = System.currentTimeMillis(), transform: (RemoteSnapshot) -> RemoteSnapshot) {
+        val next = transform(current).copy(updatedAtMillis = nowMillis)
+        current = next
+        for (listener in listeners) listener(next)
+    }
+
+    /** 서비스가 끝난 뒤 남는 표시를 지운다. UA·릴레이 설정은 사용자가 고른 값이라 유지한다. */
+    fun reset() {
+        update {
+            RemoteSnapshot(
+                uaMode = it.uaMode,
+                relayUrl = it.relayUrl,
+                relayConfigured = it.relayConfigured,
+                lastCommand = it.lastCommand,
+            )
+        }
+    }
+}
+
+/** 프로세스 단일 저장소. Application이 만들어 두고 모두가 쓴다. */
+object RemoteWebState {
+    val store = RemoteWebStateStore()
+}
