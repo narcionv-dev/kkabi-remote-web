@@ -2,13 +2,18 @@
  * Worker 단위 테스트 — Cloudflare 런타임 없이 KV를 메모리로 흉내 내 `fetch` 핸들러를 그대로 부른다.
  *
  *   npm test          (= node --test test/*.test.ts, Node 22.18+ 타입 스트리핑)
+ *
+ * ## `list`는 일부러 없다
+ * 무료 플랜에서 KV `list`는 1,000회/일이라 3초 폴링에 한도가 찬다(2026-12-16 실장애).
+ * 그래서 FakeKV는 `list`를 아예 구현하지 않고, 호출되면 즉시 실패한다.
+ * 아래 테스트가 모두 통과한다는 것은 Worker 코드가 `list`를 한 번도 쓰지 않는다는 뜻이다.
  */
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import worker, { type Env } from "../src/index.ts";
-import { commandKey, resultKey } from "../src/store.ts";
+import { DEFAULT_COMMAND_TTL_SECONDS, QUEUE_KEY, resultKey } from "../src/store.ts";
 
 const TOKEN = "test-token-0123456789abcdef";
 const BASE = "https://relay.example.workers.dev";
@@ -18,14 +23,37 @@ interface Entry {
   expiresAt: number | null;
 }
 
-/** KVNamespace의 필요한 부분만 구현한 메모리 저장소. */
+interface Counts {
+  get: number;
+  put: number;
+  delete: number;
+  list: number;
+}
+
+/** KVNamespace의 필요한 부분만 구현한 메모리 저장소. `list`는 없음(무료 한도 회피 검증). */
 class FakeKV {
   readonly entries = new Map<string, Entry>();
+  readonly counts: Counts = { get: 0, put: 0, delete: 0, list: 0 };
+  private readonly store: string;
+  private readonly clock: () => number;
+
+  constructor(store = "CMDQ", clock: () => number = () => Date.now()) {
+    this.store = store;
+    this.clock = clock;
+  }
+
+  resetCounts(): void {
+    this.counts.get = 0;
+    this.counts.put = 0;
+    this.counts.delete = 0;
+    this.counts.list = 0;
+  }
 
   async get(key: string): Promise<string | null> {
+    this.counts.get += 1;
     const entry = this.entries.get(key);
     if (!entry) return null;
-    if (entry.expiresAt !== null && entry.expiresAt <= Date.now()) {
+    if (entry.expiresAt !== null && entry.expiresAt <= this.clock()) {
       this.entries.delete(key);
       return null;
     }
@@ -33,35 +61,32 @@ class FakeKV {
   }
 
   async put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void> {
+    this.counts.put += 1;
     const ttl = options?.expirationTtl;
     this.entries.set(key, {
       value,
-      expiresAt: typeof ttl === "number" ? Date.now() + ttl * 1000 : null,
+      expiresAt: typeof ttl === "number" ? this.clock() + ttl * 1000 : null,
     });
   }
 
   async delete(key: string): Promise<void> {
+    this.counts.delete += 1;
     this.entries.delete(key);
   }
 
-  async list(options?: { prefix?: string; limit?: number }): Promise<{ keys: { name: string }[] }> {
-    const prefix = options?.prefix ?? "";
-    const limit = options?.limit ?? 1000;
-    const names = [...this.entries.keys()]
-      .filter((name) => name.startsWith(prefix))
-      .sort()
-      .slice(0, limit);
-    return { keys: names.map((name) => ({ name })) };
+  list(): never {
+    this.counts.list += 1;
+    throw new Error("KV list는 무료 플랜 한도(1,000회/일) 때문에 쓰지 않는다");
   }
 
-  keysWithPrefix(prefix: string): string[] {
-    return [...this.entries.keys()].filter((name) => name.startsWith(prefix)).sort();
+  keys(): string[] {
+    return [...this.entries.keys()].sort();
   }
 }
 
 function makeEnv(): { env: Env; cmdq: FakeKV; results: FakeKV } {
-  const cmdq = new FakeKV();
-  const results = new FakeKV();
+  const cmdq = new FakeKV("CMDQ");
+  const results = new FakeKV("RESULTS");
   const env = {
     CMDQ: cmdq as unknown as KVNamespace,
     RESULTS: results as unknown as KVNamespace,
@@ -95,6 +120,13 @@ function call(env: Env, options: CallOptions = {}): Promise<Response> {
 
 async function jsonOf<T>(response: Response): Promise<T> {
   return (await response.json()) as T;
+}
+
+/** `queue` 키에 담긴 배열을 읽는다. */
+function queueOf(cmdq: FakeKV): unknown[] {
+  const entry = cmdq.entries.get(QUEUE_KEY);
+  if (!entry) return [];
+  return JSON.parse(entry.value) as unknown[];
 }
 
 // ---- 인증 ----------------------------------------------------------------
@@ -138,7 +170,7 @@ test("올바른 토큰이면 health가 열린다", async () => {
 
 // ---- POST /cmd -----------------------------------------------------------
 
-test("명령을 넣으면 202와 id를 돌려주고 KV에 TTL과 함께 남는다", async () => {
+test("명령을 넣으면 202와 id를 돌려주고 queue 키에 TTL과 함께 남는다", async () => {
   const { env, cmdq } = makeEnv();
   const response = await call(env, {
     method: "POST",
@@ -152,11 +184,21 @@ test("명령을 넣으면 202와 id를 돌려주고 KV에 TTL과 함께 남는�
   assert.equal(body.cmd, "open");
   assert.ok(body.at > 0);
 
-  const stored = cmdq.entries.get(commandKey(body.at, "c1"));
-  assert.ok(stored, "명령이 저장되어야 한다");
+  // 명령은 단일 키 `queue`의 배열로만 저장된다(cmd: 개별 키 없음).
+  assert.deepEqual(cmdq.keys(), [QUEUE_KEY]);
+  const stored = cmdq.entries.get(QUEUE_KEY);
+  assert.ok(stored, "큐 키가 있어야 한다");
   assert.ok(stored.expiresAt !== null, "TTL이 걸려야 한다");
   const ttlSec = (stored.expiresAt! - Date.now()) / 1000;
-  assert.ok(ttlSec > 100 && ttlSec <= 120, `TTL은 120초 근처여야 한다 (실제 ${ttlSec})`);
+  assert.ok(
+    ttlSec > DEFAULT_COMMAND_TTL_SECONDS - 20 && ttlSec <= DEFAULT_COMMAND_TTL_SECONDS,
+    `TTL은 ${DEFAULT_COMMAND_TTL_SECONDS}초 근처여야 한다 (실제 ${ttlSec})`,
+  );
+
+  const queued = queueOf(cmdq) as { id: string; cmd: string; args: { url: string } }[];
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].id, "c1");
+  assert.equal(queued[0].args.url, "https://vod.optic.or.kr/play");
 });
 
 test("id를 생략하면 서버가 만든다", async () => {
@@ -166,11 +208,21 @@ test("id를 생략하면 서버가 만든다", async () => {
   assert.match(body.id, /^[A-Za-z0-9_-]{1,64}$/);
 });
 
+test("명령을 넣을 때 만료된 항목은 함께 정리된다", async () => {
+  const { env, cmdq } = makeEnv();
+  const stale = { id: "stale", cmd: "state", args: {}, at: Date.now() - (DEFAULT_COMMAND_TTL_SECONDS + 1) * 1000 };
+  await cmdq.put(QUEUE_KEY, JSON.stringify([stale]), { expirationTtl: 120 });
+
+  await call(env, { method: "POST", path: "/cmd", body: { id: "fresh", cmd: "state" } });
+  const queued = queueOf(cmdq) as { id: string }[];
+  assert.deepEqual(queued.map((item) => item.id), ["fresh"]);
+});
+
 test("허용되지 않은 명령은 400", async () => {
   const { env, cmdq } = makeEnv();
   const response = await call(env, { method: "POST", path: "/cmd", body: { cmd: "reboot" } });
   assert.equal(response.status, 400);
-  assert.equal(cmdq.keysWithPrefix("cmd:").length, 0);
+  assert.equal(cmdq.entries.size, 0);
 });
 
 test("명령별 필수 인자를 검사한다", async () => {
@@ -215,6 +267,20 @@ test("대기 명령이 없으면 204", async () => {
   assert.equal(await response.text(), "");
 });
 
+test("빈 큐 폴링은 get 1회뿐 — 쓰기·삭제 0회 (list 한도 회피의 핵심)", async () => {
+  const { env, cmdq } = makeEnv();
+  cmdq.resetCounts();
+
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal((await call(env, { path: "/next" })).status, 204);
+  }
+
+  assert.equal(cmdq.counts.get, 5, "폴링 1회당 get 1회");
+  assert.equal(cmdq.counts.put, 0, "빈 큐에서는 put이 없어야 한다");
+  assert.equal(cmdq.counts.delete, 0, "빈 큐에서는 delete가 없어야 한다");
+  assert.equal(cmdq.counts.list, 0, "list는 절대 쓰지 않는다");
+});
+
 test("먼저 넣은 명령이 먼저 나온다", async () => {
   const { env } = makeEnv();
   for (const id of ["a", "b", "c"]) {
@@ -229,9 +295,28 @@ test("먼저 넣은 명령이 먼저 나온다", async () => {
   assert.equal((await call(env, { path: "/next" })).status, 204);
 });
 
-test("꺼낸 명령은 큐에서 사라지고 claim 키가 남는다", async () => {
+test("같은 시각(at)에 들어온 명령도 id 순서로 결정적으로 나온다", async () => {
+  const { env, cmdq } = makeEnv();
+  const at = Date.now();
+  await cmdq.put(
+    QUEUE_KEY,
+    JSON.stringify([
+      { id: "z", cmd: "state", args: {}, at },
+      { id: "a", cmd: "state", args: {}, at },
+    ]),
+    { expirationTtl: 120 },
+  );
+
+  const first = await jsonOf<{ command: { id: string } }>(await call(env, { path: "/next" }));
+  const second = await jsonOf<{ command: { id: string } }>(await call(env, { path: "/next" }));
+  assert.deepEqual([first.command.id, second.command.id], ["a", "z"]);
+});
+
+test("꺼낸 명령은 큐에서 사라지고 남은 명령만 다시 쓰인다", async () => {
   const { env, cmdq } = makeEnv();
   await call(env, { method: "POST", path: "/cmd", body: { id: "once", cmd: "screenshot" } });
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  await call(env, { method: "POST", path: "/cmd", body: { id: "later", cmd: "state" } });
 
   const response = await call(env, { path: "/next" });
   assert.equal(response.status, 200);
@@ -239,20 +324,84 @@ test("꺼낸 명령은 큐에서 사라지고 claim 키가 남는다", async () 
   assert.equal(body.command.id, "once");
   assert.equal(body.command.cmd, "screenshot");
 
-  assert.equal(cmdq.keysWithPrefix("cmd:").length, 0);
-  assert.deepEqual(cmdq.keysWithPrefix("claim:"), ["claim:once"]);
+  // 남은 1건만 큐에 있고, 개별 `cmd:`·`claim:` 키는 만들지 않는다.
+  assert.deepEqual(
+    (queueOf(cmdq) as { id: string }[]).map((item) => item.id),
+    ["later"],
+  );
+  assert.deepEqual(cmdq.keys(), [QUEUE_KEY]);
+
+  const last = await jsonOf<{ command: { id: string } }>(await call(env, { path: "/next" }));
+  assert.equal(last.command.id, "later");
+  assert.equal(cmdq.entries.has(QUEUE_KEY), false, "마지막 명령을 꺼내면 큐 키를 지운다");
   assert.equal((await call(env, { path: "/next" })).status, 204);
 });
 
 test("만료된 명령은 꺼내지 않는다", async () => {
   const { env, cmdq } = makeEnv();
-  await cmdq.put(commandKey(Date.now(), "stale"), JSON.stringify({ id: "stale", cmd: "state", args: {}, at: Date.now() }), {
-    expirationTtl: 1,
+  const at = Date.now() - (DEFAULT_COMMAND_TTL_SECONDS + 1) * 1000;
+  await cmdq.put(QUEUE_KEY, JSON.stringify([{ id: "stale", cmd: "state", args: {}, at }]), {
+    expirationTtl: 120,
   });
-  const stale = cmdq.entries.get(commandKey(Date.now(), "stale"));
-  assert.ok(stale);
-  stale.expiresAt = Date.now() - 1;
 
+  assert.equal((await call(env, { path: "/next" })).status, 204);
+  assert.equal(cmdq.entries.has(QUEUE_KEY), false, "쓸 수 있는 항목이 없으면 큐 키를 비운다");
+});
+
+test("큐가 깨진 JSON이면 지우고 204 (500으로 터지지 않는다)", async () => {
+  const { env, cmdq } = makeEnv();
+  await cmdq.put(QUEUE_KEY, "{not an array", { expirationTtl: 120 });
+  assert.equal((await call(env, { path: "/next" })).status, 204);
+  assert.equal(cmdq.entries.has(QUEUE_KEY), false);
+
+  await cmdq.put(QUEUE_KEY, JSON.stringify({ id: "obj" }), { expirationTtl: 120 });
+  assert.equal((await call(env, { path: "/next" })).status, 204);
+  assert.equal(cmdq.entries.has(QUEUE_KEY), false);
+});
+
+test("배열 안의 깨진 항목은 걸러내고 유효한 명령만 준다", async () => {
+  const { env, cmdq } = makeEnv();
+  const at = Date.now();
+  await cmdq.put(
+    QUEUE_KEY,
+    JSON.stringify([
+      null,
+      "junk",
+      { id: 12, cmd: "state", args: {}, at },
+      { id: "bad-cmd", cmd: "reboot", args: {}, at },
+      { id: "good", cmd: "eval", args: { js: "1+1" }, at },
+    ]),
+    { expirationTtl: 120 },
+  );
+
+  const body = await jsonOf<{ command: { id: string; cmd: string; args: { js: string } } }>(
+    await call(env, { path: "/next" }),
+  );
+  assert.equal(body.command.id, "good");
+  assert.equal(body.command.cmd, "eval");
+  assert.equal(body.command.args.js, "1+1");
+  assert.equal(cmdq.entries.has(QUEUE_KEY), false);
+});
+
+test("명령 200건도 폴링 1회당 get 1회로 차례로 나온다", async () => {
+  const { env, cmdq } = makeEnv();
+  for (let i = 0; i < 200; i += 1) {
+    await call(env, { method: "POST", path: "/cmd", body: { id: `q${String(i).padStart(3, "0")}`, cmd: "state" } });
+  }
+
+  cmdq.resetCounts();
+  const seen: string[] = [];
+  for (let i = 0; i < 200; i += 1) {
+    const body = await jsonOf<{ command: { id: string } }>(await call(env, { path: "/next" }));
+    seen.push(body.command.id);
+  }
+  assert.equal(seen[0], "q000");
+  assert.equal(seen[199], "q199");
+  assert.equal(new Set(seen).size, 200, "같은 명령이 두 번 나오면 안 된다");
+  assert.equal(cmdq.counts.get, 200, "폴링 1회당 get 1회");
+  assert.equal(cmdq.counts.put, 199, "남은 배열을 쓰는 put 1회(마지막 1건은 delete)");
+  assert.equal(cmdq.counts.delete, 1, "마지막 1건은 delete");
+  assert.equal(cmdq.counts.list, 0, "list는 절대 쓰지 않는다");
   assert.equal((await call(env, { path: "/next" })).status, 204);
 });
 
@@ -322,4 +471,30 @@ test("큰 본문은 413", async () => {
   const headers = new Headers({ authorization: `Bearer ${TOKEN}`, "content-length": String(9 * 1024 * 1024) });
   const response = await worker.fetch(new Request(`${BASE}/cmd`, { method: "POST", headers, body: "{}" }), env);
   assert.equal(response.status, 413);
+});
+
+// ---- 왕복(엔드투엔드) -----------------------------------------------------
+
+test("cmd → next → result → result/:id 왕복", async () => {
+  const { env, cmdq, results } = makeEnv();
+
+  const queued = await call(env, { method: "POST", path: "/cmd", body: { id: "e2e", cmd: "state" } });
+  assert.equal(queued.status, 202);
+
+  const next = await jsonOf<{ command: { id: string; cmd: string } }>(await call(env, { path: "/next" }));
+  assert.equal(next.command.id, "e2e");
+
+  const saved = await call(env, {
+    method: "POST",
+    path: "/result",
+    body: { id: "e2e", cmd: "state", ok: true, data: { url: "https://x.example" } },
+  });
+  assert.equal(saved.status, 201);
+
+  const read = await jsonOf<{ id: string; ok: boolean }>(await call(env, { path: "/result/e2e" }));
+  assert.equal(read.id, "e2e");
+  assert.equal(read.ok, true);
+
+  assert.equal(cmdq.counts.list + results.counts.list, 0, "왕복 전체에서 list 0회");
+  assert.equal((await call(env, { path: "/next" })).status, 204);
 });
