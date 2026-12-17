@@ -1,13 +1,22 @@
 <resources>
     <string name="app_name">까비 리모트 웹</string>
 
-    <string name="status_idle">중지됨</string>
+    <string name="status_idle">중지</string>
     <string name="label_url_placeholder">URL: —</string>
     <string name="label_title_placeholder">제목: —</string>
     <string name="label_playback_placeholder">재생: —</string>
     <string name="label_last_command_placeholder">마지막: 없음</string>
     <string name="label_poll_placeholder">폴링: —</string>
     <string name="label_mode_placeholder">모드: —</string>
+
+    <!-- 상단 요약(배지 · 폴링 · 마지막 명령) 기본 문구. 실제 값은 render에서 채운다. -->
+    <string name="label_chip_placeholder">릴레이 미설정 · 화면 유지 · 활성(3초)</string>
+    <string name="label_poll_summary_placeholder">폴링 · 아직 기록 없음</string>
+    <string name="label_command_summary_placeholder">마지막 명령 · 없음</string>
+
+    <!-- 웹 화면 안내 카드 기본 문구(실제 값은 WebPlaceholderPlan이 정한다) -->
+    <string name="placeholder_title_placeholder">원격 대기 중</string>
+    <string name="placeholder_message_placeholder">명령이 오면 여기에 페이지가 열립니다.</string>
 
     <!-- 화면 꺼짐 방지·최저 밝기 토글(기본 ON, 설정은 회전·재시작 뒤에도 유지) -->
     <string name="screen_keep_on_label">화면 꺼짐 방지</string>
@@ -20,11 +29,24 @@
 
     <string name="action_start">시작</string>
     <string name="action_stop">중지</string>
-    <string name="action_open">열기</string>
+    <string name="action_open">이동</string>
+    <string name="action_refresh">새로고침</string>
+    <string name="action_refresh_short">↻</string>
     <string name="action_ua_desktop">UA: 데스크톱</string>
     <string name="ua_button_format">UA: %1$s</string>
     <string name="ua_changed">UA: %1$s로 전환</string>
     <string name="hint_url">주소 (https://…)</string>
+
+    <!-- 접고 펼치기 -->
+    <string name="action_settings_show">설정 ▾</string>
+    <string name="action_settings_hide">설정 ▴</string>
+    <string name="action_details_show">자세히 ▾</string>
+    <string name="action_details_hide">자세히 ▴</string>
+
+    <!-- 안내 문구 -->
+    <string name="toast_relay_address">중계 서버 주소예요 — 웹 페이지 주소를 넣어 주세요</string>
+    <string name="toast_refreshed">화면을 새로고침했어요</string>
+    <string name="toast_refresh_none">새로고침할 페이지가 없어요 — 주소를 넣고 ‘이동’을 눌러 주세요</string>
 
     <string name="notif_channel_name">원격 웹 실행</string>
     <string name="notif_channel_desc">공기계에서 웹·VOD를 계속 재생하는 동안 표시됩니다.</string>

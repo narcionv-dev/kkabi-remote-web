@@ -55,6 +55,48 @@ object StatusText {
     }
 
     /**
+     * 상태 배지 옆 한 줄. 예: `릴레이 연결됨 · 화면 유지 · 활성(3초)`
+     * 좁은 화면에서 두 줄까지 접히므로 항목은 세 개까지만 둔다.
+     */
+    fun stateChips(snapshot: RemoteSnapshot): String = listOf(
+        if (snapshot.relayConfigured) "릴레이 연결됨" else "릴레이 미설정",
+        if (snapshot.screenAwake) "화면 유지" else "화면 꺼짐 방지 OFF",
+        if (snapshot.standby) "절전(30초)" else "활성(3초)",
+    ).joinToString(" · ")
+
+    /**
+     * 압축 폴링 줄(상단 요약). 알림용 [PollReportText.compact]를 그대로 쓰고, 기록이 없을 때만
+     * 짧은 안내로 바꾼다 — 상세 줄은 [pollLine]이 따로 있다.
+     */
+    fun pollSummary(snapshot: RemoteSnapshot, zone: ZoneId = ZoneId.systemDefault()): String {
+        val report = snapshot.poll
+            ?: return if (snapshot.relayConfigured) "폴링 · 아직 기록 없음" else "폴링 · 릴레이 미설정"
+        return PollReportText.compact(report, zone) ?: "폴링 · 중지됨"
+    }
+
+    /** 압축 명령 줄. 예: `마지막 명령 · 원격 깨우기 · 3분 전` */
+    fun commandSummary(snapshot: RemoteSnapshot, nowMillis: Long): String {
+        val command = snapshot.lastCommand.trim().ifBlank { "없음" }
+        val whenText = relativeTime(snapshot.lastCommandAtMillis, nowMillis)
+        return if (whenText.isEmpty()) "마지막 명령 · $command" else "마지막 명령 · $command · $whenText"
+    }
+
+    /**
+     * 얼마나 지났는지: `방금` / `3분 전` / `2시간 전` / `1일 전`. 기록이 없으면(0 이하) 빈 문자열.
+     * 기기 시계가 뒤로 가도 음수가 되지 않게 0으로 눌러 둔다.
+     */
+    fun relativeTime(atMillis: Long, nowMillis: Long): String {
+        if (atMillis <= 0L) return ""
+        val diff = (nowMillis - atMillis).coerceAtLeast(0L)
+        if (diff < 60_000L) return "방금"
+        val minutes = diff / 60_000L
+        if (minutes < 60L) return "${minutes}분 전"
+        val hours = minutes / 60L
+        if (hours < 24L) return "${hours}시간 전"
+        return "${hours / 24L}일 전"
+    }
+
+    /**
      * 화면의 폴링 상세 줄. 최근 폴링 시각·연속 실패/HTTP 코드·다음 재시도 간격을 보여 준다.
      * 폴링 기록이 아직 없으면 릴레이 설정 여부로 안내한다.
      */

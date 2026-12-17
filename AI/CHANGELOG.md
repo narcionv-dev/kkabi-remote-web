@@ -2,6 +2,50 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-18 · 0.4.1 (versionCode 5) · `feat/ux-polish-v041`
+
+**범위**: 사용자 요청 "그동안 ux도 좀 수정해"(2026-12-18 00:58) — 2026-12-17 실사용에서 드러난 화면 불편 3가지(검은 화면 오인, 상태를 한눈에 못 봄, 좁은 화면에서 설정이 웹 화면을 밀어냄)를 고친 **화면 UX PR**이다.
+`main` `c8a757d`에서 분기했고, **기능·데이터·보안 규칙은 그대로** 둔 채 표시 방식만 다듬었다(상세 줄·토글·시트·명령 API 무변경, 권한 7종 그대로).
+
+### A. 빈 화면·중계 주소 오인 방지
+
+- **증상(실사용)**: 2026-12-17 22:04·22:10과 13:03, 공기계 웹 화면이 협회 페이지가 아니라 `about:blank`/중계 주소(`…workers.dev`)로 남아 **검은 화면**이 됐고, 사용자는 "화면이 안 떠"라고 했지만 원인(정상 대기 vs 고장)을 화면에서 알 수 없었다.
+- `state/UrlDisplay.kt`(신규·순수 Kotlin): `isBlankUrl`(`""`·`about:blank`), `hostOf`, `isRelayAddress`(설정한 릴레이 호스트 또는 `*.workers.dev`), `forAddressField`(빈 화면·중계 주소면 **빈 문자열**), `forScreen`(상세 줄에서 `중계 서버 주소(웹 화면 아님)`·`아직 열린 페이지 없음`으로 바꿔 표시)
+- `state/WebPlaceholder.kt`(신규·순수 Kotlin): 웹뷰 위에 겹칠 안내 카드 문구를 정한다. `STOPPED`(중지됨 — 시작 안내) / `WAITING`(원격 대기 중 — "명령이 오면 여기에 페이지가 열립니다", 릴레이 미설정이면 설정 안내) / `RELAY_ADDRESS`(릴레이 주소가 열려 있음) / `PAGE_ERROR`(로딩 실패 사유 + 새로고침 안내) / `HIDDEN`(실제 페이지가 떠 있으면 아무것도 덮지 않음). 카드 아래에 `릴레이 연결됨 · 마지막 명령 · 3분 전`을 함께 보여 준다
+- `MainActivity`: `onCreate`에서 마지막 주소가 중계 주소면 저장값을 지우고 입력칸도 비운다. `‘이동’`을 누를 때 중계 주소면 열지 않고 "중계 서버 주소예요 — 웹 페이지 주소를 넣어 주세요"로 막는다(주소창에 중계 주소가 섞여 검은 화면이 되던 경로 차단). 릴레이 설정 저장 시 마지막 주소가 새 중계 주소와 같으면 함께 지운다
+- `web/RemoteWebContainer`: `currentUrl()`(화면이 실제 주소로 그리기), `reloadCurrent()`(빈 화면이면 `false` — 헛새로고침 없음) 추가. 메인 프레임 로딩 실패 사유를 `RemoteSnapshot.pageError`로 남기고(성공·새 열기에서 지움), `about:blank`로 끝난 경우 앞서 기록한 사유를 유지한다
+- 레이아웃: `webHost`는 `attachTo()`가 `removeAllViews()`로 비우는 자리이므로, 안내 카드는 **형제 뷰**(`webArea` 아래 `placeholderCard`)로 두어 부착·분리 때 지워지지 않게 했다
+
+### B. 연결·폴링·전원 상태 한눈에 보기
+
+- `state/StatusBadge.kt`(신규): `StatusBadge`(중지 / 시작 중 / 연결 대기 / 실행 중 / 절전 / 연결 오류)와 `BadgeTone`(색조) — 판단은 `StatusBadgePlan.badge(phase, relayConfigured, standby, pollPhase)` 한 곳. 멈춤 → 중지, 시작 중 → 시작 중, 릴레이 미설정 → **연결 대기**, 저전력 → **절전**(오류보다 모드 우선), 폴링 실패 → **연결 오류**, 그 밖 → 실행 중. 색은 `values/colors.xml`에만 두어 상태 로직은 Android에 기대지 않는다
+- 위쪽 카드를 **배지 한 줄 + 요약 두 줄**로 재구성: `state/StatusText`에 `stateChips`(`릴레이 연결됨 · 화면 유지 · 활성(3초)`), `pollSummary`(알림용 `PollReportText.compact` 재사용), `commandSummary`(`마지막 명령 · 원격 깨우기 · 3분 전`), `relativeTime`(`방금`/`3분 전`/`2시간 전`/`1일 전`) 추가
+- `RemoteSnapshot.lastCommandAtMillis` 추가 — `RemoteWebStateStore.update`가 **문구가 바뀐 순간**에만 시각을 남긴다(폴링 주기마다 도는 갱신에서 시각이 밀리지 않게). 기존 `lastCommand`·`updatedAtMillis` 의미는 그대로
+- 좁은 화면 대응: 칩·요약 줄은 `maxLines=2`+`ellipsize=end`, 동작 버튼 4개(시작·중지·UA·설정)는 한 줄에 `autoSizeTextType`(9~12sp)로 넣어 겹치거나 잘리지 않게 했다
+
+### C. 자주 쓰는 주소 · 새로고침 · 접는 설정 패널
+
+- 주소 줄: `입력 · 이동 · ↻(새로고침)`을 한 줄에. `새로고침`은 열린 페이지를 다시 읽고, 아직 페이지가 없으면 입력칸 주소를 열며, 둘 다 없으면 안내 토스트
+- `state/PanelPlan.kt` + `web/UiPanelStore.kt`(신규): 설정 패널(화면 꺼짐 방지·최저 밝기·릴레이 설정)은 **실행 중이면 기본 접힘**, 상세 줄은 **기본 펼침**. 사용자가 접거나 편 선택은 저장되어 회전·재시작 뒤에도 유지
+- 기존 상세 줄(URL·제목·재생·마지막 명령·릴레이·폴링·모드)과 화면 토글·릴레이 시트·UA 전환·시작/중지는 **값·형식 그대로** ‘자세히’/‘설정’ 안에 남겼다(삭제·단순화 없음)
+- 보안 규칙 유지: 알림·상태 어디에도 토큰·Authorization을 넣지 않고, `ForegroundService`는 여전히 Activity 참조를 갖지 않으며, `sleep` 시 밝기 원복(`BRIGHTNESS_OVERRIDE_NONE`)도 그대로다(변경 없음). 릴레이 *설정* 표시(상세 줄)는 비밀이 아닌 URL만 보여 준다
+
+### 검증 결과
+
+| 항목 | 결과 |
+| --- | --- |
+| `./gradlew --no-build-cache testDebugUnitTest` | 통과 — **227개**, 실패 0 (0.4.0의 192 + 신규 35: `StatusBadgePlanTest` 9 · `UrlDisplayTest` 5 · `WebPlaceholderPlanTest` 9 · `StatusTextUiTest` 7 · `PanelPlanTest` 3 · `RemoteWebStateStoreTest` 2) |
+| `./gradlew --no-build-cache lintDebug` | 통과 — 오류 0 (경고 7건: `GradleDependency` 3 · `DiscouragedApi` 1 · `SetJavaScriptEnabled` 1 · `DataExtractionRules` 1 · `ObsoleteSdkInt` 1 — 모두 기존 스타일 경고) |
+| `./gradlew --no-build-cache assembleDebug` | 성공 — `app-debug.apk` 4,277,563 bytes, `versionCode 5` / `versionName 0.4.1`, SHA-256 `a2d5a495f7c86705eba1f1906cf712dda3cad3bf4d3fa326d4e7e327f2ea7ae3` |
+| 권한·위험 권한 | 변경 없음(7종, 위험 권한 0건) — 매니페스트를 건드리지 않았다 |
+| 토큰 노출 | 새 문구·카드·배지·상세 줄 어디에도 토큰이 없다(테스트로 확인). 알림 본문 규칙도 그대로 |
+
+### 남은 점검 (병합 전)
+
+- 실기기(까비 검수): 좁은 공기계 화면에서 배지·요약 두 줄이 잘리지 않는지 / `about:blank`·중계 주소에서 안내 카드가 뜨고 실제 페이지에서는 사라지는지 / `자세히`·`설정` 접기가 회전·재시작 뒤에도 유지되는지 / `새로고침`이 재생 중 페이지에 영향이 없는지
+- 레이아웃 실물 확인은 이 환경에 에뮬레이터가 없어 빌드·린트·단위 테스트로만 검증했다(아래 화면 구성은 실기기 검수에서 확인 필요)
+- APK는 PR 단계 규칙(AI/TASKS.md 운영 규칙 1)대로 만들지 않았고, 위 `assembleDebug`는 **빌드 성공 확인용**이다
+
 ## 2026-12-17 · 0.4.0 (versionCode 4) · `feat/v0.4.0-server-background-mode`
 
 **범위**: v0.4.0 (PR #6) — ① 백그라운드 실행 유지 ② 서버처럼 외부에서 켜고 끄기 ③ 웹 자동화 보강 ④ 버전·문서.

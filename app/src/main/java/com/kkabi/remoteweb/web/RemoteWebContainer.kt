@@ -21,6 +21,7 @@ import android.widget.FrameLayout
 import androidx.annotation.MainThread
 import com.kkabi.remoteweb.state.RemoteWebState
 import com.kkabi.remoteweb.state.UrlCheck
+import com.kkabi.remoteweb.state.UrlDisplay
 import com.kkabi.remoteweb.state.UrlValidator
 import com.kkabi.remoteweb.state.UserAgentMode
 import com.kkabi.remoteweb.state.UserAgents
@@ -100,6 +101,24 @@ object RemoteWebContainer {
 
     fun peek(): WebView? = webView
 
+    /** 지금 웹 화면에 열려 있는 주소(없으면 `null`). 화면이 상태를 그릴 때 실제 주소로 쓴다. */
+    fun currentUrl(): String? = webView?.url
+
+    /**
+     * 지금 열려 있는 페이지를 다시 읽는다. 아직 아무 페이지도 없으면(WebView 없음·`about:blank`)
+     * `false`를 돌려주고 아무 것도 하지 않는다 — 검은 화면을 다시 그려 봐야 달라지지 않는다.
+     */
+    @MainThread
+    fun reloadCurrent(): Boolean {
+        val view = webView ?: return false
+        val current = view.url
+        if (UrlDisplay.isBlankUrl(current)) return false
+        return runCatching {
+            view.reload()
+            true
+        }.getOrDefault(false)
+    }
+
     /** 지금 화면(Activity) 자리에 붙어 있는가. 화면이 상태를 그릴 때 불필요한 재부착을 피하는 데 쓴다. */
     @MainThread
     fun isOnScreen(): Boolean {
@@ -152,7 +171,13 @@ object RemoteWebContainer {
                 // 로그인 세션이 다음 실행에도 남도록 쿠키를 디스크에 기록한다(값은 읽지 않는다).
                 flushCookies()
                 RemoteWebState.store.update {
-                    it.copy(url = url, title = view.title.orEmpty(), lastCommand = "페이지 열림")
+                    it.copy(
+                        url = url,
+                        title = view.title.orEmpty(),
+                        lastCommand = "페이지 열림",
+                        // 빈 화면으로 끝났으면(오류 페이지 포함) 앞서 기록한 오류 사유를 남겨 둔다.
+                        pageError = if (UrlDisplay.isBlankUrl(url)) it.pageError else "",
+                    )
                 }
                 deliverPageEvent(PageLoadEvent(url = url, title = view.title.orEmpty(), ok = true))
             }
@@ -160,7 +185,9 @@ object RemoteWebContainer {
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                 if (!request.isForMainFrame) return
                 val description = error.description?.toString().orEmpty().ifBlank { "페이지 오류" }
-                RemoteWebState.store.update { it.copy(lastCommand = "페이지 오류: $description") }
+                RemoteWebState.store.update {
+                    it.copy(lastCommand = "페이지 오류: $description", pageError = description)
+                }
                 deliverPageEvent(PageLoadEvent(url = request.url?.toString().orEmpty(), title = "", ok = false, error = description))
             }
         }
@@ -371,7 +398,9 @@ object RemoteWebContainer {
             }
 
             is UrlCheck.Valid -> {
-                RemoteWebState.store.update { it.copy(url = checked.url, lastCommand = "열기 요청") }
+                RemoteWebState.store.update {
+                    it.copy(url = checked.url, lastCommand = "열기 요청", pageError = "")
+                }
                 obtain().loadUrl(checked.url)
                 return checked
             }

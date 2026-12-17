@@ -1,126 +1,173 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  화면 구조: ① 상태 카드(배지 · 요약 2줄 · ‘자세히’에 기존 상세 줄)
+             ② 주소 줄(입력 · 이동 · 새로고침)
+             ③ 동작 줄(시작 · 중지 · UA · 설정)
+             ④ 설정 패널(화면 꺼짐 방지 · 최저 밝기 · 릴레이 설정) — 실행 중이면 기본으로 접힌다
+             ⑤ 웹 영역(WebView + 대기 안내 카드)
+
+  웹 영역 안의 webHost는 RemoteWebContainer.attachTo()가 removeAllViews()로 비우는 자리다.
+  그래서 안내 카드는 webHost의 **형제**로 두어 부착·분리 때 지워지지 않게 한다.
+-->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:orientation="vertical"
     android:fitsSystemWindows="true"
-    android:padding="12dp">
+    android:orientation="vertical"
+    android:padding="10dp">
 
-    <TextView
-        android:id="@+id/statusLine"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:textSize="16sp"
-        android:textStyle="bold"
-        android:text="@string/status_idle" />
-
-    <TextView
-        android:id="@+id/urlLine"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
-        android:textSize="13sp"
-        android:text="@string/label_url_placeholder" />
-
-    <TextView
-        android:id="@+id/titleLine"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:textSize="13sp"
-        android:text="@string/label_title_placeholder" />
-
-    <TextView
-        android:id="@+id/playbackLine"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:textSize="13sp"
-        android:text="@string/label_playback_placeholder" />
-
-    <TextView
-        android:id="@+id/lastCommandLine"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:textSize="13sp"
-        android:text="@string/label_last_command_placeholder" />
-
-    <TextView
-        android:id="@+id/relayLine"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:textSize="13sp"
-        android:text="@string/label_relay_placeholder" />
-
-    <TextView
-        android:id="@+id/pollLine"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:textSize="12sp"
-        android:text="@string/label_poll_placeholder" />
-
-    <TextView
-        android:id="@+id/modeLine"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:textSize="12sp"
-        android:text="@string/label_mode_placeholder" />
-
+    <!-- ① 상태 카드 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="horizontal">
+        android:background="@drawable/bg_card"
+        android:orientation="vertical"
+        android:padding="10dp">
 
-        <CheckBox
-            android:id="@+id/keepScreenCheck"
-            android:layout_width="0dp"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="@string/screen_keep_on_label"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/badgeStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_badge"
+                android:maxLines="1"
+                android:paddingStart="10dp"
+                android:paddingTop="3dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="3dp"
+                android:text="@string/status_idle"
+                android:textColor="@color/badge_text"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/chipState"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="2"
+                android:text="@string/label_chip_placeholder"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/summaryPollLine"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:ellipsize="end"
+            android:maxLines="2"
+            android:text="@string/label_poll_summary_placeholder"
+            android:textColor="@color/text_secondary"
             android:textSize="12sp" />
 
-        <CheckBox
-            android:id="@+id/dimScreenCheck"
-            android:layout_width="0dp"
+        <TextView
+            android:id="@+id/summaryCommandLine"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="@string/screen_dim_label"
+            android:layout_marginTop="2dp"
+            android:ellipsize="end"
+            android:maxLines="2"
+            android:text="@string/label_command_summary_placeholder"
+            android:textColor="@color/text_secondary"
             android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/detailsToggle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:background="?android:attr/selectableItemBackground"
+            android:clickable="true"
+            android:focusable="true"
+            android:paddingTop="2dp"
+            android:paddingBottom="2dp"
+            android:text="@string/action_details_show"
+            android:textColor="@color/text_tertiary"
+            android:textSize="12sp" />
+
+        <!-- 기존 상세 줄(삭제 없이 그대로 유지). 기본은 펼침. -->
+        <LinearLayout
+            android:id="@+id/detailsPanel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/urlLine"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/label_url_placeholder"
+                android:textColor="@color/text_tertiary"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/titleLine"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/label_title_placeholder"
+                android:textColor="@color/text_tertiary"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/playbackLine"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/label_playback_placeholder"
+                android:textColor="@color/text_tertiary"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/lastCommandLine"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/label_last_command_placeholder"
+                android:textColor="@color/text_tertiary"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/relayLine"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/label_relay_placeholder"
+                android:textColor="@color/text_tertiary"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/pollLine"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/label_poll_placeholder"
+                android:textColor="@color/text_tertiary"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/modeLine"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/label_mode_placeholder"
+                android:textColor="@color/text_tertiary"
+                android:textSize="12sp" />
+        </LinearLayout>
     </LinearLayout>
 
+    <!-- ② 주소 줄: 입력 · 이동 · 새로고침 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:orientation="horizontal">
-
-        <Button
-            android:id="@+id/startButton"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="@string/action_start" />
-
-        <Button
-            android:id="@+id/stopButton"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:layout_marginStart="8dp"
-            android:text="@string/action_stop" />
-
-        <Button
-            android:id="@+id/uaButton"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:layout_marginStart="8dp"
-            android:text="@string/action_ua_desktop" />
-    </LinearLayout>
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:orientation="horizontal">
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        tools:ignore="ButtonStyle">
 
         <EditText
             android:id="@+id/urlInput"
@@ -129,30 +176,190 @@
             android:layout_weight="1"
             android:hint="@string/hint_url"
             android:imeOptions="actionGo"
+            android:importantForAutofill="no"
             android:inputType="textUri"
             android:maxLines="1"
-            android:importantForAutofill="no" />
+            android:textColor="@color/text_primary"
+            android:textColorHint="@color/text_tertiary"
+            android:textSize="13sp" />
 
         <Button
             android:id="@+id/openButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:text="@string/action_open" />
+            android:layout_marginStart="4dp"
+            android:minWidth="0dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/action_open"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/refreshButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:contentDescription="@string/action_refresh"
+            android:minWidth="0dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/action_refresh_short"
+            android:textSize="14sp" />
     </LinearLayout>
 
-    <Button
-        android:id="@+id/relaySettingsButton"
+    <!-- ③ 동작 줄 -->
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="@string/action_relay_settings" />
+        android:layout_marginTop="6dp"
+        android:orientation="horizontal"
+        tools:ignore="ButtonStyle">
 
+        <Button
+            android:id="@+id/startButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:autoSizeMaxTextSize="12sp"
+            android:autoSizeMinTextSize="9sp"
+            android:autoSizeTextType="uniform"
+            android:maxLines="1"
+            android:text="@string/action_start" />
+
+        <Button
+            android:id="@+id/stopButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:layout_weight="1"
+            android:autoSizeMaxTextSize="12sp"
+            android:autoSizeMinTextSize="9sp"
+            android:autoSizeTextType="uniform"
+            android:maxLines="1"
+            android:text="@string/action_stop" />
+
+        <Button
+            android:id="@+id/uaButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:layout_weight="1.3"
+            android:autoSizeMaxTextSize="12sp"
+            android:autoSizeMinTextSize="9sp"
+            android:autoSizeTextType="uniform"
+            android:maxLines="1"
+            android:text="@string/action_ua_desktop" />
+
+        <Button
+            android:id="@+id/settingsToggle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:layout_weight="1"
+            android:autoSizeMaxTextSize="12sp"
+            android:autoSizeMinTextSize="9sp"
+            android:autoSizeTextType="uniform"
+            android:maxLines="1"
+            android:text="@string/action_settings_hide" />
+    </LinearLayout>
+
+    <!-- ④ 설정 패널(실행 중이면 기본 접힘) -->
+    <LinearLayout
+        android:id="@+id/settingsPanel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:orientation="vertical">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <CheckBox
+                android:id="@+id/keepScreenCheck"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/screen_keep_on_label"
+                android:textColor="@color/text_primary"
+                android:textSize="12sp" />
+
+            <CheckBox
+                android:id="@+id/dimScreenCheck"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/screen_dim_label"
+                android:textColor="@color/text_primary"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/relaySettingsButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/action_relay_settings"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- ⑤ 웹 영역 -->
     <FrameLayout
-        android:id="@+id/webHost"
+        android:id="@+id/webArea"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1"
         android:layout_marginTop="8dp"
-        android:background="#000000" />
+        android:layout_weight="1"
+        android:background="@color/web_area_bg">
+
+        <FrameLayout
+            android:id="@+id/webHost"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
+        <!-- 빈 화면·중계 주소·로딩 실패일 때만 웹뷰 위에 겹쳐 보인다. -->
+        <LinearLayout
+            android:id="@+id/placeholderCard"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:layout_marginStart="16dp"
+            android:layout_marginEnd="16dp"
+            android:background="@drawable/bg_placeholder"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:padding="16dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/placeholderTitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:text="@string/placeholder_title_placeholder"
+                android:textColor="@color/text_primary"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/placeholderMessage"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:gravity="center"
+                android:text="@string/placeholder_message_placeholder"
+                android:textColor="@color/text_secondary"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/placeholderDetail"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:gravity="center"
+                android:textColor="@color/text_tertiary"
+                android:textSize="11sp" />
+        </LinearLayout>
+    </FrameLayout>
 
 </LinearLayout>

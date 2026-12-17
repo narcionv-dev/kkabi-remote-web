@@ -2,8 +2,10 @@ package com.kkabi.remoteweb.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.Toast
@@ -20,19 +22,25 @@ import com.kkabi.remoteweb.relay.SecretMasking
 import com.kkabi.remoteweb.relay.SecretStoreFactory
 import com.kkabi.remoteweb.service.RemoteService
 import com.kkabi.remoteweb.state.ActivityVisibility
+import com.kkabi.remoteweb.state.BadgeTone
+import com.kkabi.remoteweb.state.PanelPlan
 import com.kkabi.remoteweb.state.RemoteSnapshot
 import com.kkabi.remoteweb.state.RemoteWebState
 import com.kkabi.remoteweb.state.ScreenAwakePolicy
 import com.kkabi.remoteweb.state.ScreenAwakeSettings
 import com.kkabi.remoteweb.state.ServicePhase
+import com.kkabi.remoteweb.state.StatusBadgePlan
 import com.kkabi.remoteweb.state.StatusText
 import com.kkabi.remoteweb.state.UrlCheck
+import com.kkabi.remoteweb.state.UrlDisplay
 import com.kkabi.remoteweb.state.UrlValidator
 import com.kkabi.remoteweb.state.WebHostAction
 import com.kkabi.remoteweb.state.WebHostPlan
+import com.kkabi.remoteweb.state.WebPlaceholderPlan
 import com.kkabi.remoteweb.web.RemoteSettings
 import com.kkabi.remoteweb.web.RemoteWebContainer
 import com.kkabi.remoteweb.web.ScreenAwakeStore
+import com.kkabi.remoteweb.web.UiPanelStore
 
 /**
  * 상태 표시 + 수동 조작 + 중계 설정 화면.
@@ -40,6 +48,14 @@ import com.kkabi.remoteweb.web.ScreenAwakeStore
  * WebView는 여기서 만들지 않고 [RemoteWebContainer]가 가진 것을 잠깐 붙였다 뗀다.
  * 그래서 화면을 돌리거나 앱을 뒤로 보내도 재생 중인 WebView가 파괴되지 않는다.
  * Bearer 토큰은 화면 상태에 넣지 않고 "설정됨/미설정"만 보여 준다.
+ *
+ * ## 화면 구성(v0.4.1 UX 다듬기)
+ * - **배지 한 줄 + 요약 두 줄**: 상태·모드·마지막 폴링·마지막 명령만 위에 남겨, 좁은 공기계
+ *   화면에서도 잘리지 않고 한눈에 들어오게 했다(기존 상세 줄은 ‘자세히’ 안에 그대로 있다).
+ * - **안내 카드**: 웹 화면이 비어 있거나(`about:blank`) 중계 주소가 열려 검게 보일 때, 웹뷰 위에
+ *   "원격 대기 중 — 명령이 오면 여기에 페이지가 열립니다"와 연결 상태·마지막 명령 시각을 겹쳐 보여 준다.
+ * - **접는 설정**: 릴레이 URL·토큰(과 화면 토글)은 실행 중이면 기본으로 접혀 웹 화면을 넓힌다.
+ *   사용자가 접거나 편 선택은 [UiPanelStore]에 남아 회전·재시작 뒤에도 유지된다.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -60,6 +76,14 @@ class MainActivity : AppCompatActivity() {
     /** 원격 `sleep`·`wake`가 저장값을 바꿀 때 체크박스를 리스너 없이 맞추기 위한 것. */
     private var syncingToggles = false
 
+    /** 사용자가 직접 접고 편 선택(`null`이면 아직 고르지 않음 — [PanelPlan]이 상황으로 정한다). */
+    private var settingsCollapsedChoice: Boolean? = null
+    private var detailsCollapsedChoice: Boolean? = null
+
+    /** 지금 화면에 적용된 패널 상태(버튼 문구·가시성). */
+    private var settingsCollapsed = false
+    private var detailsCollapsed = false
+
     private val stateListener: (RemoteSnapshot) -> Unit = { snapshot ->
         // 상태는 폴링 스레드에서도 바뀌므로 화면 갱신은 항상 메인 스레드로 모은다.
         runOnUiThread { render(snapshot) }
@@ -70,7 +94,16 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        binding.urlInput.setText(RemoteSettings.loadLastUrl(this))
+        settingsCollapsedChoice = UiPanelStore.settingsCollapsed(this)
+        detailsCollapsedChoice = UiPanelStore.detailsCollapsed(this)
+
+        // 마지막 주소가 중계 주소·빈 화면이면 입력칸에 넣지 않는다(주소창에 중계 주소가 섞이던 문제).
+        val relayUrl = RelaySettings.load(this).relayUrl
+        val lastUrl = RemoteSettings.loadLastUrl(this)
+        if (lastUrl.isNotBlank() && UrlDisplay.isRelayAddress(lastUrl, relayUrl)) {
+            RemoteSettings.saveLastUrl(this, "")
+        }
+        binding.urlInput.setText(UrlDisplay.forAddressField(lastUrl, relayUrl))
 
         binding.startButton.setOnClickListener {
             ensureNotificationPermission()
@@ -78,7 +111,10 @@ class MainActivity : AppCompatActivity() {
         }
         binding.stopButton.setOnClickListener { RemoteService.stop(this) }
         binding.openButton.setOnClickListener { openFromInput() }
+        binding.refreshButton.setOnClickListener { refreshPage() }
         binding.uaButton.setOnClickListener { toggleUserAgent() }
+        binding.settingsToggle.setOnClickListener { toggleSettingsPanel() }
+        binding.detailsToggle.setOnClickListener { toggleDetailsPanel() }
         binding.relaySettingsButton.setOnClickListener { showRelaySettings() }
         binding.urlInput.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_GO) {
@@ -133,8 +169,20 @@ class MainActivity : AppCompatActivity() {
     // ---- 화면 -------------------------------------------------------------
 
     private fun render(snapshot: RemoteSnapshot) {
-        binding.statusLine.text = StatusText.connectionLine(snapshot)
-        binding.urlLine.text = getString(R.string.label_url_prefix, snapshot.url.ifBlank { "—" })
+        // 화면에 실제로 열려 있는 주소를 우선 쓴다(상태의 url은 늦게 올 수 있다).
+        val liveUrl = RemoteWebContainer.currentUrl() ?: snapshot.url
+
+        // ① 배지 + 요약: 상태·모드 / 마지막 폴링 / 마지막 명령
+        val badge = StatusBadgePlan.badge(snapshot)
+        binding.badgeStatus.text = badge.label
+        binding.badgeStatus.backgroundTintList =
+            ColorStateList.valueOf(ContextCompat.getColor(this, colorOf(badge.tone)))
+        binding.chipState.text = StatusText.stateChips(snapshot)
+        binding.summaryPollLine.text = StatusText.pollSummary(snapshot)
+        binding.summaryCommandLine.text = StatusText.commandSummary(snapshot, System.currentTimeMillis())
+
+        // ② 기존 상세 줄 — 값·형식은 그대로 두고 ‘자세히’ 안에서 보여 준다.
+        binding.urlLine.text = getString(R.string.label_url_prefix, UrlDisplay.forScreen(liveUrl, snapshot.relayUrl))
         binding.titleLine.text = getString(R.string.label_title_prefix, snapshot.title.ifBlank { "—" })
         binding.playbackLine.text =
             getString(R.string.label_playback_prefix, snapshot.playback?.label ?: "—")
@@ -143,12 +191,65 @@ class MainActivity : AppCompatActivity() {
         binding.relayLine.text = StatusText.relayLine(snapshot)
         binding.pollLine.text = StatusText.pollLine(snapshot)
         binding.modeLine.text = StatusText.modeLine(snapshot)
+
         binding.uaButton.text = getString(R.string.ua_button_format, snapshot.uaMode.label)
         binding.startButton.isEnabled = !snapshot.running
         binding.stopButton.isEnabled = snapshot.phase != ServicePhase.IDLE
+
+        syncPlaceholder(snapshot, liveUrl)
+        syncPanels(snapshot)
         syncScreenToggles(snapshot)
         syncWebHost(snapshot)
         applyScreenAwake(snapshot)
+    }
+
+    /** 배지 색조 → 색 리소스. 색은 리소스에만 두고 상태 로직(state/)은 Android에 기대지 않는다. */
+    private fun colorOf(tone: BadgeTone): Int = when (tone) {
+        BadgeTone.IDLE -> R.color.badge_idle
+        BadgeTone.WAITING -> R.color.badge_waiting
+        BadgeTone.RUNNING -> R.color.badge_running
+        BadgeTone.STANDBY -> R.color.badge_standby
+        BadgeTone.ERROR -> R.color.badge_error
+    }
+
+    /**
+     * 웹 화면 위의 안내 카드. 빈 화면·중계 주소·로딩 실패일 때만 겹쳐 보여 주고,
+     * 실제 페이지가 떠 있으면 숨겨 재생·입력을 가리지 않는다([WebPlaceholderPlan]).
+     */
+    private fun syncPlaceholder(snapshot: RemoteSnapshot, liveUrl: String?) {
+        val ui = WebPlaceholderPlan.plan(
+            phase = snapshot.phase,
+            pageUrl = liveUrl,
+            relayUrl = snapshot.relayUrl,
+            pageError = snapshot.pageError,
+            relayConfigured = snapshot.relayConfigured,
+            lastCommand = snapshot.lastCommand,
+            lastCommandAtMillis = snapshot.lastCommandAtMillis,
+            nowMillis = System.currentTimeMillis(),
+        )
+        if (!ui.visible) {
+            binding.placeholderCard.visibility = View.GONE
+            return
+        }
+        binding.placeholderCard.visibility = View.VISIBLE
+        binding.placeholderTitle.text = ui.title
+        binding.placeholderMessage.text = ui.message
+        binding.placeholderDetail.text = ui.detail
+        binding.placeholderDetail.visibility = if (ui.detail.isBlank()) View.GONE else View.VISIBLE
+    }
+
+    /** 패널 접힘 적용. 사용자 선택이 없으면 실행 중일 때 설정만 접는다([PanelPlan]). */
+    private fun syncPanels(snapshot: RemoteSnapshot) {
+        settingsCollapsed = PanelPlan.settingsCollapsed(settingsCollapsedChoice, snapshot.running)
+        detailsCollapsed = PanelPlan.detailsCollapsed(detailsCollapsedChoice)
+        binding.settingsPanel.visibility = if (settingsCollapsed) View.GONE else View.VISIBLE
+        binding.settingsToggle.text = getString(
+            if (settingsCollapsed) R.string.action_settings_show else R.string.action_settings_hide,
+        )
+        binding.detailsPanel.visibility = if (detailsCollapsed) View.GONE else View.VISIBLE
+        binding.detailsToggle.text = getString(
+            if (detailsCollapsed) R.string.action_details_show else R.string.action_details_hide,
+        )
     }
 
     /**
@@ -177,6 +278,21 @@ class MainActivity : AppCompatActivity() {
         syncingToggles = true
         binding.keepScreenCheck.isChecked = snapshot.screenAwake
         syncingToggles = false
+    }
+
+    // ---- 패널 접기/펼치기 ----------------------------------------------------
+
+    private fun toggleSettingsPanel() {
+        // 지금 적용된 값을 뒤집어 사용자 선택으로 저장한다(이후로는 실행 상태와 무관하게 유지).
+        settingsCollapsedChoice = !settingsCollapsed
+        UiPanelStore.saveSettingsCollapsed(this, settingsCollapsedChoice)
+        render(RemoteWebState.store.snapshot())
+    }
+
+    private fun toggleDetailsPanel() {
+        detailsCollapsedChoice = !detailsCollapsed
+        UiPanelStore.saveDetailsCollapsed(this, detailsCollapsedChoice)
+        render(RemoteWebState.store.snapshot())
     }
 
     // ---- 화면 꺼짐 방지 · 최저 밝기 -----------------------------------------
@@ -231,6 +347,11 @@ class MainActivity : AppCompatActivity() {
     private fun openFromInput() {
         when (val checked = UrlValidator.check(binding.urlInput.text?.toString())) {
             is UrlCheck.Valid -> {
+                // 중계 서버 주소를 웹 화면에 열면 검은 화면이 된다 — 입력 단계에서 막고 이유를 알려 준다.
+                if (UrlDisplay.isRelayAddress(checked.url, RelaySettings.load(this).relayUrl)) {
+                    toast(getString(R.string.toast_relay_address))
+                    return
+                }
                 binding.urlInput.setText(checked.url)
                 ensureNotificationPermission()
                 RemoteService.open(this, checked.url)
@@ -238,6 +359,22 @@ class MainActivity : AppCompatActivity() {
 
             is UrlCheck.Invalid -> toast(checked.reason)
         }
+    }
+
+    /**
+     * 지금 열려 있는 페이지를 다시 읽는다. 아직 페이지가 없으면 입력칸 주소를 대신 열어,
+     * 두 버튼(이동·새로고침)이 같은 자리에서 헷갈리지 않게 한다.
+     */
+    private fun refreshPage() {
+        if (RemoteWebContainer.reloadCurrent()) {
+            toast(getString(R.string.toast_refreshed))
+            return
+        }
+        if (!binding.urlInput.text.isNullOrBlank()) {
+            openFromInput()
+            return
+        }
+        toast(getString(R.string.toast_refresh_none))
     }
 
     private fun toggleUserAgent() {
@@ -286,6 +423,11 @@ class MainActivity : AppCompatActivity() {
                         RelaySettings.setCaptureBlocked(this, view.blockCaptureCheck.isChecked)
                         val saved = RelaySettings.save(this, typedUrl, newToken)
                         view.relayTokenInput.setText("")
+                        // 저장한 중계 주소가 마지막 주소로 남아 있으면 지운다(다음 시작이 검은 화면으로 열리지 않게).
+                        if (UrlDisplay.isRelayAddress(RemoteSettings.loadLastUrl(this), typedUrl)) {
+                            RemoteSettings.saveLastUrl(this, "")
+                            binding.urlInput.setText("")
+                        }
                         toast(
                             getString(
                                 if (saved.isConfigured) R.string.relay_saved else R.string.relay_saved_partial,

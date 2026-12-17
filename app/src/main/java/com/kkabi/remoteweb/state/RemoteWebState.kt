@@ -17,6 +17,13 @@ data class RemoteSnapshot(
     val title: String = "",
     val uaMode: UserAgentMode = UserAgentMode.DESKTOP,
     val lastCommand: String = "없음",
+    /**
+     * 마지막 명령(또는 상태 안내) 문구가 바뀐 시각(epoch ms). 0이면 아직 기록 없음.
+     * 화면이 "마지막 명령 · 3분 전"처럼 **언제였는지**를 보여 주는 데 쓴다.
+     */
+    val lastCommandAtMillis: Long = 0L,
+    /** 메인 프레임 페이지 로딩 실패 사유. 성공하거나 새로 열면 빈 문자열로 돌아간다. */
+    val pageError: String = "",
     val playback: PlaybackStatus? = null,
     /** 중계 URL. 비밀 정보가 아니므로 그대로 보여도 된다. */
     val relayUrl: String = "",
@@ -63,7 +70,15 @@ class RemoteWebStateStore {
     }
 
     fun update(nowMillis: Long = System.currentTimeMillis(), transform: (RemoteSnapshot) -> RemoteSnapshot) {
-        val next = transform(current).copy(updatedAtMillis = nowMillis)
+        val before = current
+        val transformed = transform(before)
+        // 안내 문구가 바뀐 순간을 시각으로 남긴다 — 화면이 "마지막 명령 · 3분 전"을 보여 줄 수 있게.
+        val stamped = if (transformed.lastCommand != before.lastCommand) {
+            transformed.copy(lastCommandAtMillis = nowMillis)
+        } else {
+            transformed
+        }
+        val next = stamped.copy(updatedAtMillis = nowMillis)
         current = next
         for (listener in listeners) listener(next)
     }
@@ -76,6 +91,7 @@ class RemoteWebStateStore {
                 relayUrl = it.relayUrl,
                 relayConfigured = it.relayConfigured,
                 lastCommand = it.lastCommand,
+                lastCommandAtMillis = it.lastCommandAtMillis,
                 screenAwake = it.screenAwake,
                 mode = it.mode,
             )

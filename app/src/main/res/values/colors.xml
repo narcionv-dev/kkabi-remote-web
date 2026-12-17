@@ -1,0 +1,17 @@
+<resources>
+    <!-- 상태 배지 색(어두운 UI 위에서 한눈에 구분되게). 글자는 흰색을 쓴다. -->
+    <color name="badge_idle">#5A6672</color>
+    <color name="badge_waiting">#B77E00</color>
+    <color name="badge_running">#1F8A4C</color>
+    <color name="badge_standby">#2F6FD0</color>
+    <color name="badge_error">#B3352F</color>
+    <color name="badge_text">#FFFFFF</color>
+
+    <!-- 카드·웹 영역 -->
+    <color name="card_bg">#1A1F26</color>
+    <color name="card_stroke">#2A323C</color>
+    <color name="web_area_bg">#0B0E11</color>
+    <color name="text_primary">#E6EDF3</color>
+    <color name="text_secondary">#C9D4DF</color>
+    <color name="text_tertiary">#8FA0B0</color>
+</resources>

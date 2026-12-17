@@ -54,6 +54,28 @@ class RemoteWebStateStoreTest {
     }
 
     @Test
+    fun `lastCommand가 바뀌면 그 시각을 남긴다`() {
+        val store = RemoteWebStateStore()
+        store.update(nowMillis = 100L) { it.copy(lastCommand = "페이지 열림") }
+        assertEquals(100L, store.snapshot().lastCommandAtMillis)
+
+        // 문구가 그대로면 시각도 그대로다(폴링 주기마다 도는 갱신에서 시각이 밀리지 않게).
+        store.update(nowMillis = 5_000L) { it.copy(url = "https://a.test/") }
+        assertEquals(100L, store.snapshot().lastCommandAtMillis)
+
+        store.update(nowMillis = 9_000L) { it.copy(lastCommand = "원격 깨우기") }
+        assertEquals(9_000L, store.snapshot().lastCommandAtMillis)
+    }
+
+    @Test
+    fun `reset은 마지막 명령 시각을 남긴다`() {
+        val store = RemoteWebStateStore()
+        store.update(nowMillis = 700L) { it.copy(phase = ServicePhase.RUNNING, lastCommand = "페이지 열림") }
+        store.reset()
+        assertEquals(700L, store.snapshot().lastCommandAtMillis)
+    }
+
+    @Test
     fun `reset은 표시 상태를 지우고 UA 설정은 남긴다`() {
         val store = RemoteWebStateStore()
         store.update {
