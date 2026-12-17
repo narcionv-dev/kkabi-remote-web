@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.Manifest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -18,6 +20,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.kkabi.remoteweb.R
+import com.kkabi.remoteweb.relay.DeviceControl
 import com.kkabi.remoteweb.relay.RelayPollSettings
 import com.kkabi.remoteweb.relay.RelayPoller
 import com.kkabi.remoteweb.relay.RelaySettings
@@ -29,9 +32,12 @@ import com.kkabi.remoteweb.relay.ServiceStartPlan
 import com.kkabi.remoteweb.relay.WebCommandRunner
 import com.kkabi.remoteweb.state.FgsMode
 import com.kkabi.remoteweb.state.FgsTypePlan
+import com.kkabi.remoteweb.state.ActivityVisibility
 import com.kkabi.remoteweb.state.NotificationThrottle
 import com.kkabi.remoteweb.state.PlaybackProbe
 import com.kkabi.remoteweb.state.PlaybackStatus
+import com.kkabi.remoteweb.state.RemoteMode
+import com.kkabi.remoteweb.state.RemotePowerPlan
 import com.kkabi.remoteweb.state.RemoteSnapshot
 import com.kkabi.remoteweb.state.RemoteWebState
 import com.kkabi.remoteweb.state.ServiceLifecycle
@@ -40,8 +46,10 @@ import com.kkabi.remoteweb.state.StatusText
 import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.state.UrlValidator
 import com.kkabi.remoteweb.ui.MainActivity
+import com.kkabi.remoteweb.web.RemoteModeStore
 import com.kkabi.remoteweb.web.RemoteSettings
 import com.kkabi.remoteweb.web.RemoteWebContainer
+import com.kkabi.remoteweb.web.ScreenAwakeStore
 import com.kkabi.remoteweb.web.ScreenCapture
 
 /**
@@ -56,6 +64,13 @@ import com.kkabi.remoteweb.web.ScreenCapture
  * 그래서 영상이 재생되는 동안에는 `mediaPlayback` 타입(제한 없음)으로 올리고, 재생이 멈추면
  * `dataSync`로 내린다([FgsTypePlan]). 시간이 다 되면 시스템이 [onTimeout]을 부르므로 그때
  * WebView·폴링·락을 스스로 정리해 강제 종료(크래시) 대신 "다시 시작하면 되는 상태"로 남긴다.
+ *
+ * ## 수명주기(v0.4.0 검수 기준)
+ * - `Activity`·`Window` 참조를 절대 필드로 갖지 않는다(`applicationContext`만 사용). 화면 상태는
+ *   [ActivityVisibility]의 boolean과 저장값으로만 판단한다.
+ * - `WakeLock`은 **반드시 타임아웃을 걸어** 잡고([WAKE_LOCK_TIMEOUT_MILLIS]), tick에서 놓쳤으면
+ *   다시 잡는다. `onDestroy`·`cleanup`에서 반드시 `release()`한다.
+ * - `onDestroy`에서 핸들러 콜백·폴러 스레드·`WebView.destroy()`를 확실히 정리한다(누수 0).
  */
 class RemoteService : Service() {
 
@@ -70,6 +85,9 @@ class RemoteService : Service() {
         private const val TICK_MILLIS = 1_000L
         private const val WAKE_LOCK_TAG = "kkabiRemoteWeb:playback"
         private const val WIFI_LOCK_TAG = "kkabiRemoteWeb:wifi"
+
+        /** `PARTIAL_WAKE_LOCK` 타임아웃 — 잡은 채 잊고 남는 락이 없도록 매번 시간을 건다. */
+        private const val WAKE_LOCK_TIMEOUT_MILLIS = 10 * 60 * 1000L
 
         fun start(context: Context) {
             val intent = Intent(context, RemoteService::class.java).setAction(ACTION_START)
@@ -98,10 +116,29 @@ class RemoteService : Service() {
     private var stateListener: ((RemoteSnapshot) -> Unit)? = null
     private var publishedUrl: String = ""
 
+    /** 지금 동작 모드(활성 3초 / 저전력 대기 30초). 저장값은 [RemoteModeStore]에 있다. */
+    private var mode: RemoteMode = RemoteMode.DEFAULT
+
     /** 지금 선언된 Foreground Service 타입. 아직 `startForeground` 전이면 `null`. */
     private var fgsMode: FgsMode? = null
 
-    private val commandRunner by lazy { WebCommandRunner(applicationContext) }
+    /**
+     * 전원·폴링 제어 명령 실행 창구. `this`(Service)는 applicationContext 기반이라 Activity를
+     * 붙잡지 않는다. 화면에 보이는 창의 밝기·플래그는 상태 저장값을 보고 MainActivity가 반영한다.
+     */
+    private val deviceControl: DeviceControl = object : DeviceControl {
+        override fun sleep(standby: Boolean): Map<String, Any?> = applySleep(standby)
+
+        override fun wake(): Map<String, Any?> = applyWake()
+
+        override fun standby(): Map<String, Any?> = changeMode(RemoteMode.STANDBY, "원격 저전력 대기")
+
+        override fun resume(): Map<String, Any?> = changeMode(RemoteMode.ACTIVE, "원격 활성 복귀")
+
+        override fun status(): Map<String, Any?> = currentStatus()
+    }
+
+    private val commandRunner by lazy { WebCommandRunner(applicationContext, deviceControl) }
     private var poller: RelayPoller? = null
 
     /** 폴러를 다시 만들 때도(설정 변경·명령 재시작) 처리한 id를 기억하게 서비스가 들고 있는다. */
@@ -110,6 +147,8 @@ class RemoteService : Service() {
     private val tick = object : Runnable {
         override fun run() {
             if (lifecycle.phase != ServicePhase.RUNNING) return
+            // 타임아웃으로 락이 풀렸으면 다시 잡는다(잡은 채 방치하지 않는다).
+            ensureWakeLock()
             probePlayback()
             handler.postDelayed(this, TICK_MILLIS)
         }
@@ -118,12 +157,14 @@ class RemoteService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
+        mode = RemoteModeStore.load(this)
         val listener: (RemoteSnapshot) -> Unit = { snapshot ->
             // 상태 저장소는 폴링 스레드에서도 갱신되므로 알림 발행은 메인 스레드로 모은다.
             handler.post { publishNotification(snapshot) }
         }
         stateListener = listener
         RemoteWebState.store.addListener(listener)
+        publishPowerState()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -138,6 +179,11 @@ class RemoteService : Service() {
         applyForegroundMode(FgsMode.DATA_SYNC)
         lifecycle.foregroundStarted()
         acquireLocks()
+
+        // 사용자가 앱에서 직접 시작/열기한 경우에는 활성 모드로 돌아온다(원격 standby는 유지).
+        if (intent?.action == ACTION_START || intent?.action == ACTION_OPEN) {
+            if (mode != RemoteMode.ACTIVE) applyMode(RemoteMode.ACTIVE, "앱에서 시작 · 활성 복귀")
+        }
 
         // 중지 요청은 WebView를 만들기 전에 먼저 걸러 낸다(불필요한 생성·재생 방지).
         if (plan is ServiceStartAction.Stop) {
@@ -175,11 +221,13 @@ class RemoteService : Service() {
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(tick)
+        handler.removeCallbacksAndMessages(null)
         stopPolling()
         stateListener?.let { RemoteWebState.store.removeListener(it) }
         stateListener = null
-        if (lifecycle.destroyed()) cleanup()
+        lifecycle.destroyed()
+        // lifecycle 판단과 무관하게 한 번 더 확실히 정리한다. WebView.destroy·release는 여러 번 불러도 안전하다.
+        cleanup()
         super.onDestroy()
     }
 
@@ -249,9 +297,13 @@ class RemoteService : Service() {
                 title = "",
                 relayNote = "",
                 poll = null,
+                // 화면 꺼짐 방지·모드 저장값은 남기고 표시만 현재 값으로 맞춘다(밝기는 다음 render에서 -1f).
+                screenAwake = ScreenAwakeStore.load(this).keepScreenOn,
+                mode = mode,
             )
         }
         stopForegroundCompat()
+        runCatching { NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID) }
     }
 
     private fun ensureWebView() {
@@ -327,13 +379,94 @@ class RemoteService : Service() {
         val config = RelaySettings.load(this)
         if (!config.isConfigured) return null
         val token = SecretStoreFactory.get(this).getToken() ?: return null
-        return RelayPollSettings(relayUrl = config.relayUrl, token = token)
+        // 모드가 바뀌면(원격 standby·resume) 폴러를 다시 만들지 않고 다음 주기 간격만 바뀐다.
+        return RelayPollSettings(relayUrl = config.relayUrl, token = token, intervalMillis = mode.pollIntervalMillis)
     }
 
     private fun publishRelayStatus(status: RelayStatus) {
         // 한 줄 요약(relayNote)과 상세(poll: 최근 확인 시각·연속 실패·HTTP 코드·다음 재시도)를 함께 올린다.
         // RelayStatus/PollReport 에는 토큰이 들어가지 않는다.
         RemoteWebState.store.update { it.copy(relayNote = status.label, poll = status.report) }
+    }
+
+    // ---- 전원·폴링 제어 (원격 sleep·wake·standby·resume) ----------------------------
+
+    /**
+     * `sleep`: 화면 꺼짐 방지를 놓고(밝기 원복) [standby]면 저전력 대기로 내린다.
+     * **서비스를 끄지 않는다** — 30초 폴링으로 `wake`를 계속 받는다. 완전 정지는 `ACTION_STOP`뿐이다.
+     */
+    private fun applySleep(standby: Boolean): Map<String, Any?> {
+        val next = RemotePowerPlan.onSleep(ScreenAwakeStore.load(this))
+        ScreenAwakeStore.save(this, next)
+        val nextMode = RemotePowerPlan.modeAfterSleep(standby, mode)
+        mode = nextMode
+        RemoteModeStore.save(this, nextMode)
+        RemoteWebState.store.update {
+            it.copy(
+                screenAwake = next.keepScreenOn,
+                mode = nextMode,
+                lastCommand = if (nextMode.standby) {
+                    "원격 슬립: 화면 꺼짐 방지 OFF · 저전력 대기(30초 폴링)"
+                } else {
+                    "원격 슬립: 화면 꺼짐 방지 OFF"
+                },
+            )
+        }
+        // 모드가 내려가도 폴러는 살아 있어 wake를 받을 수 있고, 바로 한 번 확인해 둔다.
+        poller?.poke()
+        return currentStatus()
+    }
+
+    /** `wake`: 화면 꺼짐 방지를 다시 잡고 활성(3초) 폴링으로 돌아온다. */
+    private fun applyWake(): Map<String, Any?> {
+        val next = RemotePowerPlan.onWake(ScreenAwakeStore.load(this))
+        ScreenAwakeStore.save(this, next)
+        mode = RemoteMode.ACTIVE
+        RemoteModeStore.save(this, mode)
+        RemoteWebState.store.update {
+            it.copy(
+                screenAwake = next.keepScreenOn,
+                mode = mode,
+                lastCommand = "원격 깨우기: 화면 꺼짐 방지 ON · 활성(3초 폴링)",
+            )
+        }
+        ensureWakeLock()
+        poller?.poke()
+        return currentStatus()
+    }
+
+    /** `standby`·`resume`: 화면 설정은 그대로 두고 폴링 간격만 바꾼다. */
+    private fun changeMode(next: RemoteMode, reason: String): Map<String, Any?> {
+        if (mode != next) {
+            mode = next
+            RemoteModeStore.save(this, next)
+            applyMode(next, reason)
+        } else {
+            RemoteWebState.store.update { it.copy(lastCommand = "$reason(이미 ${next.label})") }
+        }
+        return currentStatus()
+    }
+
+    private fun applyMode(next: RemoteMode, reason: String) {
+        mode = next
+        RemoteModeStore.save(this, next)
+        RemoteWebState.store.update { it.copy(mode = next, lastCommand = "$reason · ${next.intervalLabel}") }
+        poller?.poke()
+    }
+
+    /** 서비스·화면·모드의 지금 상태. `state` 응답의 `serviceRunning`·`screenAwake`·`standby`·`activityVisible`. */
+    private fun currentStatus(): Map<String, Any?> = RemotePowerPlan.statusData(
+        serviceRunning = lifecycle.phase != ServicePhase.IDLE && lifecycle.phase != ServicePhase.STOPPING,
+        screenAwake = ScreenAwakeStore.load(this).keepScreenOn,
+        mode = mode,
+        activityVisible = ActivityVisibility.visible,
+    )
+
+    /** 저장값을 앱 상태(화면 표시)에 반영한다. 토큰·URL은 건드리지 않는다. */
+    private fun publishPowerState() {
+        RemoteWebState.store.update {
+            it.copy(screenAwake = ScreenAwakeStore.load(this).keepScreenOn, mode = mode)
+        }
     }
 
     // ---- 락 ---------------------------------------------------------------
@@ -344,7 +477,8 @@ class RemoteService : Service() {
             val power = getSystemService(PowerManager::class.java)
             wakeLock = power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)?.apply {
                 setReferenceCounted(false)
-                acquire()
+                // 반드시 타임아웃을 건다 — 잡은 채 잊고 남는 락이 없도록(검수 기준).
+                acquire(WAKE_LOCK_TIMEOUT_MILLIS)
             }
         }
         if (wifiLock == null) {
@@ -369,6 +503,14 @@ class RemoteService : Service() {
         wakeLock = null
         wifiLock?.let { if (it.isHeld) it.release() }
         wifiLock = null
+    }
+
+    /** 타임아웃으로 풀렸으면 다시 잡는다. `onDestroy`에서 [releaseLocks]로 반드시 해제한다. */
+    @Suppress("DEPRECATION")
+    private fun ensureWakeLock() {
+        val lock = wakeLock ?: return
+        if (lock.isHeld) return
+        runCatching { lock.acquire(WAKE_LOCK_TIMEOUT_MILLIS) }
     }
 
     // ---- 알림 -------------------------------------------------------------
@@ -419,6 +561,15 @@ class RemoteService : Service() {
     }
 
     private fun publishNotification(snapshot: RemoteSnapshot) {
+        // 정지·정리 중에는 상주 알림을 다시 띄우지 않는다(중지 직후 앞든 알림을 남기지 않게).
+        if (snapshot.phase == ServicePhase.IDLE || snapshot.phase == ServicePhase.STOPPING) return
+        // Android 13+는 알림 권한이 없으면 notify가 SecurityException으로 죽을 수 있다(거부돼도 서비스는 계속).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         val force = snapshot.url != publishedUrl
         val text = StatusText.notificationTitle(snapshot.phase) + "|" + StatusText.notificationBody(snapshot)
         if (!throttle.shouldPublish(text, System.currentTimeMillis(), force)) return

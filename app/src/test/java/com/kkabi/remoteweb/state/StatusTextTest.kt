@@ -14,22 +14,42 @@ class StatusTextTest {
     }
 
     @Test
-    fun `알림 본문은 재생 상태와 URL을 함께 보여준다`() {
+    fun `알림 본문은 재생 상태와 모드만 보여준다 — URL은 상주 알림에 넣지 않는다`() {
         val snapshot = RemoteSnapshot(
             phase = ServicePhase.RUNNING,
             url = "https://vod.optic.or.kr/play",
             playback = PlaybackStatus(65.0, 600.0, false, 4),
         )
-        assertEquals(
-            "재생 중 · 01:05 / 10:00 · https://vod.optic.or.kr/play",
-            StatusText.notificationBody(snapshot),
+        val body = StatusText.notificationBody(snapshot)
+        assertEquals("재생 중 · 01:05 / 10:00 · 활성", body)
+        assertFalse(body.contains("https://"))
+        assertFalse(body.contains("optic.or.kr"))
+    }
+
+    @Test
+    fun `저전력 대기 중이면 알림 본문에 모드가 드러난다`() {
+        val body = StatusText.notificationBody(
+            RemoteSnapshot(phase = ServicePhase.RUNNING, mode = RemoteMode.STANDBY),
         )
+        assertEquals("재생 정보 없음 · 저전력 대기", body)
     }
 
     @Test
     fun `정보가 없을 때도 문구가 비지 않는다`() {
         val body = StatusText.notificationBody(RemoteSnapshot())
-        assertEquals("재생 정보 없음 · 주소 없음", body)
+        assertEquals("재생 정보 없음 · 활성", body)
+    }
+
+    @Test
+    fun `모드 줄은 폴링 간격과 화면 꺼짐 방지 상태를 보여준다`() {
+        assertEquals(
+            "모드: 활성(3초 폴링) · 화면 꺼짐 방지 ON",
+            StatusText.modeLine(RemoteSnapshot()),
+        )
+        assertEquals(
+            "모드: 저전력 대기(30초 폴링) · 화면 꺼짐 방지 OFF(슬립) · 대기 중에도 wake 수신",
+            StatusText.modeLine(RemoteSnapshot(screenAwake = false, mode = RemoteMode.STANDBY)),
+        )
     }
 
     @Test

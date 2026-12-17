@@ -16,13 +16,14 @@ object StatusText {
     fun notificationTitle(phase: ServicePhase): String = "까비 리모트 웹 · ${phaseLabel(phase)}"
 
     /**
-     * 알림 본문. URL·재생 상태에 폴링 상태를 한 줄 덧붙인다.
-     * 중계 토큰은 여기에도, 이 함수를 부르는 쪽에도 넘기지 않는다.
+     * 알림 본문. 재생 상태와 동작 모드만 보여 준다.
+     *
+     * **URL·페이지 내용·릴레이 토큰은 상주 알림에 넣지 않는다**(잠금화면·다른 앱에서 보이는 정보).
+     * 주소는 앱 화면에서만 확인한다. 폴링 상태는 시각·횟수·HTTP 코드만 담은 한 줄을 덧붙인다.
      */
     fun notificationBody(snapshot: RemoteSnapshot, zone: ZoneId = ZoneId.systemDefault()): String {
-        val url = snapshot.url.ifBlank { "주소 없음" }
         val playback = snapshot.playback?.label ?: "재생 정보 없음"
-        val base = "$playback · $url"
+        val base = "$playback · ${snapshot.mode.label}"
         val poll = snapshot.poll?.let { PollReportText.compact(it, zone) } ?: return base
         return "$base\n$poll"
     }
@@ -41,6 +42,16 @@ object StatusText {
         if (!configured) return "릴레이: 미설정"
         val base = "릴레이: 설정됨 · ${snapshot.relayUrl}"
         return if (snapshot.relayNote.isBlank()) base else "$base · ${snapshot.relayNote}"
+    }
+
+    /**
+     * 화면의 모드 줄. 예: `모드: 활성(3초 폴링) · 화면 꺼짐 방지 ON`
+     * `sleep`·`standby`는 서비스를 끄지 않으므로, 완전 정지는 알림의 "중지"뿐임을 덧붙인다.
+     */
+    fun modeLine(snapshot: RemoteSnapshot): String {
+        val screen = if (snapshot.screenAwake) "화면 꺼짐 방지 ON" else "화면 꺼짐 방지 OFF(슬립)"
+        val base = "모드: ${snapshot.mode.intervalLabel} · $screen"
+        return if (snapshot.standby) "$base · 대기 중에도 wake 수신" else base
     }
 
     /**

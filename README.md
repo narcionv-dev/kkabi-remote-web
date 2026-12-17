@@ -21,35 +21,59 @@
 
 - **인바운드 포트 개방 없음**: 앱이 3초마다 Worker에 폴링하고 명령을 가져가는 구조라 NAT·통신사 망 뒤에서도 그대로 동작합니다. Termux·터널 설치가 필요 없습니다.
 - **Foreground Service(`dataSync|mediaPlayback`) + `PARTIAL_WAKE_LOCK`**: 화면이 꺼지거나 다른 앱이 앞에 있어도 재생과 폴링이 끊기지 않습니다. 영상이 **재생 중일 때만 `mediaPlayback`** 타입으로 올리고, 일시정지·종료되면 `dataSync`로 내립니다(Android 15의 `dataSync` 하루 6시간 제한을 피하면서, 놀 때는 재생 서비스로 선언하지 않음). 재생 중에도 시스템이 `onTimeout`을 부르면 스스로 정리해 멈추고, 다시 시작하면 마지막 주소로 복구합니다.
+- **백그라운드 실행 유지(v0.4.0)**: `WebView`는 Activity가 아니라 **서비스가 소유한 호스트**(applicationContext 기반)가 들고 있습니다. 화면이 사라지면(`onStop`/`onDestroy`) WebView를 파기하지 않고 서비스 호스트로 옮기기만 하며(`park`), `onPause()`·`pauseTimers()`는 어디에서도 부르지 않고 `onResume()`·`resumeTimers()`로 JS 타이머·네트워크·재생을 계속 돌립니다. `WebView.destroy()`는 **서비스가 끝날 때(`cleanup`/`onDestroy`) 한 번**뿐입니다.
 - **화면 꺼짐 방지(v0.3.0)**: 서비스가 실행 중이고 앱 화면이 앞에 있을 때 `FLAG_KEEP_SCREEN_ON`으로 자동 슬립을 막고, 필요하면 **최저 밝기**(0.01)로 낮춰 번인·발열·배터리를 줄입니다. 두 토글은 기본 ON이고 설정은 화면 회전·재시작 뒤에도 유지됩니다. 중지하거나 앱을 벗어나면 플래그를 지우고 밝기를 `BRIGHTNESS_OVERRIDE_NONE`(-1f)으로 되돌려 기기 기본 절전·밝기를 덮어쓰지 않습니다.
+- **원격 전원 제어(v0.4.0)**: `sleep`은 화면 꺼짐 방지를 놓고 밝기를 원복한 뒤 **저전력 대기(30초 폴링)** 로 내려갑니다. 서비스는 계속 살아 있어 외부에서 `wake`를 받을 수 있고, **완전 정지는 상주 알림의 `중지`뿐**입니다(둘을 섞지 않습니다). `wake`는 꺼짐 방지를 다시 잡고 활성(3초) 폴링으로 돌아오며, `standby`/`resume`은 화면 설정을 건드리지 않고 폴링 주기만 바꿉니다. 화면 설정·모드는 저장되어 앱이 재시작돼도 유지됩니다.
+- **웹 자동화 보강(v0.4.0)**: `type`(CSS selector + 글자 입력, native value setter로 React/Vue까지 인식, `input`·`change` 이벤트, 선택적 Enter·폼 submit)과 `scroll`(selector 또는 좌표)을 추가했습니다. 입력한 글자는 결과로 돌려주지 않고 **길이만** 반환합니다(비밀번호 칸 보호). 쿠키는 페이지 로드·입력·클릭 뒤 `CookieManager.flush()`로 디스크에만 기록하고 값은 읽거나 남기지 않습니다. 팝업(`window.open`·`target="_blank"`)은 사람이 닫아 줄 수 없으므로 https로 확인한 주소만 **현재 창에서** 엽니다.
 - **WebView**: 데스크톱/모바일 UA 전환, 미디어 자동재생 허용, 쿠키·세션 유지(로그인 1회), 파일 접근 차단.
 - **설정 화면**: 앱 안에서 자기 **릴레이 URL**(`https://…`)과 **Bearer 토큰**을 입력·교체합니다. 특정 도메인·토큰을 코드에 넣지 않아 누구의 Worker든 자기 것으로 쓸 수 있습니다. 토큰은 Android Keystore 기반 `EncryptedSharedPreferences`에만 저장하고, 화면·알림에는 `설정됨 / 미설정`만 표시합니다(원문 미노출).
 - **상태 표시(v0.3.0)**: 화면에 연결 상태·URL·재생 시간·**폴링 상세**(최근 확인 시각, 연속 실패 횟수, HTTP 코드, 다음 재시도 간격)를 보여 주고, 같은 요약을 ForegroundService 알림에도 넣습니다(토큰·민감 정보 제외).
 
-## 명령 API (MVP)
+## 명령 API
 
 | 명령 | 인자 | 동작 |
 | --- | --- | --- |
 | `open` | `url` | WebView로 이동, `onPageFinished`(최대 15초)까지 대기 후 현재 URL·제목 반환 |
 | `click` | `selector` 또는 `x`,`y` | 요소 클릭 (JS 주입 또는 좌표 dispatch) |
+| `type` | `selector`, `text`, `submit?`, `clear?` | 칸에 글자 입력(native setter + `input`·`change`), `submit:true`면 Enter·폼 제출. 결과는 `{tag,length,submitted}` — 입력값은 반환하지 않음 |
+| `scroll` | `selector` 또는 `x`,`y`, `behavior?` | 요소를 화면 가운데로(`scrollIntoView`) 또는 좌표로 문서 스크롤. 결과 `{x,y}` |
 | `eval` | `js` | 페이지에서 JS 실행, 직렬화 가능한 결과 반환 |
-| `state` | — | 현재 URL·title·`<video>` 상태(`currentTime`·`duration`·`paused`·`readyState`) |
+| `state` | — | 현재 URL·title·`<video>` 상태 + **기기 상태** `serviceRunning`·`screenAwake`·`standby`·`activityVisible`(·`mode`, `pollIntervalMillis`) |
 | `screenshot` | — | WebView 영역 픽셀 캡처(`PixelCopy`, 안 되면 `Canvas` draw) → 최대 1080px → JPEG 품질 60 → base64 |
+| `sleep` | `standby?`(기본 `true`) | 화면 꺼짐 방지 OFF + 밝기 원복(`BRIGHTNESS_OVERRIDE_NONE`). `standby:true`면 저전력 대기(30초 폴링)로 내려가되 **서비스는 계속** |
+| `wake` | — | 화면 꺼짐 방지 ON + 활성(3초) 폴링 복귀 |
+| `standby` | — | 화면 설정은 그대로, 저전력 대기(30초 폴링) |
+| `resume` | — | 화면 설정은 그대로, 활성(3초 폴링) |
 
 명령·결과는 JSON입니다: `{ "id", "cmd", "args", "ok", "data", "error", "at" }`.
 명령은 **1회 실행**(id 재사용·재실행 방지), TTL 만료(명령 120초·결과 600초) 시 폐기합니다.
-앱은 3초 주기로 `GET /next`를 폴링하고, 실패하면 3→6→12…최대 60초까지 물러섰다가 성공하면 3초로 돌아옵니다.
+앱은 활성 모드에서 3초, 저전력 대기에서 30초 주기로 `GET /next`를 폴링하고, 실패하면 3→6→12…최대 60초까지 물러섰다가 성공하면 원래 주기로 돌아옵니다.
+
+### `sleep`과 완전 정지는 다릅니다
+
+| 상태 | 폴링 | WebView·락 | 외부 `wake` 수신 |
+| --- | --- | --- | --- |
+| 활성(`ACTIVE`) | 3초 | 유지 | 가능 |
+| 슬립·저전력 대기(`sleep`/`standby`) | 30초 | 유지 | **가능** |
+| 완전 정지(알림 `중지`) | 없음 | `destroy()`·`release()` | 불가(다시 시작해야 함) |
+
+작업이 끝난 뒤 공기계가 스스로 잠들게 하려면 보수교육 마지막에 `sleep`을 보내면 됩니다. 화면 꺼짐 방지가
+꺼지므로 기기의 화면 자동 꺼짐 시간이 지나면 슬립으로 들어가고, 그 뒤에도 폴링은 살아 있어 `wake`로
+다시 깨울 수 있습니다.
 
 Worker 엔드포인트와 배포 절차는 [worker/README.md](worker/README.md)에 정리되어 있습니다.
 
 ## 보안 원칙 (필수)
 
 1. **Bearer 토큰 인증** — 모든 Worker 엔드포인트는 `Authorization: Bearer <token>`을 요구합니다. 토큰은 Worker secret(`wrangler secret put`)과 앱의 `EncryptedSharedPreferences`에만 있고, **저장소에 절대 커밋하지 않습니다**(`.dev.vars`, `local.properties`, keystore는 `.gitignore`). 앱 화면·알림·로그에는 토큰 원문을 표시하지 않고 `설정됨 / 미설정`과 마스킹된 길이만 보여 줍니다.
+   - **상주 알림에는 URL·페이지 내용·토큰을 넣지 않습니다** — 재생 상태와 모드, 폴링 시각·횟수·HTTP 코드만 표시합니다(잠금화면 노출 방지). URL은 앱 화면에서만 확인합니다.
+   - `type`에 넣는 글자는 `JSONObject.quote` 규칙으로 이스케이프해 JS 문자열로만 들어가고, 결과로는 길이만 돌려줍니다. 쿠키는 `CookieManager.flush()`로 디스크에 쓰기만 하고 값은 응답·로그에 남기지 않습니다.
 2. **접근성 서비스(AccessibilityService) 미사용** — 조작은 앱 내부 WebView 안에서만 합니다. 위험 권한이 없어 Play 프로텍트·보안 앱 차단 위험이 없습니다.
 3. **HTTPS 전용** — cleartext 트래픽 금지, WebView `setAllowFileAccess(false)`·`setAllowContentAccess(false)`, `addJavascriptInterface` 노출 금지(명령 실행은 앱 내부 큐에서만).
 4. **레이트 리밋·실패 처리** — 잘못된 토큰은 401(비교는 해시 후 고정 시간), 연속 실패는 지수 백오프. 토큰 재발급 절차를 문서화합니다([worker/README.md](worker/README.md)).
 5. **화면 캡처 범위** — MediaProjection 없이 WebView 영역만 캡처합니다. 설정에서 `screenshot` 명령을 막을 수 있고, 비밀번호 입력에 포커스가 있으면 자동으로 거부합니다. 캡처가 비어 있으면 보내지 않고 실패로 돌려줍니다.
 6. **매 빌드 전 RAM 누수 점검 필수** — `WebView.destroy()`·`stopSelf()` 경로 확인, 10회 열고 닫은 뒤 `adb shell dumpsys meminfo` 비교, debug 빌드 LeakCanary. 통과하지 못한 빌드는 APK로 전달하지 않습니다.
+   - 서비스는 **Activity·Window 참조를 필드로 갖지 않습니다**(`applicationContext`만 사용, 화면 여부는 boolean). `PARTIAL_WAKE_LOCK`은 항상 **타임아웃을 걸어** 잡고, `onDestroy`·`cleanup`에서 `release()`합니다.
 
 ## 기술 스택
 

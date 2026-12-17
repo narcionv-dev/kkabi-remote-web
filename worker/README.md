@@ -1,7 +1,7 @@
 # 까비 리모트 웹 중계 Worker
 
 공기계 안드로이드 앱과 원격(까비/원격 브라우저) 사이를 잇는 Cloudflare Worker입니다.
-앱이 **3초마다 `GET /next`로 폴링**해 명령을 가져가므로 기기 쪽 포트를 열 필요가 없습니다.
+앱이 **3초(활성) 또는 30초(저전력 대기)마다 `GET /next`로 폴링**해 명령을 가져가므로 기기 쪽 포트를 열 필요가 없습니다.
 
 ```
 [원격]  POST /cmd  ──▶  KV CMDQ (키 하나 `queue`, TTL 120초)  ◀── 3초 폴링  GET /next  [공기계 앱]
@@ -26,18 +26,29 @@
 | `GET /result/:id` | — | `200 { id, cmd, ok, data, error, at }` · 없으면 `404` |
 | `GET /health` | — | `200 { ok, service, time }` (앱 설정 확인용) |
 
-### 명령 5종
+### 명령 11종 (v0.4.0)
 
 | 명령 | 인자 | 앱이 하는 일 |
 | --- | --- | --- |
 | `open` | `url` (https 필수) | WebView로 이동, `onPageFinished`(최대 15초) 뒤 `{ url, title }` |
 | `click` | `selector` 또는 `x`,`y` | CSS 요소 JS 클릭 또는 좌표 `MotionEvent` 전달 |
+| `type` | `selector`, `text`, `submit?`, `clear?` | 칸에 글자 입력(`input`·`change` 이벤트), `submit:true`면 Enter·폼 제출. 결과는 `{tag,length,submitted}`(입력값 미반환) |
+| `scroll` | `selector` 또는 `x`,`y`, `behavior?` | 요소를 화면 가운데로 또는 좌표로 문서 스크롤. 결과 `{x,y,height?}` |
 | `eval` | `js` | `evaluateJavascript` 실행 결과(직렬화 가능 값) |
-| `state` | — | `{ url, title, video: { currentTime, duration, paused, readyState } }` |
+| `state` | — | `{ url, title, video: { currentTime, duration, paused, readyState }, serviceRunning, screenAwake, standby, activityVisible, mode, pollIntervalMillis }` |
 | `screenshot` | — | WebView 캡처 → 최대 1080px → JPEG 품질 60 → base64. 민감 화면이면 거부 |
+| `sleep` | `standby?`(기본 `true`) | 화면 꺼짐 방지 OFF·밝기 원복. `standby`면 30초 폴링으로 내려가되 서비스는 계속(`wake` 수신 가능) |
+| `wake` | — | 화면 꺼짐 방지 ON + 3초 폴링 복귀 |
+| `standby` | — | 화면 설정 유지, 30초 폴링 |
+| `resume` | — | 화면 설정 유지, 3초 폴링 |
 
 `open`의 `url`은 `https://`만 받습니다(앱도 같은 검사를 한 번 더 합니다).
-허용 목록에 없는 명령, 인자 누락은 `400`으로 거부하고 큐에 넣지 않습니다.
+`type`의 `text`는 10,000자, `scroll` 좌표는 0~1,000,000 범위이고 `behavior`는 `instant`·`smooth`·`auto`만 받습니다.
+허용 목록에 없는 명령, 인자 누락·타입 오류는 `400`으로 거부하고 큐에 넣지 않습니다.
+
+> **`sleep`은 정지가 아닙니다.** 서비스를 내리는 것은 앱 알림의 `중지`뿐입니다. `sleep`·`standby`는
+> 폴링 주기만 30초로 늘어나므로 `wake`·`resume` 명령이 그대로 도착합니다. 같은 이유로 `state` 응답의
+> `serviceRunning`이 `true`인데 `standby`도 `true`일 수 있습니다.
 
 ## 처음 배포
 
@@ -100,7 +111,7 @@ npm run typecheck # tsc --noEmit (src + test)
 ```
 
 테스트가 확인하는 것: 토큰 없음/오류/형식 오류 `401`, `RELAY_TOKEN` 미설정 시 전면 차단,
-명령 검증(허용 목록·인자·https), TTL 120초, FIFO 순서(같은 `at`은 `id` 순), 한 번 꺼낸 명령 재배달 방지,
+명령 검증(허용 목록·인자·https·`type`/`scroll`/전원 제어), TTL 120초, FIFO 순서(같은 `at`은 `id` 순), 한 번 꺼낸 명령 재배달 방지,
 만료·깨진 항목 정리, 결과 저장·조회·404, 메서드/경로 오류, 큰 본문 `413`,
 그리고 **KV `list` 호출 0회 / 빈 큐 폴링의 쓰기 0회**(메모리 KV에 `list`를 아예 두지 않아 호출되면 즉시 실패).
 

@@ -4,23 +4,44 @@ import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.state.UrlValidator
 import kotlin.contracts.contract
 
-/** 중계로 받는 명령 5종. Worker의 허용 목록(`worker/src/commands.ts`)과 같아야 한다. */
+/**
+ * 중계로 받는 명령. Worker의 허용 목록(`worker/src/commands.ts`)과 같아야 한다.
+ *
+ * 웹 조작: `open`·`click`·`type`·`scroll`·`eval`·`state`·`screenshot`
+ * 기기 제어(v0.4.0): `sleep`·`wake`·`standby`·`resume`
+ */
 enum class CommandName(val wire: String) {
     OPEN("open"),
     CLICK("click"),
+    TYPE("type"),
+    SCROLL("scroll"),
     EVAL("eval"),
     STATE("state"),
     SCREENSHOT("screenshot"),
+    SLEEP("sleep"),
+    WAKE("wake"),
+    STANDBY("standby"),
+    RESUME("resume"),
     ;
 
     val label: String
         get() = when (this) {
             OPEN -> "페이지 열기"
             CLICK -> "클릭"
+            TYPE -> "글자 입력"
+            SCROLL -> "스크롤"
             EVAL -> "스크립트 실행"
             STATE -> "상태 확인"
             SCREENSHOT -> "화면 캡처"
+            SLEEP -> "화면 끄기(슬립)"
+            WAKE -> "깨우기"
+            STANDBY -> "저전력 대기"
+            RESUME -> "활성 복귀"
         }
+
+    /** 화면·WebView가 필요 없는 명령인가(서비스 상태만 바꾸는 전원 제어). */
+    val isDeviceCommand: Boolean
+        get() = this == SLEEP || this == WAKE || this == STANDBY || this == RESUME
 
     companion object {
         fun fromWire(raw: String?): CommandName? {
@@ -30,7 +51,7 @@ enum class CommandName(val wire: String) {
     }
 }
 
-/** 앱이 실행할 명령 1건. `args`는 명령별 인자(url·selector·x·y·js). */
+/** 앱이 실행할 명령 1건. `args`는 명령별 인자(url·selector·x·y·js·text 등). */
 data class RelayCommand(
     val id: String,
     val cmd: CommandName,
@@ -40,6 +61,16 @@ data class RelayCommand(
     val url: String? get() = args.str("url")?.trim()?.takeIf { it.isNotEmpty() }
     val selector: String? get() = args.str("selector")?.trim()?.takeIf { it.isNotEmpty() }
     val js: String? get() = args.str("js")
+
+    /** `type`으로 넣을 글자. 없으면 `null`, 빈 문자열은 "칩 비우기"로 유효하다. */
+    val text: String? get() = args["text"] as? String
+    val clearFirst: Boolean get() = args.bool("clear") ?: true
+    val submit: Boolean get() = args.bool("submit") ?: false
+    val scrollBehavior: String? get() = args.str("behavior")
+
+    /** `sleep`의 대기 전환 여부(기본 true — 저전력 폴링으로 내려가도 `wake`는 받는다). */
+    val standby: Boolean get() = args.bool("standby") ?: true
+
     val x: Int? get() = args.num("x")?.toInt()
     val y: Int? get() = args.num("y")?.toInt()
     val hasPoint: Boolean get() = x != null && y != null
@@ -143,6 +174,31 @@ object CommandParser {
             }
         }
         CommandName.EVAL -> if (command.js.isNullOrBlank()) "eval에는 js가 필요합니다" else null
+        CommandName.TYPE -> {
+            val selector = command.selector
+            when {
+                selector == null -> "type에는 selector가 필요합니다"
+                selector.length > WebScripts.MAX_SELECTOR_LENGTH -> "selector가 너무 깁니다"
+                command.text == null -> "type에는 text가 필요합니다"
+                (command.text ?: "").length > WebScripts.MAX_TEXT_LENGTH ->
+                    "type의 text는 ${WebScripts.MAX_TEXT_LENGTH}자까지 넣을 수 있습니다"
+                else -> null
+            }
+        }
+        CommandName.SCROLL -> {
+            val selector = command.selector
+            when {
+                (selector?.length ?: 0) > WebScripts.MAX_SELECTOR_LENGTH -> "selector가 너무 깁니다"
+                selector != null -> null
+                command.hasPoint -> {
+                    val x = command.x ?: 0
+                    val y = command.y ?: 0
+                    if (x < 0 || y < 0) "좌표가 음수입니다" else null
+                }
+                else -> "scroll에는 selector 또는 x·y가 필요합니다"
+            }
+        }
         CommandName.STATE, CommandName.SCREENSHOT -> null
+        CommandName.SLEEP, CommandName.WAKE, CommandName.STANDBY, CommandName.RESUME -> null
     }
 }

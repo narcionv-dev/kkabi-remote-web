@@ -26,9 +26,16 @@ data class RemoteSnapshot(
     val relayNote: String = "",
     /** 폴링 상세(최근 확인 시각·연속 실패·HTTP 코드·다음 재시도). 아직 폴링 전이면 `null`. */
     val poll: PollReport? = null,
+    /** 화면 꺼짐 방지가 켜져 있는가(저장값). `sleep` 명령이 끈다. */
+    val screenAwake: Boolean = true,
+    /** 폴링 모드(활성 3초 / 저전력 대기 30초). */
+    val mode: RemoteMode = RemoteMode.DEFAULT,
     val updatedAtMillis: Long = 0L,
 ) {
     val running: Boolean get() = phase == ServicePhase.RUNNING || phase == ServicePhase.STARTING
+
+    /** 저전력 대기 중인가(`sleep`·`standby`). 서비스는 살아 있으므로 `wake`를 받을 수 있다. */
+    val standby: Boolean get() = mode.standby
 }
 
 /**
@@ -61,7 +68,7 @@ class RemoteWebStateStore {
         for (listener in listeners) listener(next)
     }
 
-    /** 서비스가 끝난 뒤 남는 표시를 지운다. UA·릴레이 설정은 사용자가 고른 값이라 유지한다. */
+    /** 서비스가 끝난 뒤 남는 표시를 지운다. UA·릴레이·화면 설정은 사용자가 고른 값이라 유지한다. */
     fun reset() {
         update {
             RemoteSnapshot(
@@ -69,6 +76,8 @@ class RemoteWebStateStore {
                 relayUrl = it.relayUrl,
                 relayConfigured = it.relayConfigured,
                 lastCommand = it.lastCommand,
+                screenAwake = it.screenAwake,
+                mode = it.mode,
             )
         }
     }
