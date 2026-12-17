@@ -297,6 +297,7 @@ class RemoteService : Service() {
                 title = "",
                 relayNote = "",
                 poll = null,
+                pageError = "",
                 // 화면 꺼짐 방지·모드 저장값은 남기고 표시만 현재 값으로 맞춘다(밝기는 다음 render에서 -1f).
                 screenAwake = ScreenAwakeStore.load(this).keepScreenOn,
                 mode = mode,

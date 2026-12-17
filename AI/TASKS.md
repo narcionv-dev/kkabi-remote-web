@@ -108,6 +108,19 @@
 
 **DoD**: 앱이 백그라운드·화면 꺼짐에서도 재생과 폴링을 유지하고, 외부에서 `sleep`/`wake`/`standby`/`resume`으로 상태를 바꾸며 `state`로 확인할 수 있고, `type`·`scroll`·쿠키 플러시로 로그인·응모 폼을 매끄럽게 처리한다. 위험 권한 0건.
 
+### ⑥ 화면 UX 다듬기 (PR #7 · `0.4.1`)
+
+- [x] `state/StatusBadge.kt`: 배지 판단(중지 / 시작 중 / 연결 대기 / 실행 중 / 절전 / 연결 오류)을 순수 함수로 분리 — 색조(`BadgeTone`)만 돌려주고 실제 색은 리소스(`values/colors.xml`)에 둔다
+- [x] `state/UrlDisplay.kt`: 빈 화면(`about:blank`)·중계 주소(`*.workers.dev`) 판별, **주소 입력칸에 중계 주소를 넣지 않음**, 상세 줄에서 중계 주소를 사람이 읽을 말로 바꿈
+- [x] `state/WebPlaceholder.kt`: 빈 화면·중계 주소·로딩 실패·중지에 따라 웹뷰 위 안내 카드 문구를 정한다(실제 페이지가 떠 있으면 카드를 덮지 않는다)
+- [x] `state/PanelPlan.kt` + `web/UiPanelStore.kt`: 설정 패널은 실행 중이면 기본 접힘, ‘자세히’는 기본 펼침. 사용자가 고른 값은 저장되어 회전·재시작 뒤에도 유지
+- [x] `MainActivity`: 배지·요약 두 줄·안내 카드·패널 접기·`새로고침` 버튼 추가, 중계 주소를 열려고 하면 안내 후 막기. 기존 상세 줄(URL·제목·재생·마지막 명령·릴레이·폴링·모드)은 ‘자세히’ 안에 값·형식 그대로 유지
+- [x] `state/RemoteWebState`: `lastCommandAtMillis`(문구가 바뀐 시각)와 `pageError`(메인 프레임 로딩 실패 사유) 추가 — 알림·상태 어디에도 토큰은 넣지 않는다
+- [x] 버전 `versionCode 5` · `versionName "0.4.1"`, 앱 테스트 227개
+- [ ] 실기기 확인(까비 검수): 좁은 화면에서 배지·요약이 잘리지 않는지, 빈 화면·중계 주소에서 안내 카드가 뜨는지, `자세히`·`설정` 접기가 회전 뒤에도 유지되는지
+
+**DoD**: 공기계 화면을 처음 열었을 때 지금 무슨 상태인지 배지 한 단어와 안내 카드로 알 수 있고, 웹 화면이 이전보다 넓어지며, 기존 기능·상태 표시·보안 규칙은 그대로다.
+
 ## 3. 진행 기록
 
 | 날짜 | 내용 | 상태 |
@@ -118,6 +131,7 @@
 | 2026-12-16 | ③ CI(`ci.yml`)·고정 서명(`0.2.0`/versionCode 2)·동적 `mediaPlayback` FGS 전환(`feat/ci-and-mediaplayback-fgs`) — 앱 테스트 111개·Worker 21개·`assembleDebug`/`assembleRelease` 통과 | PR #3 검수 대기 |
 | 2026-12-17 | ④ 화면 꺼짐 방지(`FLAG_KEEP_SCREEN_ON`)·최저 밝기 토글·폴링 상태 상세(`0.3.0`/versionCode 3, `feat/keep-screen-on-v030`) — 앱 테스트 139개·`assembleDebug` 통과 | PR #5 병합 |
 | 2026-12-17 | ⑤ 백그라운드 유지·원격 전원 제어(`sleep`/`wake`/`standby`/`resume`)·`type`/`scroll`·쿠키 플러시·팝업 현재 창 처리(`0.4.0`/versionCode 4, `feat/v0.4.0-server-background-mode`) — 앱 테스트 184개·Worker 34개·`assembleDebug`·`lintDebug` 통과 | PR #6 검수 대기 |
+| 2026-12-18 | ⑥ 화면 UX 다듬기 — 상태 배지·요약 2줄, 빈 화면/중계 주소 안내 카드, 주소창 정리, `이동`·`새로고침`, 설정 패널 접기(`0.4.1`/versionCode 5, `feat/ux-polish-v041`) — 앱 테스트 227개·`lintDebug`·`assembleDebug` 통과 | PR #7 검수 대기 |
 
 ## 4. 참고
 
