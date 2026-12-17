@@ -370,6 +370,67 @@ class TorrentManagerTest {
         assertEquals(TorrentState.PAUSED, manager.records()[0].state)
     }
 
+    @Test
+    fun `완료된 작업에 pause를 보내면 completed 상태를 유지한다`() {
+        manager.start()
+        add(magnetV1, "우분투")
+        engine.snapshotProvider = {
+            TorrentSnapshot(
+                tasks = listOf(
+                    TorrentTask(
+                        id = id1,
+                        name = "우분투",
+                        state = TorrentState.COMPLETED,
+                        progress = 1.0,
+                        totalBytes = 100,
+                        downloadedBytes = 100,
+                    ),
+                ),
+            )
+        }
+        status()
+        assertEquals(TorrentState.COMPLETED, manager.records()[0].state)
+
+        val data = pause(id1).data()
+        assertEquals(id1, data["id"])
+        assertEquals("completed", data["state"])
+        val record = manager.records()[0]
+        assertEquals(TorrentState.COMPLETED, record.state)
+        assertFalse(record.pausedByUser)
+        assertTrue("완료 작업에는 엔진 pause를 부르지 않는다", engine.pauseCalls.isEmpty())
+        assertEquals(TorrentState.COMPLETED, store.load()[0].state)
+    }
+
+    @Test
+    fun `오류 상태 작업에 pause를 보내면 error 상태와 이유를 유지한다`() {
+        manager.start()
+        add(magnetV1, "우분투")
+        engine.snapshotProvider = {
+            TorrentSnapshot(
+                tasks = listOf(
+                    TorrentTask(
+                        id = id1,
+                        name = "우분투",
+                        state = TorrentState.ERROR,
+                        error = "트래커 오류",
+                    ),
+                ),
+            )
+        }
+        status()
+        assertEquals(TorrentState.ERROR, manager.records()[0].state)
+        assertEquals("트래커 오류", manager.records()[0].error)
+
+        val data = pause(id1).data()
+        assertEquals("error", data["state"])
+        val record = manager.records()[0]
+        assertEquals(TorrentState.ERROR, record.state)
+        assertEquals("트래커 오류", record.error)
+        assertFalse(record.pausedByUser)
+        assertTrue("오류 작업에는 엔진 pause를 부르지 않는다", engine.pauseCalls.isEmpty())
+        assertEquals(TorrentState.ERROR, store.load()[0].state)
+    }
+
     // ---- remove -----------------------------------------------------------------
 
     @Test
@@ -470,6 +531,35 @@ class TorrentManagerTest {
         assertEquals(1, engine.stopCount)
         assertEquals(0, scheduler.pendingTimers())
         assertEquals(0, env.activeEvents.size)
+    }
+
+    @Test
+    fun `stop은 활성 작업에 pause를 먼저 요청한 뒤 엔진을 정지한다`() {
+        manager.start()
+        add(magnetV1, "우분투")
+        manager.stop()
+
+        val pauseIndex = engine.callLog.indexOf("pause:$id1")
+        val stopIndex = engine.callLog.indexOf("stop")
+        assertTrue("pause가 stop보다 먼저 불려야 한다: ${engine.callLog}", pauseIndex in 0 until stopIndex)
+        assertEquals(1, engine.stopCount)
+        assertEquals(TorrentState.INTERRUPTED, store.load()[0].state)
+    }
+
+    @Test
+    fun `pauseAllForTimeout 직후 stop을 불러도 활성 작업 pause가 건너뛰어지지 않는다`() {
+        manager.start()
+        add(magnetV1, "우분투")
+        manager.pauseAllForTimeout()
+        manager.stop()
+
+        assertEquals(1, engine.pauseCalls.count { it == id1 })
+        val pauseIndex = engine.callLog.indexOf("pause:$id1")
+        val stopIndex = engine.callLog.indexOf("stop")
+        assertTrue("pause가 stop보다 먼저 불려야 한다: ${engine.callLog}", pauseIndex in 0 until stopIndex)
+        val saved = store.load()[0]
+        assertEquals(TorrentState.PAUSED, saved.state)
+        assertFalse(saved.pausedByUser)
     }
 
     @Test

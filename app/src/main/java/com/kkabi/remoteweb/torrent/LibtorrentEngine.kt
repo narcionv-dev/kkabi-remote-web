@@ -43,8 +43,11 @@ import javax.net.ssl.HttpsURLConnection
  * - **민감 정보**: 마그넷·`.torrent` URL은 libtorrent에 넘기는 입력에만 쓰고, 오류 문구는
  *   [TorrentPolicy.sanitizeError]로 마스킹해 돌려준다. 로그에 URI·트래커·피어 IP를 남기지 않는다.
  * - **리줌 데이터**: `sessionDir/<id>.fastresume`(앱 내부)에만 저장하고, 재개 시 없으면 실패로 돌려준다.
- * - **[stop]**: 알림 리스너 해제 → `SessionManager.stop()` → 핸들러 스레드 종료·join(2초 뒤 interrupt) →
- *   참조 해제. 여러 번 불러도 안전하며, 정지 뒤에는 콜백·타이머가 하나도 남지 않는다.
+ * - **[stop]**: 정지 요청(새 명령 거부) → 진행 중 핸들 `pause()`+`saveResumeData()` → `SAVE_RESUME_DATA`
+ *   알림 수신·파일 저장 완료 대기(타임아웃 가드) → 알림 리스너 해제 → `SessionManager.stop()` →
+ *   핸들러 스레드 종료·join(2초 뒤 interrupt) → 참조 해제. 플러시 대기·join으로 수 초 걸릴 수 있어
+ *   서비스는 이 호출을 메인 스레드 밖(`TorrentStopDispatcher`)에서 한다. 여러 번 불러도 안전하며,
+ *   정지 뒤에는 콜백·타이머가 하나도 남지 않는다.
  */
 class LibtorrentEngine(
     rootDir: File,
@@ -62,7 +65,12 @@ class LibtorrentEngine(
     )
 
     private val rootDir: File = rootDir
-    private val stopped = AtomicBoolean(false)
+
+    /** 명령 수락 vs 알림 수신을 분리한 수명주기 게이트(정지 중에도 fastresume 알림은 받는다). */
+    private val lifecycle = TorrentEngineLifecycle()
+
+    /** 명령 접수와 `stop()`의 전이를 직렬화해, stop 전 접수분이 stopInternal보다 먼저 실행되게 한다. */
+    private val commandLock = Any()
 
     @Volatile
     private var handlerThread: HandlerThread? = null
@@ -87,7 +95,9 @@ class LibtorrentEngine(
         override fun types(): IntArray = HANDLED_ALERT_TYPES
 
         override fun alert(a: Alert<*>) {
-            if (stopped.get()) return
+            // 정지 정리(플러시) 중에도 SAVE_RESUME_DATA 알림은 받아 저장해야 한다.
+            // lifecycle이 STOPPED가 된 뒤(리스너 해제 뒤)에만 알림을 거부한다.
+            if (!lifecycle.acceptsAlerts) return
             runCatching { onAlert(a) }
         }
     }
@@ -95,9 +105,8 @@ class LibtorrentEngine(
     // ---- 공개 API -------------------------------------------------------------
 
     override fun start() {
-        val h = ensureThread() ?: return
-        h.post {
-            if (stopped.get()) return@post
+        postCommand {
+            if (!lifecycle.acceptsCommands) return@postCommand
             startInternal()
         }
     }
@@ -108,75 +117,83 @@ class LibtorrentEngine(
         saveDir: String,
         callback: (TorrentResult<TorrentAddResult>) -> Unit,
     ) {
-        val h = ensureThread()
-        if (h == null) {
-            callback(TorrentResult.Failure(TorrentFailure("토렌트 엔진이 정지되었습니다", "stopped")))
-            return
-        }
-        h.post {
-            if (stopped.get()) return@post
+        val posted = postCommand {
+            if (!lifecycle.acceptsCommands) return@postCommand
             addInternal(source, displayName, saveDir, callback)
+        }
+        if (!posted) {
+            callback(TorrentResult.Failure(TorrentFailure("토렌트 엔진이 정지되었습니다", "stopped")))
         }
     }
 
     override fun snapshot(callback: (TorrentSnapshot) -> Unit) {
-        val h = ensureThread() ?: return
-        h.post {
-            if (stopped.get()) return@post
+        postCommand {
+            if (!lifecycle.acceptsCommands) return@postCommand
             snapshotInternal(callback)
         }
     }
 
     override fun pause(id: String, callback: (TorrentResult<Unit>) -> Unit) {
-        val h = ensureThread()
-        if (h == null) {
-            callback(TorrentResult.Failure(TorrentFailure("토렌트 엔진이 정지되었습니다", "stopped")))
-            return
-        }
-        h.post {
-            if (stopped.get()) return@post
+        // stop 전에 접수된 pause는 stopInternal보다 먼저(FIFO) 실행된다 — pauseAllForTimeout의
+        // pause + fastresume 저장이 stop() 직후에도 건너뛰어지지 않는다. stop 뒤의 새 pause는 거절한다.
+        val posted = postCommand {
             pauseInternal(id, callback)
+        }
+        if (!posted) {
+            callback(TorrentResult.Failure(TorrentFailure("토렌트 엔진이 정지되었습니다", "stopped")))
         }
     }
 
     override fun resume(id: String, callback: (TorrentResult<Unit>) -> Unit) {
-        val h = ensureThread()
-        if (h == null) {
-            callback(TorrentResult.Failure(TorrentFailure("토렌트 엔진이 정지되었습니다", "stopped")))
-            return
-        }
-        h.post {
-            if (stopped.get()) return@post
+        val posted = postCommand {
+            if (!lifecycle.acceptsCommands) return@postCommand
             resumeInternal(id, callback)
+        }
+        if (!posted) {
+            callback(TorrentResult.Failure(TorrentFailure("토렌트 엔진이 정지되었습니다", "stopped")))
         }
     }
 
     override fun remove(id: String, deleteFiles: Boolean, callback: (TorrentResult<Boolean>) -> Unit) {
-        val h = ensureThread()
-        if (h == null) {
-            callback(TorrentResult.Failure(TorrentFailure("토렌트 엔진이 정지되었습니다", "stopped")))
-            return
-        }
-        h.post {
-            if (stopped.get()) return@post
+        val posted = postCommand {
+            if (!lifecycle.acceptsCommands) return@postCommand
             removeInternal(id, deleteFiles, callback)
+        }
+        if (!posted) {
+            callback(TorrentResult.Failure(TorrentFailure("토렌트 엔진이 정지되었습니다", "stopped")))
         }
     }
 
+    private class StopTarget(val handler: Handler?, val thread: HandlerThread?, val latch: CountDownLatch?)
+
     override fun stop() {
-        if (!stopped.compareAndSet(false, true)) return
-        val h = handler
-        val t = handlerThread
+        val target = synchronized(commandLock) {
+            // 첫 호출만 진행한다(여러 번 불러도 안전). STOPPING이 되어도 알림 수신은 열어 둔다.
+            if (!lifecycle.beginStop()) return
+            val h = handler
+            val t = handlerThread
+            var latch: CountDownLatch? = null
+            if (h != null) {
+                val l = CountDownLatch(1)
+                val posted = h.post {
+                    runCatching { stopInternal() }
+                    l.countDown()
+                }
+                if (posted) latch = l
+            }
+            StopTarget(h, t, latch)
+        }
+        val h = target.handler
+        val t = target.thread
         if (h != null) {
-            val latch = CountDownLatch(1)
-            val posted = h.post {
-                runCatching { stopInternal() }
-                latch.countDown()
+            val finished = target.latch?.let { latch ->
+                runCatching { latch.await(STOP_WAIT_MILLIS, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            } ?: false
+            // stopInternal이 끝난 게 확인됐을 때만 남은 큐를 버린다.
+            // 타임아웃이면 stopInternal이 아직 큐에 있으므로 지우지 않고 quitSafely가 처리하게 둔다.
+            if (finished) {
+                runCatching { h.removeCallbacksAndMessages(null) }
             }
-            if (posted) {
-                runCatching { latch.await(STOP_WAIT_MILLIS, TimeUnit.MILLISECONDS) }
-            }
-            runCatching { h.removeCallbacksAndMessages(null) }
         }
         if (t != null) {
             runCatching { t.quitSafely() }
@@ -187,13 +204,26 @@ class LibtorrentEngine(
         handlerThread = null
         sessionManager = null
         listener = null
+        lifecycle.finishStop()
     }
 
     // ---- 내부: 시작·정지 ---------------------------------------------------------
 
-    @Synchronized
-    private fun ensureThread(): Handler? {
-        if (stopped.get()) return null
+    /**
+     * 명령을 엔진 스레드 큐에 넣는다. [commandLock]으로 [stop]과 직렬화해, stop 전에 접수된 명령은
+     * stop이 넣은 stopInternal보다 먼저(FIFO) 실행되고 stop이 시작된 뒤의 새 명령은 받지 않는다.
+     */
+    private fun postCommand(block: () -> Unit): Boolean {
+        synchronized(commandLock) {
+            if (!lifecycle.acceptsCommands) return false
+            val h = ensureThreadLocked() ?: return false
+            return h.post { runCatching { block() } }
+        }
+    }
+
+    /** [commandLock] 안에서만 부른다. */
+    private fun ensureThreadLocked(): Handler? {
+        if (!lifecycle.acceptsCommands) return null
         handler?.let { return it }
         val thread = HandlerThread(THREAD_NAME).also { it.start() }
         handlerThread = thread
@@ -230,19 +260,26 @@ class LibtorrentEngine(
     }
 
     private fun stopInternal() {
-        // 진행 중 작업을 멈추고 리줌 데이터를 요청한다 — 알림이 곧바로 fastresume 파일로 저장된다.
+        // 1) 저장 요청 전에 대기를 등록한다 — 알림이 먼저 도착해 놓치는 경합을 막는다.
+        val ids = handles.keys.toList()
+        for (id in ids) lifecycle.expectSave(id)
+        // 진행 중 작업을 멈추고 리줌 데이터를 요청한다 — SAVE_RESUME_DATA 알림이 fastresume 파일로 저장된다.
+        // (stop()이 이미 시작됐어도 alertListener가 이 구간의 알림을 계속 받는다.)
         for (handle in handles.values) {
             runCatching { handle.pause() }
             runCatching { handle.saveResumeData() }
         }
-        if (handles.isNotEmpty()) {
-            runCatching { Thread.sleep(RESUME_FLUSH_WAIT_MILLIS) }
+        if (ids.isNotEmpty()) {
+            // 알림이 파일을 다 쓸 때까지 기다린다(타임아웃 가드 — 못 받아도 아래 세션 정리는 계속한다).
+            lifecycle.awaitPendingSaves(RESUME_FLUSH_TIMEOUT_MILLIS)
         }
+        // 2) 리스너를 뗀 뒤 알림 수신을 닫고 세션을 멈춘다.
         val manager = sessionManager
         val currentListener = listener
         if (manager != null && currentListener != null) {
             runCatching { manager.removeListener(currentListener) }
         }
+        lifecycle.finishStop()
         if (manager != null) {
             runCatching { manager.stop() }
         }
@@ -634,6 +671,8 @@ class LibtorrentEngine(
             }
         }
         meta?.let {
+            // 완료·오류 상태는 pause로 paused에 덮어쓰지 않는다.
+            if (it.completed || it.errorState) return@let
             it.error = null
             it.errorState = false
             it.state = TorrentState.PAUSED
@@ -787,19 +826,9 @@ class LibtorrentEngine(
                 val saved = alert as? SaveResumeDataAlert ?: return
                 val handle = saved.handle()
                 val id = idOf(handle) ?: return
-                val bytes = runCatching { AddTorrentParams.writeResumeDataBuf(saved.params()) }.getOrNull() ?: return
-                if (TorrentPolicy.isValidId(id) && bytes.isNotEmpty()) {
-                    val file = File(sessionDir, "$id.fastresume")
-                    runCatching {
-                        if (!sessionDir.exists()) sessionDir.mkdirs()
-                        val tmp = File(sessionDir, "$id.fastresume.tmp")
-                        tmp.writeBytes(bytes)
-                        if (!tmp.renameTo(file)) {
-                            file.delete()
-                            tmp.renameTo(file)
-                        }
-                    }
-                }
+                val bytes = runCatching { AddTorrentParams.writeResumeDataBuf(saved.params()) }.getOrNull()
+                // 파일 저장 + 정지 정리 중이면 대기 중인 저장 완료 표시.
+                lifecycle.onSaveResumeData(sessionDir, id, bytes)
             }
 
             else -> Unit
@@ -807,8 +836,8 @@ class LibtorrentEngine(
     }
 
     private fun postToEngine(block: () -> Unit) {
-        if (stopped.get()) return
-        handler?.post { if (!stopped.get()) runCatching { block() } }
+        if (!lifecycle.acceptsCommands) return
+        handler?.post { if (lifecycle.acceptsCommands) runCatching { block() } }
     }
 
     private fun onAdded(handle: TorrentHandle, errorMessage: String?) {
@@ -884,9 +913,9 @@ class LibtorrentEngine(
 
     companion object {
         private const val THREAD_NAME = "torrent-engine"
-        private const val STOP_WAIT_MILLIS = 2_500L
+        private const val STOP_WAIT_MILLIS = 4_000L
         private const val THREAD_JOIN_MILLIS = 2_000L
-        private const val RESUME_FLUSH_WAIT_MILLIS = 600L
+        private const val RESUME_FLUSH_TIMEOUT_MILLIS = 1_500L
         private const val RESUME_ACK_TIMEOUT_MILLIS = 10_000L
         private const val CONNECT_TIMEOUT_MILLIS = 8_000
         private const val READ_TIMEOUT_MILLIS = 8_000

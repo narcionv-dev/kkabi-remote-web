@@ -110,9 +110,13 @@ class TorrentManager(
     /**
      * 서비스 정리 경로(`cleanup`·`onDestroy`·`onTimeout`)에서 **한 번만** 부른다(여러 번 불러도 안전).
      *
-     * 순서: 타이머 취소 → 진행 중 작업을 `interrupted`로 저장 → 토렌트 락 해제 콜백 →
+     * 순서: 타이머 취소 → 활성 작업 pause 요청 + `interrupted`로 저장 → 토렌트 락 해제 콜백 →
      * 엔진 정지(엔진이 리스너 해제·세션 정지·스레드 종료를 전담) → 최종 저장. 이 뒤로는 어떤
      * 콜백·타이머도 실행되지 않는다.
+     *
+     * 엔진 `pause`는 stop 전에 **먼저** 큐에 들어가 엔진 `stopInternal`의 fastresume 플러시보다 앞서
+     * 실행된다(FIFO). 엔진의 플러시 대기·스레드 join으로 수 초 걸릴 수 있으므로 서비스는 이 함수를
+     * 메인 스레드 밖(`TorrentStopDispatcher`)에서 부른다.
      */
     fun stop() {
         if (!stoppedFlag.compareAndSet(false, true)) return
@@ -122,6 +126,9 @@ class TorrentManager(
         var changed = false
         for ((id, record) in records.toList()) {
             if (record.state.isActive) {
+                // 엔진이 살아 있으면 먼저 pause를 요청한다. 바로 뒤 engine.stop()이 와도 stop 전에
+                // 접수된 pause는 엔진 큐에서 stopInternal보다 먼저 실행돼 건너뛰어지지 않는다.
+                if (engineStarted) runCatching { engine.pause(id) {} }
                 records[id] = record.copy(state = TorrentState.INTERRUPTED)
                 changed = true
             }
@@ -267,8 +274,13 @@ class TorrentManager(
             callback(CommandOutcome.Failure("작업을 찾을 수 없습니다: $id"))
             return
         }
+        if (record.state == TorrentState.COMPLETED || record.state == TorrentState.ERROR) {
+            // 완료·오류 작업은 paused로 덮어쓰지 않는다 — 엔진 호출·상태 변경 없이 지금 상태를 돌려준다.
+            callback(CommandOutcome.Success(stateResultMap(id, record.state)))
+            return
+        }
         if (!record.state.isActive) {
-            // 이미 멈춰 있거나 재시작으로 복구된 작업 — 엔진 호출 없이 사용자가 멈춘 상태로 남긴다.
+            // 이미 사용자가 멈췄거나 재시작으로 복구된 작업 — 엔진 호출 없이 사용자가 멈춘 상태로 남긴다.
             records[id] = record.copy(state = TorrentState.PAUSED, pausedByUser = true)
             saveRecords()
             publishSnapshot()

@@ -1,5 +1,8 @@
 package com.kkabi.remoteweb.torrent
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
 /**
  * 단위 테스트용 대역 — `TorrentManagerTest`가 엔진·스케줄러·환경을 갈아 끼워
  * 수명주기(`stop()` 누수 0)·정책·복구·자동 일시정지를 검증한다.
@@ -19,6 +22,14 @@ class FakeTorrentEngine : TorrentEngine {
     val pauseCalls = mutableListOf<String>()
     val resumeCalls = mutableListOf<String>()
     val removeCalls = mutableListOf<RemoveCall>()
+
+    /** 호출 순서 기록 — stop 전에 접수된 pause가 stop보다 먼저 실행되는지 확인한다. */
+    val callLog = mutableListOf<String>()
+
+    /** 테스트에서 stop을 붙잡아 둘 때 쓴다(백그라운드 정지 확인용). */
+    var stopEntered: CountDownLatch? = null
+    var stopBlockLatch: CountDownLatch? = null
+    var stopReturned: CountDownLatch? = null
 
     var addResponder: (TorrentSource, String?, String) -> TorrentResult<TorrentAddResult> =
         { source, name, _ ->
@@ -47,6 +58,7 @@ class FakeTorrentEngine : TorrentEngine {
 
     override fun start() {
         startCount += 1
+        callLog += "start"
         startThrows?.let { throw it }
     }
 
@@ -69,24 +81,31 @@ class FakeTorrentEngine : TorrentEngine {
 
     override fun pause(id: String, callback: (TorrentResult<Unit>) -> Unit) {
         pauseCalls += id
+        callLog += "pause:$id"
         val failure = pauseFailures.removeFirstOrNull()
         if (failure != null) callback(TorrentResult.Failure(TorrentFailure(failure))) else callback(TorrentResult.Success(Unit))
     }
 
     override fun resume(id: String, callback: (TorrentResult<Unit>) -> Unit) {
         resumeCalls += id
+        callLog += "resume:$id"
         val failure = resumeFailures.removeFirstOrNull()
         if (failure != null) callback(TorrentResult.Failure(TorrentFailure(failure))) else callback(TorrentResult.Success(Unit))
     }
 
     override fun remove(id: String, deleteFiles: Boolean, callback: (TorrentResult<Boolean>) -> Unit) {
         removeCalls += RemoveCall(id, deleteFiles)
+        callLog += "remove:$id"
         val failure = removeFailure
         if (failure != null) callback(TorrentResult.Failure(TorrentFailure(failure))) else callback(TorrentResult.Success(deleteFiles))
     }
 
     override fun stop() {
         stopCount += 1
+        callLog += "stop"
+        stopEntered?.countDown()
+        stopBlockLatch?.await(2, TimeUnit.SECONDS)
+        stopReturned?.countDown()
     }
 }
 

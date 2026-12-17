@@ -54,6 +54,7 @@ import com.kkabi.remoteweb.torrent.TorrentEnvironment
 import com.kkabi.remoteweb.torrent.TorrentLimits
 import com.kkabi.remoteweb.torrent.TorrentManager
 import com.kkabi.remoteweb.torrent.TorrentScheduler
+import com.kkabi.remoteweb.torrent.TorrentStopDispatcher
 import com.kkabi.remoteweb.torrent.TorrentStore
 import com.kkabi.remoteweb.torrent.TorrentSummary
 import com.kkabi.remoteweb.torrent.TorrentWakeLockAction
@@ -134,6 +135,9 @@ class RemoteService : Service() {
 
     /** 원격 토렌트 관리자 — 서비스 수명주기에 귀속하고 [cleanup]/[onDestroy]에서 정리한다. */
     private var torrentManager: TorrentManager? = null
+
+    /** 토렌트 정지(엔진 플러시·스레드 join으로 수 초 걸릴 수 있음)를 메인 스레드 밖에서 한 번만 실행한다. */
+    private val torrentStopDispatcher = TorrentStopDispatcher()
     private var stateListener: ((RemoteSnapshot) -> Unit)? = null
     private var publishedUrl: String = ""
 
@@ -316,13 +320,14 @@ class RemoteService : Service() {
         stopSelf()
     }
 
-    /** 폴링 중지 → WebView 파괴 → 락 해제 → 상태 초기화. 여러 번 불려도 안전하다. */
+    /** 폴링 중지 → 락·토렌트 WakeLock 해제 → 토렌트 정지(백그라운드) → WebView 파괴 → 상태 초기화. 여러 번 불려도 안전하다. */
     private fun cleanup() {
         handler.removeCallbacks(tick)
         stopPolling()
-        // 토렌트: 타이머 취소 → 상태 저장 → 엔진 정지(리스너·세션·스레드 해제) → 락 해제.
-        runCatching { torrentManager?.stop() }
+        // 토렌트: WakeLock은 메인에서 즉시 해제하고, 엔진 정리는 메인 스레드를 막지 않게 백그라운드로 넘긴다.
+        // `TorrentManager.stop()`은 fastresume 플러시 대기·엔진 스레드 join으로 수 초 걸릴 수 있다(ANR 방지).
         releaseTorrentWakeLock()
+        torrentStopDispatcher.dispatch(torrentManager)
         RemoteWebContainer.destroy()
         releaseLocks()
         RemoteWebState.store.update {
@@ -562,7 +567,13 @@ class RemoteService : Service() {
             override fun freeSpaceBytes(): Long = torrentFreeSpaceBytes(downloadRoot)
 
             override fun onSummaryChanged(summary: TorrentSummary?) {
-                RemoteWebState.store.update { it.copy(torrentSummary = summary) }
+                // 정지가 백그라운드 스레드에서 돌 수 있으므로 상태 저장은 메인 스레드로 모은다.
+                val apply = Runnable { RemoteWebState.store.update { it.copy(torrentSummary = summary) } }
+                if (handler.looper === Looper.getMainLooper()) {
+                    apply.run()
+                } else {
+                    handler.post(apply)
+                }
             }
 
             override fun onActiveChanged(active: Boolean) {
