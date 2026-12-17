@@ -306,9 +306,18 @@ class RemoteService : Service() {
         runCatching { NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID) }
     }
 
+    /**
+     * 서비스가 쓸 WebView를 준비한다.
+     *
+     * `obtain()`으로 만들거나 이미 있는 WebView를 받은 뒤 **[RemoteWebContainer.parkUnlessOnScreen]**으로
+     * 서비스 오프스크린 호스트에 먼저 자리를 잡게 한다. 화면이 없어도 크기(0이 아님)를 갖게 되어
+     * 렌더링·`screenshot`이 되고, 화면이 보이는 중이면 컨테이너가 그대로 두므로 화면에서 떼어 내지 않는다
+     * (불필요한 `removeView`/`addView` 반복으로 인한 깜빡임·입력 포커스 손실 방지).
+     */
     private fun ensureWebView() {
         val view = RemoteWebContainer.obtain()
-        // 화면이 붙어 있지 않아도 재생·캡처가 되도록 크기를 0이 아닌 값으로 유지한다.
+        // 화면이 붙어 있지 않아도 재생·캡처가 되도록 서비스 소유 호스트에 두고, 크기를 0이 아닌 값으로 유지한다.
+        RemoteWebContainer.parkUnlessOnScreen()
         ScreenCapture.ensureMeasured(view)
     }
 

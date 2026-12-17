@@ -28,6 +28,8 @@ import com.kkabi.remoteweb.state.ServicePhase
 import com.kkabi.remoteweb.state.StatusText
 import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.state.UrlValidator
+import com.kkabi.remoteweb.state.WebHostAction
+import com.kkabi.remoteweb.state.WebHostPlan
 import com.kkabi.remoteweb.web.RemoteSettings
 import com.kkabi.remoteweb.web.RemoteWebContainer
 import com.kkabi.remoteweb.web.ScreenAwakeStore
@@ -145,7 +147,27 @@ class MainActivity : AppCompatActivity() {
         binding.startButton.isEnabled = !snapshot.running
         binding.stopButton.isEnabled = snapshot.phase != ServicePhase.IDLE
         syncScreenToggles(snapshot)
+        syncWebHost(snapshot)
         applyScreenAwake(snapshot)
+    }
+
+    /**
+     * 서비스가 실행 중이고 WebView가 살아 있으면 화면 자리(`binding.webHost`)에 붙인다.
+     *
+     * 이게 없으면 **앱 화면을 보는 중에 서비스가 WebView를 만드는 경우**(시작·열기 첫 순간) 화면
+     * 프리뷰가 빈 검정 영역으로 남는다(v0.4.0 검수 지적). 상태 갱신은 폴링 주기·명령마다 여러 번
+     * 오므로, 판단은 [WebHostPlan.onRender]에 맡기고 **이미 붙어 있으면 아무 것도 하지 않는다** —
+     * `attachTo`도 부모가 같은 호스트면 즉시 돌아오므로 `removeView`/`addView` 반복으로 인한
+     * 깜빡임·입력 포커스 손실이 없다.
+     */
+    private fun syncWebHost(snapshot: RemoteSnapshot) {
+        val action = WebHostPlan.onRender(
+            running = snapshot.running,
+            alive = RemoteWebContainer.isAlive(),
+            screenActive = screenActive,
+            onScreen = RemoteWebContainer.isOnScreen(),
+        )
+        if (action == WebHostAction.ATTACH_SCREEN) RemoteWebContainer.attachTo(binding.webHost)
     }
 
     /** 원격 `sleep`/`wake`가 바꿔 둔 저장값을 체크박스에 반영한다(리스너 재진입 없이). */

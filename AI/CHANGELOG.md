@@ -48,11 +48,26 @@
 - `app/build.gradle.kts`: `versionCode = 4`, `versionName = "0.4.0"`
 - `README.md`(백그라운드·원격 전원 제어·명령 11종·sleep/정지 구분·보안), `worker/README.md`(명령 11종), `AI/TASKS.md`(⑤ 마일스톤·진행 기록), 이 파일
 
+### F. 까비 검수 회귀 수정 — WebView 동적 부착 (2026-12-17)
+
+**지적**: 앱 화면을 보는 중에 서비스가 WebView를 만드는 순간(`시작`·`열기` 첫 호출) 화면 프리뷰 자리(`webHost`)에 아무 것도 붙지 않아 **빈 검정 영역**으로 남고, 반대로 모든 상태 갱신마다 붙이면 `removeView`/`addView`가 반복되어 **깜빡임·입력 포커스 손실**이 난다.
+
+- `state/WebHostPlan.kt`(신규·순수 Kotlin): `WebHostAction`(ATTACH_SCREEN·PARK_OFFSCREEN·LEAVE)과 두 판단을 한 곳에 모았다.
+  - `onRender(running, alive, screenActive, onScreen)` — 서비스 실행 중(STARTING·RUNNING) + WebView 생존 + 화면이 앞에 있을 때만 `ATTACH_SCREEN`, **이미 화면에 붙어 있으면 `LEAVE`**(idempotent). `screenActive == false`(뒤로 간 화면에 늦게 온 갱신)면 붙이지 않는다 — `onStop`이 park한 WebView를 되돌리면 백그라운드 유지가 깨진다.
+  - `onServiceObtain(alive, onScreen, onParkHost)` — 새 WebView(부모 없음)면 `PARK_OFFSCREEN`, **화면에 붙어 있으면 `LEAVE`**(앱을 보는 중 `ACTION_START`/`ACTION_OPEN`을 다시 눌러도 화면에서 떼어 내지 않음), 이미 오프스크린 호스트에 있으면 `LEAVE`.
+- `web/RemoteWebContainer`
+  - `parkUnlessOnScreen()`(신규) — `obtain()` 직후 불러 **서비스 오프스크린 호스트에 우선 자리를 잡게** 한다. `park()`를 그대로 부르면 보이는 화면에서 WebView를 낚아채므로, 화면에 붙어 있을 때는 건드리지 않는다.
+  - `isOnScreen()`·`isParked()`(신규) — 부모가 화면 호스트인지/오프스크린 호스트인지 boolean으로만 알려 준다(Activity·Window 참조를 넘기지 않음).
+  - `attachTo()`는 기존대로 **부모가 같은 호스트면 즉시 반환**하고 `park()`도 이미 오프스크린 호스트에 있으면 아무 것도 하지 않는다(둘 다 idempotent).
+- `service/RemoteService.ensureWebView()` — `obtain()` → `RemoteWebContainer.parkUnlessOnScreen()` → `ScreenCapture.ensureMeasured(view)` 순서로 바꿔, 화면이 없어도 크기를 갖고(렌더링·`screenshot` 가능) 화면이 보이면 그대로 둔다.
+- `ui/MainActivity.render()` — `syncWebHost(snapshot)` 추가: `WebHostPlan.onRender`가 `ATTACH_SCREEN`을 돌려줄 때만 `RemoteWebContainer.attachTo(binding.webHost)`를 부른다. 상태 갱신은 3초 폴링·명령마다 여러 번 오므로 `LEAVE`면 아무 것도 하지 않아 깜빡임·포커스 손실이 없다.
+- 테스트: `state/WebHostPlanTest.kt` 8건 — ① 실행 중이면 화면에 붙임 ② 이미 붙어 있으면 다시 옮기지 않음 ③ 서비스 멈추면 빈 WebView를 붙이지 않음 ④ 뒤로 간 화면의 늦은 갱신은 붙이지 않음 ⑤ 새 WebView는 오프스크린에 먼저 부착 ⑥ 화면에 붙은 WebView는 서비스가 떼어내지 않음 ⑦ 이미 오프스크린이면 무동작 ⑧ WebView 없으면 무동작
+
 ### 검증 결과
 
 | 항목 | 결과 |
 | --- | --- |
-| `./gradlew testDebugUnitTest` | 통과 — **184개**, 실패 0 (기존 139 + 신규 45: `RemoteModeTest` 6·`RemotePowerPlanTest` 8·`ActivityVisibilityTest` 3·`WebScriptsTest` 11·`StateProbeMergeTest` 5·`PopupPolicyTest` 5·`CommandParserTest` +7) |
+| `./gradlew testDebugUnitTest` | 통과 — **192개**(0.4.0 184 + 검수 회귀 수정 `WebHostPlanTest` 8), 실패 0 |
 | Worker `npm test` (Node 22.24) | 통과 — **34개** (기존 28 + 신규 6: `type`/`scroll` 검증·전원 명령·sleep standby·전원 명령 왕복) |
 | Worker `npm run typecheck` | 통과 — `tsc --noEmit`(src·test) |
 | `./gradlew assembleDebug` | 성공 — `app-debug.apk` 4,255,363 bytes, `versionCode 4` / `versionName 0.4.0`, SHA-256 `7ad8e63fe40ff6274b2b978b47de162a0da214957e22678d40ce7c025adebab3` |
