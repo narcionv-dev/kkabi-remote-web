@@ -26,7 +26,7 @@
 | `GET /result/:id` | — | `200 { id, cmd, ok, data, error, at }` · 없으면 `404` |
 | `GET /health` | — | `200 { ok, service, time }` (앱 설정 확인용) |
 
-### 명령 11종 (v0.4.0)
+### 명령 16종 (v0.4.0 11종 + v0.5.0 PR A 토렌트 5종)
 
 | 명령 | 인자 | 앱이 하는 일 |
 | --- | --- | --- |
@@ -41,10 +41,19 @@
 | `wake` | — | 화면 꺼짐 방지 ON + 3초 폴링 복귀 |
 | `standby` | — | 화면 설정 유지, 30초 폴링 |
 | `resume` | — | 화면 설정 유지, 3초 폴링 |
+| `torrent_add` | `uri`(마그넷 또는 `https://….torrent`), `name?` | **(PR A: 계약만 — 실행은 PR B `v0.5.0`)** 마그넷 v1/v2·HTTPS `.torrent` URL 검증 후 큐에 저장 |
+| `torrent_status` | `id?` | **(PR A: 계약만)** 요약 + `tasks[]` 조회(파일 이름·마그넷·트래커·passkey 없음) |
+| `torrent_pause` | `id` | **(PR A: 계약만)** 작업 일시정지 |
+| `torrent_resume` | `id` | **(PR A: 계약만)** 작업 재개 |
+| `torrent_remove` | `id`, `deleteFiles?`(기본 `false`) | **(PR A: 계약만)** 작업 제거(기본 파일 보존) |
 
 `open`의 `url`은 `https://`만 받습니다(앱도 같은 검사를 한 번 더 합니다).
 `type`의 `text`는 10,000자, `scroll` 좌표는 0~1,000,000 범위이고 `behavior`는 `instant`·`smooth`·`auto`만 받습니다.
+토렌트 명령은 `uri`가 마그넷(`/^magnet:\?/i`, 4096자 이하, 공백·제어문자 불가, `xt=urn:btih:` 40 hex 또는 32 base32 또는 `xt=urn:btmh:1220` 64 hex 필수)이거나 HTTPS `.torrent` URL(2048자 이하, `https://`만, userinfo 불가, 경로가 `.torrent`로 끝남)이어야 합니다. 작업 `id`는 `^[a-f0-9]{12}$`, `deleteFiles`는 불리언만 받고 `name`은 제어문자 제거·trim 뒤 1~120자입니다.
 허용 목록에 없는 명령, 인자 누락·타입 오류는 `400`으로 거부하고 큐에 넣지 않습니다.
+
+> **큐 상한 32건**: 대기 명령이 32건(만료분 제외)에 이르면 `POST /cmd`가 `429 명령 큐가 가득 찼습니다`로 거부합니다.
+> 앱이 30초 저전력 대기 중일 때도 큐가 무한정 불어나지 않게 막는 상한입니다.
 
 > **`sleep`은 정지가 아닙니다.** 서비스를 내리는 것은 앱 알림의 `중지`뿐입니다. `sleep`·`standby`는
 > 폴링 주기만 30초로 늘어나므로 `wake`·`resume` 명령이 그대로 도착합니다. 같은 이유로 `state` 응답의
@@ -111,7 +120,8 @@ npm run typecheck # tsc --noEmit (src + test)
 ```
 
 테스트가 확인하는 것: 토큰 없음/오류/형식 오류 `401`, `RELAY_TOKEN` 미설정 시 전면 차단,
-명령 검증(허용 목록·인자·https·`type`/`scroll`/전원 제어), TTL 120초, FIFO 순서(같은 `at`은 `id` 순), 한 번 꺼낸 명령 재배달 방지,
+명령 검증(허용 목록 16종·인자·https·`type`/`scroll`/전원 제어·토렌트 마그넷 v1/v2 및 HTTPS `.torrent` URL·id·`deleteFiles`),
+큐 상한 32건과 만료분 제외(`429`), TTL 120초, FIFO 순서(같은 `at`은 `id` 순), 한 번 꺼낸 명령 재배달 방지,
 만료·깨진 항목 정리, 결과 저장·조회·404, 메서드/경로 오류, 큰 본문 `413`,
 그리고 **KV `list` 호출 0회 / 빈 큐 폴링의 쓰기 0회**(메모리 KV에 `list`를 아예 두지 않아 호출되면 즉시 실패).
 

@@ -18,6 +18,11 @@ export const ALLOWED_COMMANDS = [
   "wake",
   "standby",
   "resume",
+  "torrent_add",
+  "torrent_status",
+  "torrent_pause",
+  "torrent_resume",
+  "torrent_remove",
 ] as const;
 
 export type CommandName = (typeof ALLOWED_COMMANDS)[number];
@@ -32,6 +37,29 @@ export const WEB_COMMANDS: readonly CommandName[] = ["open", "click", "type", "s
  * 외부에서 `wake`를 계속 받을 수 있다. 완전 정지는 알림의 "중지"(ACTION_STOP)뿐이다.
  */
 export const POWER_COMMANDS: readonly CommandName[] = ["sleep", "wake", "standby", "resume"];
+
+/**
+ * 원격 토렌트 명령(v0.5.0 PR A — 프로토콜·검증 계약).
+ *
+ * PR A는 명령 계약(검증·큐 저장)만 넣는다. 실제 다운로드 실행은 PR B의 앱 `TorrentManager`가 맡는다.
+ * 구 앱(≤0.4.1)은 모르는 명령을 실패 결과(`허용되지 않은 명령입니다`)로 돌려주므로 새 Worker를 먼저 배포해도 안전하다.
+ */
+export const TORRENT_COMMANDS: readonly CommandName[] = [
+  "torrent_add",
+  "torrent_status",
+  "torrent_pause",
+  "torrent_resume",
+  "torrent_remove",
+];
+
+/** 마그넷 URI 상한(문자). */
+export const MAX_MAGNET_URI_LENGTH = 4_096;
+/** HTTPS `.torrent` URL 상한(문자). */
+export const MAX_TORRENT_URL_LENGTH = 2_048;
+/** 표시용 이름 상한(문자). */
+export const MAX_TORRENT_NAME_LENGTH = 120;
+/** 작업 id는 정보 해시(infohash) 앞 12자리 소문자 16진수. */
+export const TORRENT_ID_PATTERN = /^[a-f0-9]{12}$/;
 
 /** 명령 id는 앱의 중복 실행 방지 키로도 쓰이므로 문자 집합을 좁혀 둔다. */
 export const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -99,12 +127,93 @@ export const MAX_TYPE_TEXT_LENGTH = 10_000;
 export const MAX_SCROLL_COORDINATE = 1_000_000;
 const SCROLL_BEHAVIORS = ["instant", "smooth", "auto"] as const;
 
+/** 마그넷·URL에 들어가면 안 되는 공백·제어문자. */
+const TORRENT_BAD_CHARS = /[\s\u0000-\u001F\u007F]/;
+/** v1 정보 해시: `urn:btih:` 뒤 40자리 hex 또는 32자리 base32. */
+const MAGNET_XT_BTIH = /^urn:btih:(?:[0-9a-f]{40}|[a-z2-7]{32})$/i;
+/** v2 정보 해시: `urn:btmh:1220` + 64자리 hex(multihash 1220 = sha2-256). */
+const MAGNET_XT_BTMH = /^urn:btmh:1220[0-9a-f]{64}$/i;
+
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
 function isCoordinate(value: unknown): boolean {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= MAX_SCROLL_COORDINATE;
+}
+
+/** 마그넷 query에서 `xt`(또는 `xt.1` 등)가 v1 hex·v1 base32·v2 hex 해시를 담고 있는지 본다. */
+function hasValidMagnetXt(uri: string): boolean {
+  const queryStart = uri.indexOf("?");
+  if (queryStart < 0) return false;
+  for (const part of uri.slice(queryStart + 1).split("&")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).toLowerCase();
+    if (key !== "xt" && !key.startsWith("xt.")) continue;
+    let value = part.slice(eq + 1);
+    try {
+      value = decodeURIComponent(value);
+    } catch {
+      // 잘못된 % 인코딩은 원문 그대로 검사해 거부한다.
+    }
+    if (MAGNET_XT_BTIH.test(value) || MAGNET_XT_BTMH.test(value)) return true;
+  }
+  return false;
+}
+
+/**
+ * `torrent_add.uri` 검증 — 앱(`TorrentPolicy.checkSource`)과 같은 규칙이다.
+ *
+ * - 마그넷: 4096자 이하, 공백·제어문자 불가, `magnet:?`로 시작, v1(hex 40/base32 32) 또는
+ *   v2(`urn:btmh:1220` + hex 64) `xt` 해시 필수
+ * - `.torrent` URL: 2048자 이하, `https://`만, URL 파싱 성공, userinfo 없음, 경로가 `.torrent`로 끝남
+ *
+ * 통과하면 null, 아니면 사람이 읽을 한국어 이유.
+ */
+export function validateTorrentUri(uri: unknown): string | null {
+  if (typeof uri !== "string" || uri.length === 0) {
+    return "torrent_add에는 uri 문자열이 필요합니다";
+  }
+
+  if (/^magnet:/i.test(uri)) {
+    if (uri.length > MAX_MAGNET_URI_LENGTH) {
+      return `마그넷 주소가 너무 깁니다(최대 ${MAX_MAGNET_URI_LENGTH}자)`;
+    }
+    if (TORRENT_BAD_CHARS.test(uri)) return "마그넷 주소에는 공백·제어문자를 넣을 수 없습니다";
+    if (!/^magnet:\?/i.test(uri)) return "마그넷 주소는 magnet:? 로 시작해야 합니다";
+    if (!hasValidMagnetXt(uri)) {
+      return "마그넷 주소에는 xt=urn:btih(40 hex 또는 32 base32) 또는 xt=urn:btmh:1220(64 hex) 정보 해시가 필요합니다";
+    }
+    return null;
+  }
+
+  if (uri.length > MAX_TORRENT_URL_LENGTH) {
+    return `torrent URL이 너무 깁니다(최대 ${MAX_TORRENT_URL_LENGTH}자)`;
+  }
+  if (TORRENT_BAD_CHARS.test(uri)) return "torrent URL에는 공백·제어문자를 넣을 수 없습니다";
+  if (!/^https:\/\//i.test(uri)) return "torrent URL은 https:// 로 시작해야 합니다";
+
+  let parsed: URL;
+  try {
+    parsed = new URL(uri);
+  } catch {
+    return "torrent URL 형식이 올바르지 않습니다";
+  }
+  if (parsed.protocol !== "https:") return "torrent URL은 https:// 로 시작해야 합니다";
+  if (parsed.username !== "" || parsed.password !== "") {
+    return "torrent URL에 사용자 정보(username/password)를 넣을 수 없습니다";
+  }
+  if (parsed.hostname.length === 0) return "torrent URL에 호스트가 필요합니다";
+  if (!parsed.pathname.toLowerCase().endsWith(".torrent")) {
+    return "torrent URL의 경로는 .torrent로 끝나야 합니다";
+  }
+  return null;
+}
+
+/** 작업 id — 정보 해시 앞 12자리 소문자 16진수. */
+export function isValidTorrentId(value: unknown): value is string {
+  return typeof value === "string" && TORRENT_ID_PATTERN.test(value);
 }
 
 /** 명령별 필수 인자. 앱도 같은 규칙으로 한 번 더 확인한다. */
@@ -160,6 +269,36 @@ export function validateArgs(cmd: CommandName, args: Record<string, unknown>): s
     }
     case "sleep": {
       if (args.standby !== undefined && typeof args.standby !== "boolean") return "sleep의 standby는 true/false여야 합니다";
+      return null;
+    }
+    case "torrent_add": {
+      const uriError = validateTorrentUri(args.uri);
+      if (uriError) return uriError;
+      if (args.name !== undefined) {
+        if (typeof args.name !== "string") return "torrent_add의 name은 문자열이어야 합니다";
+        const cleaned = args.name.replace(/[\u0000-\u001F\u007F]/g, "").trim();
+        if (cleaned.length < 1 || cleaned.length > MAX_TORRENT_NAME_LENGTH) {
+          return `torrent_add의 name은 1~${MAX_TORRENT_NAME_LENGTH}자여야 합니다`;
+        }
+      }
+      return null;
+    }
+    case "torrent_status": {
+      if (args.id !== undefined && !isValidTorrentId(args.id)) {
+        return "torrent_status의 id는 12자리 소문자 16진수여야 합니다";
+      }
+      return null;
+    }
+    case "torrent_pause":
+    case "torrent_resume": {
+      if (!isValidTorrentId(args.id)) return `${cmd}에는 12자리 소문자 16진수 id가 필요합니다`;
+      return null;
+    }
+    case "torrent_remove": {
+      if (!isValidTorrentId(args.id)) return "torrent_remove에는 12자리 소문자 16진수 id가 필요합니다";
+      if (args.deleteFiles !== undefined && typeof args.deleteFiles !== "boolean") {
+        return "torrent_remove의 deleteFiles는 true/false여야 합니다";
+      }
       return null;
     }
     case "state":

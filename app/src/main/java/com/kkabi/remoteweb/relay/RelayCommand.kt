@@ -2,6 +2,7 @@ package com.kkabi.remoteweb.relay
 
 import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.state.UrlValidator
+import com.kkabi.remoteweb.torrent.TorrentPolicy
 import kotlin.contracts.contract
 
 /**
@@ -9,6 +10,8 @@ import kotlin.contracts.contract
  *
  * 웹 조작: `open`·`click`·`type`·`scroll`·`eval`·`state`·`screenshot`
  * 기기 제어(v0.4.0): `sleep`·`wake`·`standby`·`resume`
+ * 원격 토렌트(v0.5.0 PR A — 계약·검증, 실행은 PR B): `torrent_add`·`torrent_status`·
+ * `torrent_pause`·`torrent_resume`·`torrent_remove`
  */
 enum class CommandName(val wire: String) {
     OPEN("open"),
@@ -22,6 +25,11 @@ enum class CommandName(val wire: String) {
     WAKE("wake"),
     STANDBY("standby"),
     RESUME("resume"),
+    TORRENT_ADD("torrent_add"),
+    TORRENT_STATUS("torrent_status"),
+    TORRENT_PAUSE("torrent_pause"),
+    TORRENT_RESUME("torrent_resume"),
+    TORRENT_REMOVE("torrent_remove"),
     ;
 
     val label: String
@@ -37,11 +45,21 @@ enum class CommandName(val wire: String) {
             WAKE -> "깨우기"
             STANDBY -> "저전력 대기"
             RESUME -> "활성 복귀"
+            TORRENT_ADD -> "토렌트 추가"
+            TORRENT_STATUS -> "토렌트 상태"
+            TORRENT_PAUSE -> "토렌트 일시정지"
+            TORRENT_RESUME -> "토렌트 재개"
+            TORRENT_REMOVE -> "토렌트 제거"
         }
 
     /** 화면·WebView가 필요 없는 명령인가(서비스 상태만 바꾸는 전원 제어). */
     val isDeviceCommand: Boolean
         get() = this == SLEEP || this == WAKE || this == STANDBY || this == RESUME
+
+    /** [TorrentControl]로 넘기는 원격 토렌트 명령인가. */
+    val isTorrentCommand: Boolean
+        get() = this == TORRENT_ADD || this == TORRENT_STATUS || this == TORRENT_PAUSE ||
+            this == TORRENT_RESUME || this == TORRENT_REMOVE
 
     companion object {
         fun fromWire(raw: String?): CommandName? {
@@ -70,6 +88,18 @@ data class RelayCommand(
 
     /** `sleep`의 대기 전환 여부(기본 true — 저전력 폴링으로 내려가도 `wake`는 받는다). */
     val standby: Boolean get() = args.bool("standby") ?: true
+
+    /** `torrent_add`의 원본 URI(마그넷 또는 HTTPS `.torrent` URL). 로그·저장에 절대 남기지 않는다. */
+    val torrentUri: String? get() = args.str("uri")
+
+    /** `torrent_add`의 표시용 이름(정제 후). */
+    val torrentName: String? get() = args.str("name")?.let { TorrentPolicy.sanitizeDisplayName(it) }
+
+    /** 토렌트 작업 id(12자리 소문자 16진수). */
+    val torrentId: String? get() = args.str("id")
+
+    /** `torrent_remove`의 파일 삭제 여부(기본 false — 파일 보존). */
+    val torrentDeleteFiles: Boolean get() = args.bool("deleteFiles") ?: false
 
     val x: Int? get() = args.num("x")?.toInt()
     val y: Int? get() = args.num("y")?.toInt()
@@ -200,5 +230,40 @@ object CommandParser {
         }
         CommandName.STATE, CommandName.SCREENSHOT -> null
         CommandName.SLEEP, CommandName.WAKE, CommandName.STANDBY, CommandName.RESUME -> null
+        CommandName.TORRENT_ADD -> validateTorrentAdd(command)
+        CommandName.TORRENT_STATUS -> {
+            if (command.args.containsKey("id") && !TorrentPolicy.isValidId(command.args["id"] as? String)) {
+                "torrent_status의 id는 12자리 소문자 16진수여야 합니다"
+            } else {
+                null
+            }
+        }
+        CommandName.TORRENT_PAUSE, CommandName.TORRENT_RESUME ->
+            if (!TorrentPolicy.isValidId(command.torrentId)) {
+                "${command.cmd.wire}에는 12자리 소문자 16진수 id가 필요합니다"
+            } else {
+                null
+            }
+        CommandName.TORRENT_REMOVE -> when {
+            !TorrentPolicy.isValidId(command.torrentId) ->
+                "torrent_remove에는 12자리 소문자 16진수 id가 필요합니다"
+            command.args.containsKey("deleteFiles") && command.args["deleteFiles"] !is Boolean ->
+                "torrent_remove의 deleteFiles는 true/false여야 합니다"
+            else -> null
+        }
+    }
+
+    private fun validateTorrentAdd(command: RelayCommand): String? {
+        val uri = command.torrentUri
+        val check = TorrentPolicy.checkSource(uri)
+        if (check is TorrentPolicy.SourceCheck.Invalid) return check.reason
+        if (command.args.containsKey("name")) {
+            val raw = command.args["name"]
+            if (raw !is String) return "torrent_add의 name은 문자열이어야 합니다"
+            if (!TorrentPolicy.isValidDisplayName(raw)) {
+                return "torrent_add의 name은 1~${com.kkabi.remoteweb.torrent.TorrentLimits.MAX_NAME_LENGTH}자여야 합니다"
+            }
+        }
+        return null
     }
 }

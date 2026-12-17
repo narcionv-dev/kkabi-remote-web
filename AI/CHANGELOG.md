@@ -2,6 +2,47 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-18 · 원격 토렌트 1단계 PR A (프로토콜·정책·인터페이스, 버전 `0.4.1` 유지) · `feat/torrent-protocol-pr-a`
+
+**범위**: 원격 토렌트 다운로드 기능 통합 설계 `AI/DESIGN-torrent.md`(2026-12-18 까비 검수 통과, §14 결정 6가지 확정)의 **PR A**다.
+`main` `ed0be16`에서 분기했고, **네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현은 넣지 않는다**(PR B `v0.5.0` / `versionCode 6` 범위).
+따라서 APK에 `.so` 0개, 권한 7종 그대로, 버전 `0.4.1`/`versionCode 5` 유지.
+
+### A. Worker — 명령 16종·큐 상한 32건
+
+- `worker/src/commands.ts`: `ALLOWED_COMMANDS`에 `torrent_add`·`torrent_status`·`torrent_pause`·`torrent_resume`·`torrent_remove` 추가(16종), `TORRENT_COMMANDS`·상수(`MAX_MAGNET_URI_LENGTH` 4096·`MAX_TORRENT_URL_LENGTH` 2048·`MAX_TORRENT_NAME_LENGTH` 120·`TORRENT_ID_PATTERN`). `validateTorrentUri` — 마그넷 `/^magnet:\?/i`·길이·공백/제어문자 불가·`xt=urn:btih:`(40 hex 또는 32 base32) 또는 `xt=urn:btmh:1220`(64 hex) 필수 / HTTPS `.torrent` URL(https만·URL 파싱·userinfo 불가·호스트 필수·경로 `.torrent` 끝). `name`은 제어문자 제거·trim 뒤 1~120자, `id`는 `^[a-f0-9]{12}$`, `deleteFiles`는 불리언만
+- `worker/src/store.ts`: `MAX_QUEUE_LENGTH = 32`, `enqueueCommand`이 `EnqueueResult`를 돌려주고 만료분 제외 32건 이상이면 `queue_full` — `index.ts`가 `429 명령 큐가 가득 찼습니다`로 응답
+- `worker/test/worker.test.ts`: 기존 34개 중 "명령 200건 폴링" 테스트는 POST 큐 상한 도입에 맞춰 KV에 200건을 직접 시드하는 방식으로 바꾸고 폴링 동작(get 1회/put 199/delete 1)은 그대로 검증. 신규 14개(명령 16종·토렌트 5종 큐 저장·마그넷 v1 hex/base32/v2·잘못된 마그넷·HTTPS `.torrent` URL 허용/거부·name 경계·id 검증·deleteFiles 타입·큐 상한 429·만료분 제자리 제외·결과 저장·왕복) — **48개 통과**
+
+### B. Android 앱 — 파싱·정책·인터페이스(네이티브 의존 없음)
+
+- `relay/RelayCommand.kt`: `CommandName` 5종·`isTorrentCommand`·이름표, `RelayCommand` 접근자(`torrentUri`·`torrentName`·`torrentId`·`torrentDeleteFiles` 기본 false), `CommandParser.validate` 토렌트 규칙(Worker와 동일)
+- `relay/TorrentControl.kt`(신규 인터페이스, 콜백 1회 규칙) + `relay/WebCommandRunner.kt`: `torrentControl` 생성자 인자(기본 null), 토렌트 5종 디스패치·15초 타임아웃·제어 창구가 없으면 "토렌트 엔진이 준비되지 않았습니다" 실패
+- `torrent/TorrentLimits.kt`(신규): 확정 정책값 — 시딩 기본 끔·업로드 16KiB/s, Wi‑Fi 전용 기본 ON, 동시 활성 3개·전체 10개·총 8GiB·작업당 4GiB·최소 여유 1GiB·여유 배수 1.10, `.torrent` 파일 2MiB, 리다이렉트 3회, WakeLock 10분, 명령 15초
+- `torrent/TorrentEngine.kt`(신규): 순수 인터페이스와 데이터 클래스 — `TorrentState`(metadata/downloading/paused/completed/error/interrupted/queued, `isActive`는 metadata·downloading만), `TorrentSource`, `TorrentTask.toSafeMap()`, `TorrentSummary.toStateMap()`(6키), `TorrentSnapshot.toStatusMap()/toSummary()`, `TorrentAddResult.toSafeMap()`, `TorrentRecord.toSafeMap()`(tasks.json 허용 6필드), `TorrentResult`/`TorrentFailure`
+- `torrent/TorrentPolicy.kt`(신규): `checkSource`(마그넷 v1/v2·HTTPS `.torrent` URL), `magnetInfoHash`(base32 → hex 디코드 포함 중복 판정 키), `isValidId`, `isValidDisplayName`/`sanitizeDisplayName`, `isSafeTorrentPath`/`validateMetadataPaths`(`..`·절대경로·역슬래시·NUL/제어문자·`:`·Windows 예약어·빈 조각 차단), `isInsideRoot`/`taskDir`(canonical + 심볼릭 링크 거부), `evaluateAdd`/`evaluateSize`/`isLowSpace`/`networkRejection`/`shouldAutoPauseOnWifiLoss`, `summaryLine`/`notificationLine`/`formatRate`/`formatBytes`/`percentOf`/`roundProgress`, `redactUri`/`maskSensitive`/`sanitizeError`/`logLine`, `encodeRecords`/`decodeRecords`/`newRecord`, `sanitizeSummaryMap`
+- **민감 정보 미노출(중점 검수)**: 원본 마그넷·트래커 passkey는 엔진 입력(`TorrentSource`)에만 쓰고, `tasks.json`(`TorrentRecord` 허용 필드만·이름 정제·오류 마스킹), 로그(`logLine`은 링크·마그넷 통째로 제거), 알림(활성 시 숫자 요약 한 줄만), 결과 JSON(`TorrentTask`/`TorrentSummary`/`TorrentAddResult` 안전 맵) 어디에도 남기지 않는다 — `TorrentPrivacyTest` 8건으로 검증
+- `state/RemoteWebState.kt`: `RemoteSnapshot.torrentSummary` 추가. `state/RemotePowerPlan.kt`: `statusData(..., torrent: TorrentSummary? = null)` — 전달 시에만 `torrent` 키 추가. `relay/DeviceControl.kt`: `idleStatus(torrent = null)`. `relay/StateProbe.kt`: `merge(..., torrent)`가 `torrent` 6키 요약을 항상 넣고(없으면 0 요약), 섞인 이름·URI 키를 걸러낸다. `state/StatusText.kt`: `torrentLine`, 알림 본문에 활성 토렌트가 있을 때만 `토렌트 1개 · 42% · 1.2 MB/s` 한 줄 추가(파일 이름·URI 없음)
+- 테스트 신규 59개: `TorrentPolicyTest` 23 · `TorrentCapacityTest` 8 · `TorrentCommandParserTest` 10 · `StateProbeTorrentTest` 4 · `StatusTextTorrentTest` 6 · `TorrentPrivacyTest` 8 (+ 테스트 대역 `FakeTorrentControl`)
+- 문서: `AI/DESIGN-torrent.md`(확정 §14 반영), `README.md`, `worker/README.md`, `AI/TASKS.md` ⑦ 마일스톤, 이 파일
+
+### 검증 결과
+
+| 항목 | 결과 |
+| --- | --- |
+| `./gradlew testDebugUnitTest` | 통과 — **286개**, 실패 0 (기존 227 + 신규 59) |
+| `./gradlew lintDebug` | 통과 — 오류 0 |
+| `./gradlew assembleDebug` | 성공 — `app-debug.apk` 4,354,645 bytes(0.4.1 4,277,563 대비 +77KB, 코드 증가분), `versionCode 5` / `versionName 0.4.1`, SHA-256 `e92a4d79766c8f2cd583b6394e9af8abc7302da1bc16a26905ab236be0b506f5` |
+| APK `.so` | 0개(네이티브 `libtorrent4j` 미추가 확인) |
+| APK 권한(`aapt2 dump permissions`) | 기존 7종 그대로(`INTERNET`·`ACCESS_NETWORK_STATE`·`FOREGROUND_SERVICE`·`FOREGROUND_SERVICE_DATA_SYNC`·`FOREGROUND_SERVICE_MEDIA_PLAYBACK`·`POST_NOTIFICATIONS`·`WAKE_LOCK`) + androidx 자동 `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`, 위험·저장소 권한 0건 |
+| Worker `npm run typecheck` | 통과 — `tsc --noEmit`(src·test) |
+| Worker `npm test` (Node 22.24) | 통과 — **48개** |
+
+### 남은 점검 (병합 후)
+
+- 까비 검수: 토렌트 명령 계약·마스킹(`tasks.json`·로그·알림·결과)·`TorrentManager.stop()` 누수 규칙은 PR B에서 실측
+- Worker 재배포 후 PR B(`v0.5.0`)에서 `libtorrent4j 2.1.0-38` + `arm64-v8a`·`armeabi-v7a` ABI jar 연동, `TorrentManager`/`RemoteService` 전용 WakeLock·저장소·UI·CI·실측 크기·실기기 검수
+
 ## 2026-12-18 · 0.4.1 (versionCode 5) · `feat/ux-polish-v041`
 
 **범위**: 사용자 요청 "그동안 ux도 좀 수정해"(2026-12-18 00:58) — 2026-12-17 실사용에서 드러난 화면 불편 3가지(검은 화면 오인, 상태를 한눈에 못 봄, 좁은 화면에서 설정이 웹 화면을 밀어냄)를 고친 **화면 UX PR**이다.
