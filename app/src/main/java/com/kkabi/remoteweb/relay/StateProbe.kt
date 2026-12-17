@@ -1,6 +1,8 @@
 package com.kkabi.remoteweb.relay
 
 import com.kkabi.remoteweb.state.PlaybackProbe
+import com.kkabi.remoteweb.torrent.TorrentPolicy
+import com.kkabi.remoteweb.torrent.TorrentSummary
 
 /**
  * 페이지 전체 상태(`state` 명령) 읽기·파싱.
@@ -29,6 +31,9 @@ object StateProbe {
      * (`serviceRunning`·`screenAwake`·`standby`·`activityVisible`)를 한 객체로 묶는다.
      *
      * [page]가 `null`이면(JS를 못 읽은 경우) WebView가 아는 URL·title로 대신하고 `video`는 `null`이다.
+     * `torrent`에는 토렌트 요약 6개 키(`active`·`total`·`progress`·`downloadRateBps`·
+     * `uploadRateBps`·`error`)만 들어간다(파일 이름·마그넷·트래커·토큰 없음).
+     * [torrent] 인자가 없으면 `device` 안의 `torrent` 맵을 쓰고, 그것도 없으면 0 요약을 넣는다.
      * 페이지 내용·쿠키·토큰은 여기에 넣지 않는다.
      */
     fun merge(
@@ -36,6 +41,7 @@ object StateProbe {
         fallbackUrl: String,
         fallbackTitle: String,
         device: Map<String, Any?>,
+        torrent: Map<String, Any?>? = null,
     ): Map<String, Any?> {
         val result = linkedMapOf<String, Any?>(
             "url" to ((page?.get("url") as? String)?.takeIf { it.isNotBlank() } ?: fallbackUrl),
@@ -44,6 +50,12 @@ object StateProbe {
         )
         if (page != null && page.containsKey("readyState")) result["readyState"] = page["readyState"]
         result.putAll(device)
+        val source = torrent ?: (device["torrent"] as? Map<*, *>)
+        result["torrent"] = if (source != null) {
+            TorrentPolicy.sanitizeSummaryMap(source)
+        } else {
+            TorrentSummary.EMPTY.toStateMap()
+        }
         return result
     }
 

@@ -121,6 +121,25 @@
 
 **DoD**: 공기계 화면을 처음 열었을 때 지금 무슨 상태인지 배지 한 단어와 안내 카드로 알 수 있고, 웹 화면이 이전보다 넓어지며, 기존 기능·상태 표시·보안 규칙은 그대로다.
 
+### ⑦ 원격 토렌트 1단계 — PR A (프로토콜·정책·인터페이스, `v0.5.0` 선행)
+
+설계: [`AI/DESIGN-torrent.md`](DESIGN-torrent.md) (2026-12-18 까비 검수 통과 · §14 결정 사항 6가지 확정 반영).
+PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **넣지 않는다**(PR B `v0.5.0` 범위).
+
+- [x] `AI/DESIGN-torrent.md` — 확정 결정 사항 반영한 설계 문서 포함
+- [x] Worker: `ALLOWED_COMMANDS` 16종 + `TORRENT_COMMANDS` 5종, `validateArgs` — 마그넷 v1(hex 40·base32 32)/v2(`urn:btmh:1220`+64 hex), HTTPS `.torrent` URL(https만·userinfo 불가·경로 `.torrent`), 길이 4096/2048, 공백·제어문자 불가, `name` 1~120자, `id ^[a-f0-9]{12}$`, `deleteFiles` 불리언
+- [x] Worker: 큐 상한 32건(만료분 제외) 초과 시 `POST /cmd` 429 `EnqueueResult` — `store.ts`·`index.ts`
+- [x] 앱: `relay/RelayCommand.kt` — `CommandName` 5종 추가·`isTorrentCommand`·인자 접근자(`torrentUri`·`torrentName`·`torrentId`·`torrentDeleteFiles`)·`CommandParser.validate` 이중 검증
+- [x] 앱: `relay/TorrentControl.kt`(인터페이스) + `WebCommandRunner` 토렌트 5종 디스패치(15초 타임아웃, 제어 창구가 `null`이면 “토렌트 엔진이 준비되지 않았습니다” 실패)
+- [x] 앱: `torrent/TorrentEngine.kt`(인터페이스·`TorrentState`·`TorrentSource`·`TorrentTask`·`TorrentSnapshot`·`TorrentSummary`·`TorrentAddResult`·`TorrentRecord`), `torrent/TorrentLimits.kt`, `torrent/TorrentPolicy.kt`(소스 검증·이름 정제·경로 탈출 차단·용량/여유 공간 1.10 배수·Wi‑Fi 판단·요약 문구·마스킹·`tasks.json` 안전 직렬화·`logLine`)
+- [x] 앱: `RemoteSnapshot.torrentSummary`·`RemotePowerPlan.statusData(torrent=)`·`StateProbe.merge`의 `torrent` 6키 요약·`StatusText.torrentLine`/알림 한 줄(활성 시에만, 이름·URI 없음)
+- [x] 중점 검수 — `tasks.json`·로그·알림·결과 JSON에 원본 마그넷·트래커 passkey 미노출 (`TorrentPrivacyTest` 8건)
+- [x] 테스트: 앱 286개(기존 227 + 신규 59: `TorrentPolicyTest` 23·`TorrentCapacityTest` 8·`TorrentCommandParserTest` 10·`StateProbeTorrentTest` 4·`StatusTextTorrentTest` 6·`TorrentPrivacyTest` 8), Worker 48개(기존 34 중 200건 폴링 테스트를 큐 상한에 맞게 시드 방식으로 조정 + 신규 14)
+- [x] `assembleDebug`에 `.so` 0개·권한 7종 그대로(네이티브 의존성 없음), 버전 `0.4.1`/`versionCode 5` 유지
+- [ ] PR B(`v0.5.0` / `versionCode 6`): `libtorrent4j 2.1.0-38` + `arm64-v8a`·`armeabi-v7a` ABI jar 연동, `TorrentManager`/`LibtorrentEngine`/`RemoteService`·전용 WakeLock·저장소·UI·CI·실측 크기·실기기 검수
+
+**DoD**: 새 Worker와 앱이 토렌트 명령 5종의 계약(검증·큐·파싱·정책·마스킹)을 이중으로 맞추고, 기존 11종 명령·권한 7종·네이티브 의존성 0은 그대로다. Worker를 먼저 재배포해도 구 앱(≤0.4.1)은 모르는 명령을 실패 결과로 돌려줘 안전하다.
+
 ## 3. 진행 기록
 
 | 날짜 | 내용 | 상태 |
@@ -132,6 +151,7 @@
 | 2026-12-17 | ④ 화면 꺼짐 방지(`FLAG_KEEP_SCREEN_ON`)·최저 밝기 토글·폴링 상태 상세(`0.3.0`/versionCode 3, `feat/keep-screen-on-v030`) — 앱 테스트 139개·`assembleDebug` 통과 | PR #5 병합 |
 | 2026-12-17 | ⑤ 백그라운드 유지·원격 전원 제어(`sleep`/`wake`/`standby`/`resume`)·`type`/`scroll`·쿠키 플러시·팝업 현재 창 처리(`0.4.0`/versionCode 4, `feat/v0.4.0-server-background-mode`) — 앱 테스트 184개·Worker 34개·`assembleDebug`·`lintDebug` 통과 | PR #6 검수 대기 |
 | 2026-12-18 | ⑥ 화면 UX 다듬기 — 상태 배지·요약 2줄, 빈 화면/중계 주소 안내 카드, 주소창 정리, `이동`·`새로고침`, 설정 패널 접기(`0.4.1`/versionCode 5, `feat/ux-polish-v041`) — 앱 테스트 227개·`lintDebug`·`assembleDebug` 통과 | PR #7 검수 대기 |
+| 2026-12-18 | ⑦ 원격 토렌트 1단계 PR A — Worker 토렌트 명령 5종·큐 상한 32건, 앱 `TorrentEngine`/`TorrentPolicy`/`TorrentLimits`/`TorrentControl`·`state` 토렌트 요약·마스킹, `AI/DESIGN-torrent.md`(`feat/torrent-protocol-pr-a`, `ed0be16` 기준) — 앱 테스트 286개·Worker 48개·`lintDebug`·`assembleDebug` 통과, `.so` 0개·권한 7종 유지 | PR 검수 대기 |
 
 ## 4. 참고
 

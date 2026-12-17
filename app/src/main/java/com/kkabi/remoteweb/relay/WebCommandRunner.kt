@@ -8,6 +8,7 @@ import android.view.MotionEvent
 import android.webkit.WebView
 import com.kkabi.remoteweb.state.PlaybackProbe
 import com.kkabi.remoteweb.state.UrlCheck
+import com.kkabi.remoteweb.torrent.TorrentLimits
 import com.kkabi.remoteweb.web.RemoteSettings
 import com.kkabi.remoteweb.web.RemoteWebContainer
 import com.kkabi.remoteweb.web.ScreenCapture
@@ -25,12 +26,15 @@ interface CommandRunner {
  * 결과 콜백은 메인 스레드에서 한 번만 불린다(중복·늦은 콜백은 [OnceCallback]이 막는다).
  *
  * 전원·폴링 제어(`sleep`·`wake`·`standby`·`resume`)는 WebView가 아니라 [DeviceControl]로 넘긴다.
+ * 원격 토렌트 명령 5종은 [TorrentControl]로 넘긴다(PR A에서는 엔진이 없어 `null`이면
+ * "토렌트 엔진이 준비되지 않았습니다"로 실패한다). 각 토렌트 명령은 15초 제한을 건다.
  * 쿠키는 `CookieManager.flush()`로 디스크에만 쓰고, 값은 응답·로그에 담지 않는다.
  */
 class WebCommandRunner(
     private val context: Context,
     private val control: DeviceControl? = null,
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
+    private val torrentControl: TorrentControl? = null,
 ) : CommandRunner {
 
     override fun run(command: RelayCommand, callback: (CommandOutcome) -> Unit) {
@@ -63,6 +67,43 @@ class WebCommandRunner(
             CommandName.STANDBY,
             CommandName.RESUME,
             -> power(command, once)
+            CommandName.TORRENT_ADD,
+            CommandName.TORRENT_STATUS,
+            CommandName.TORRENT_PAUSE,
+            CommandName.TORRENT_RESUME,
+            CommandName.TORRENT_REMOVE,
+            -> torrent(command, once)
+        }
+    }
+
+    // ---- 원격 토렌트(PR A: 창구 디스패치만, 구현은 PR B) -----------------------------
+
+    private fun torrent(command: RelayCommand, once: OnceCallback) {
+        val torrent = torrentControl ?: run {
+            once.fail("토렌트 엔진이 준비되지 않았습니다")
+            return
+        }
+        val cancel = withTimeout(TORRENT_TIMEOUT_MILLIS, once) { "토렌트 명령 시간 초과" }
+        val reply: (CommandOutcome) -> Unit = { outcome ->
+            cancel()
+            once.deliver(outcome)
+        }
+        try {
+            when (command.cmd) {
+                CommandName.TORRENT_ADD -> torrent.add(command.torrentUri.orEmpty(), command.torrentName, reply)
+                CommandName.TORRENT_STATUS -> torrent.status(command.torrentId, reply)
+                CommandName.TORRENT_PAUSE -> torrent.pause(command.torrentId.orEmpty(), reply)
+                CommandName.TORRENT_RESUME -> torrent.resume(command.torrentId.orEmpty(), reply)
+                CommandName.TORRENT_REMOVE ->
+                    torrent.remove(command.torrentId.orEmpty(), command.torrentDeleteFiles, reply)
+                else -> {
+                    cancel()
+                    once.fail("토렌트 명령이 아닙니다")
+                }
+            }
+        } catch (t: Throwable) {
+            cancel()
+            once.fail("토렌트 명령 오류(${t.javaClass.simpleName})")
         }
     }
 
@@ -358,6 +399,7 @@ class WebCommandRunner(
         const val PAGE_TIMEOUT_MILLIS = 15_000L
         const val EVAL_TIMEOUT_MILLIS = 10_000L
         const val CAPTURE_TIMEOUT_MILLIS = 15_000L
+        const val TORRENT_TIMEOUT_MILLIS = TorrentLimits.COMMAND_TIMEOUT_MILLIS
         const val TAP_HOLD_MILLIS = 50L
 
         /** `evaluateJavascript` 결과를 값으로 푼다. 문자열은 한 번 더 감싸여 오므로 벗겨 낸다. */

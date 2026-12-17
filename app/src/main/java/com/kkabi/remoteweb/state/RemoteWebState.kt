@@ -1,5 +1,6 @@
 package com.kkabi.remoteweb.state
 
+import com.kkabi.remoteweb.torrent.TorrentSummary
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** 서비스 생명주기 단계. 알림·화면 표시 문구가 이 값을 따른다. */
@@ -38,6 +39,11 @@ data class RemoteSnapshot(
     /** 폴링 모드(활성 3초 / 저전력 대기 30초). */
     val mode: RemoteMode = RemoteMode.DEFAULT,
     val updatedAtMillis: Long = 0L,
+    /**
+     * 토렌트 요약(활성·전체·진행률·속도·오류). 파일 이름·마그넷·경로·토큰은 넣지 않는다.
+     * 토렌트 엔진이 없거나 작업이 없으면 `null`(문구로는 "토렌트: 없음").
+     */
+    val torrentSummary: TorrentSummary? = null,
 ) {
     val running: Boolean get() = phase == ServicePhase.RUNNING || phase == ServicePhase.STARTING
 

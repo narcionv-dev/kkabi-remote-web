@@ -31,6 +31,13 @@ export interface Env {
 
 export const DEFAULT_COMMAND_TTL_SECONDS = 120;
 export const DEFAULT_RESULT_TTL_SECONDS = 600;
+/**
+ * 대기 명령 상한(v0.5.0 PR A).
+ *
+ * 앱이 30초 대기(저전력) 중일 때도 큐가 무한정 불어나 KV 값·비용이 커지지 않게 막는다.
+ * 만료된 항목은 자리에서 제외하고 센다. 상한을 넘으면 `POST /cmd`가 429로 거부한다.
+ */
+export const MAX_QUEUE_LENGTH = 32;
 /** 대기 명령 전체를 담는 단일 키. `list` 없이 여기만 읽고 쓴다. */
 export const QUEUE_KEY = "queue";
 export const RESULT_PREFIX = "result:";
@@ -115,20 +122,27 @@ function byAge(a: RelayCommand, b: RelayCommand): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
+export type EnqueueResult = { ok: true } | { ok: false; reason: "queue_full" };
+
 /**
  * 명령을 큐에 넣는다. 만료된 항목은 이때 함께 정리한다.
  * `get` 1회 + `put` 1회 — `list`는 쓰지 않는다.
+ *
+ * 대기 명령이 [MAX_QUEUE_LENGTH]건 이상이면(만료분 제외) 넣지 않고 `queue_full`을 돌려준다.
+ * 호출자(`index.ts`)가 429로 응답한다.
  */
-export async function enqueueCommand(env: Env, command: RelayCommand): Promise<void> {
+export async function enqueueCommand(env: Env, command: RelayCommand): Promise<EnqueueResult> {
   const ttl = commandTtlSeconds(env);
   const now = Date.now();
 
   const loaded = await loadQueue(env);
   const items = loaded.state === "ok" ? loaded.items.filter((item) => !isExpired(item, ttl, now)) : [];
+  if (items.length >= MAX_QUEUE_LENGTH) return { ok: false, reason: "queue_full" };
   items.push(command);
   items.sort(byAge);
 
   await env.CMDQ.put(QUEUE_KEY, JSON.stringify(items), { expirationTtl: kvTtlSeconds(env) });
+  return { ok: true };
 }
 
 /**

@@ -1,5 +1,7 @@
 package com.kkabi.remoteweb.state
 
+import com.kkabi.remoteweb.torrent.TorrentSummary
+
 /**
  * `sleep`·`wake`·`standby`·`resume` 명령이 바꾸는 값과, `state` 응답에 싣는 기기 상태(순수 로직).
  *
@@ -36,12 +38,19 @@ object RemotePowerPlan {
         screenAwake: Boolean,
         mode: RemoteMode,
         activityVisible: Boolean,
-    ): Map<String, Any?> = linkedMapOf(
-        "serviceRunning" to serviceRunning,
-        "screenAwake" to screenAwake,
-        "standby" to mode.standby,
-        "activityVisible" to activityVisible,
-        "mode" to mode.wire,
-        "pollIntervalMillis" to mode.pollIntervalMillis,
-    )
+        torrent: TorrentSummary? = null,
+    ): Map<String, Any?> {
+        val data = linkedMapOf<String, Any?>(
+            "serviceRunning" to serviceRunning,
+            "screenAwake" to screenAwake,
+            "standby" to mode.standby,
+            "activityVisible" to activityVisible,
+            "mode" to mode.wire,
+            "pollIntervalMillis" to mode.pollIntervalMillis,
+        )
+        // 토렌트 요약은 전달됐을 때만 싣는다(기존 호출부·테스트의 키 집합 유지).
+        // 엔진이 없는 경우의 0 요약은 StateProbe.merge가 채운다.
+        if (torrent != null) data["torrent"] = torrent.toStateMap()
+        return data
+    }
 }

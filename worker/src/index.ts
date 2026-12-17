@@ -79,7 +79,8 @@ export default {
       const parsed = parseCommandInput(body.value, Date.now());
       if (!parsed.ok) return fail(parsed.status, parsed.error);
 
-      await enqueueCommand(env, parsed.value);
+      const enqueued = await enqueueCommand(env, parsed.value);
+      if (!enqueued.ok) return fail(429, "명령 큐가 가득 찼습니다(최대 32건) — 잠시 뒤 다시 시도하세요");
       return json({ ok: true, id: parsed.value.id, cmd: parsed.value.cmd, at: parsed.value.at }, 202);
     }
 

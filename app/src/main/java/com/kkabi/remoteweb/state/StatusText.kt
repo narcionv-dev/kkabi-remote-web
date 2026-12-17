@@ -1,5 +1,6 @@
 package com.kkabi.remoteweb.state
 
+import com.kkabi.remoteweb.torrent.TorrentPolicy
 import java.time.ZoneId
 
 /** 화면·알림에 쓰는 고정 문구. 테스트에서 그대로 확인한다. */
@@ -20,13 +21,19 @@ object StatusText {
      *
      * **URL·페이지 내용·릴레이 토큰은 상주 알림에 넣지 않는다**(잠금화면·다른 앱에서 보이는 정보).
      * 주소는 앱 화면에서만 확인한다. 폴링 상태는 시각·횟수·HTTP 코드만 담은 한 줄을 덧붙인다.
+     * 활성 토렌트가 있을 때만 요약 한 줄(`토렌트 1개 · 42% · 1.2 MB/s`)을 더한다 —
+     * 파일 이름·마그넷·트래커도 넣지 않는다.
      */
     fun notificationBody(snapshot: RemoteSnapshot, zone: ZoneId = ZoneId.systemDefault()): String {
         val playback = snapshot.playback?.label ?: "재생 정보 없음"
-        val base = "$playback · ${snapshot.mode.label}"
-        val poll = snapshot.poll?.let { PollReportText.compact(it, zone) } ?: return base
-        return "$base\n$poll"
+        val lines = mutableListOf("$playback · ${snapshot.mode.label}")
+        snapshot.poll?.let { report -> PollReportText.compact(report, zone)?.let { lines += it } }
+        TorrentPolicy.notificationLine(snapshot.torrentSummary)?.let { lines += it }
+        return lines.joinToString("\n")
     }
+
+    /** 화면 상세 줄의 토렌트 요약 — `토렌트: 없음` / `토렌트: 1개 받는 중 · 42% · 1.2 MB/s`. */
+    fun torrentLine(snapshot: RemoteSnapshot): String = TorrentPolicy.summaryLine(snapshot.torrentSummary)
 
     /** 화면 상태 카드의 첫 줄. */
     fun connectionLine(snapshot: RemoteSnapshot): String = when (snapshot.phase) {

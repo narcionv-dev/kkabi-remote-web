@@ -13,7 +13,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import worker, { type Env } from "../src/index.ts";
-import { DEFAULT_COMMAND_TTL_SECONDS, QUEUE_KEY, resultKey } from "../src/store.ts";
+import { ALLOWED_COMMANDS, TORRENT_COMMANDS } from "../src/commands.ts";
+import { DEFAULT_COMMAND_TTL_SECONDS, MAX_QUEUE_LENGTH, QUEUE_KEY, resultKey } from "../src/store.ts";
 
 const TOKEN = "test-token-0123456789abcdef";
 const BASE = "https://relay.example.workers.dev";
@@ -490,9 +491,15 @@ test("배열 안의 깨진 항목은 걸러내고 유효한 명령만 준다", a
 
 test("명령 200건도 폴링 1회당 get 1회로 차례로 나온다", async () => {
   const { env, cmdq } = makeEnv();
-  for (let i = 0; i < 200; i += 1) {
-    await call(env, { method: "POST", path: "/cmd", body: { id: `q${String(i).padStart(3, "0")}`, cmd: "state" } });
-  }
+  // v0.5.0 PR A부터 POST /cmd 큐 상한이 32건이라, 폴링 동작 검증은 큐에 직접 200건을 채워 본다.
+  const base = Date.now();
+  const seeded = Array.from({ length: 200 }, (_, i) => ({
+    id: `q${String(i).padStart(3, "0")}`,
+    cmd: "state",
+    args: {},
+    at: base + i,
+  }));
+  await cmdq.put(QUEUE_KEY, JSON.stringify(seeded), { expirationTtl: 120 });
 
   cmdq.resetCounts();
   const seen: string[] = [];
@@ -508,6 +515,252 @@ test("명령 200건도 폴링 1회당 get 1회로 차례로 나온다", async ()
   assert.equal(cmdq.counts.delete, 1, "마지막 1건은 delete");
   assert.equal(cmdq.counts.list, 0, "list는 절대 쓰지 않는다");
   assert.equal((await call(env, { path: "/next" })).status, 204);
+});
+
+// ---- v0.5.0 PR A 명령 — 원격 토렌트 ---------------------------------------
+
+const MAGNET_V1_HEX =
+  "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=ubuntu-24.04.2-desktop-amd64.iso";
+const MAGNET_V1_BASE32 = "magnet:?xt=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const MAGNET_V2_HEX =
+  "magnet:?xt=urn:btmh:1220" + "0123456789abcdef".repeat(4) + "&dn=debian-12.9.0-amd64-netinst.iso";
+const TORRENT_URL = "https://releases.ubuntu.com/24.04/ubuntu-24.04.2-desktop-amd64.iso.torrent";
+
+function torrentCmd(cmd: string, args: Record<string, unknown> = {}, id = `tc-${cmd}`) {
+  return { method: "POST", path: "/cmd", body: { id, cmd, args } };
+}
+
+test("허용 명령은 16종이고 토렌트 명령 5종이 포함된다", () => {
+  assert.equal(ALLOWED_COMMANDS.length, 16);
+  assert.deepEqual(
+    [...TORRENT_COMMANDS],
+    ["torrent_add", "torrent_status", "torrent_pause", "torrent_resume", "torrent_remove"],
+  );
+  for (const cmd of TORRENT_COMMANDS) {
+    assert.ok((ALLOWED_COMMANDS as readonly string[]).includes(cmd));
+  }
+});
+
+test("torrent 명령 5종이 202로 큐에 들어간다", async () => {
+  const { env, cmdq } = makeEnv();
+  const cases: Record<string, unknown>[] = [
+    { uri: MAGNET_V1_HEX, name: "우분투 ISO" },
+    {},
+    { id: "0123456789ab" },
+    { id: "0123456789ab" },
+    { id: "0123456789ab", deleteFiles: false },
+  ];
+  const cmds = ["torrent_add", "torrent_status", "torrent_pause", "torrent_resume", "torrent_remove"];
+  for (const [index, cmd] of cmds.entries()) {
+    const response = await call(env, torrentCmd(cmd, cases[index], `tq${index}`));
+    assert.equal(response.status, 202, `${cmd}는 허용되어야 한다`);
+  }
+  assert.deepEqual(
+    (queueOf(cmdq) as { cmd: string }[]).map((item) => item.cmd),
+    cmds,
+  );
+});
+
+test("torrent_add는 마그넷 v1 hex·v1 base32·v2 hex를 모두 받는다", async () => {
+  for (const [index, uri] of [MAGNET_V1_HEX, MAGNET_V1_BASE32, MAGNET_V2_HEX].entries()) {
+    const { env, cmdq } = makeEnv();
+    const response = await call(env, torrentCmd("torrent_add", { uri }, `m${index}`));
+    assert.equal(response.status, 202, `${uri} → ${response.status}`);
+    const queued = queueOf(cmdq) as { cmd: string; args: { uri: string } }[];
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].cmd, "torrent_add");
+    assert.equal(queued[0].args.uri, uri, "원문 URI는 큐에 그대로 들어간다(앱이 실행 시에만 사용)");
+  }
+});
+
+test("torrent_add는 잘못된 마그넷을 400으로 거부한다", async () => {
+  const badUris = [
+    "magnet:?xt=urn:btih:0123", // 해시가 짧다
+    "magnet:?dn=only-name", // xt 없음
+    "magnet:?xt=urn:sha1:0123456789abcdef0123456789abcdef01234567", // 지원하지 않는 해시 종류
+    "magnet:xt=urn:btih:0123456789abcdef0123456789abcdef01234567", // magnet:? 아님
+    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567 extra", // 공백
+    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\n", // 제어문자
+  ];
+  for (const uri of badUris) {
+    const { env, cmdq } = makeEnv();
+    const response = await call(env, torrentCmd("torrent_add", { uri }));
+    assert.equal(response.status, 400, `${JSON.stringify(uri)}는 거부되어야 한다`);
+    assert.equal(cmdq.entries.size, 0);
+  }
+
+  // 길이 4096 초과
+  const { env } = makeEnv();
+  const tooLong = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=" + "a".repeat(4096);
+  assert.equal((await call(env, torrentCmd("torrent_add", { uri: tooLong }))).status, 400);
+  // uri 자체가 없거나 문자열이 아닐 때
+  assert.equal((await call(env, torrentCmd("torrent_add", {}))).status, 400);
+  assert.equal((await call(env, torrentCmd("torrent_add", { uri: 123 }))).status, 400);
+});
+
+test("torrent_add는 정상 HTTPS .torrent URL을 받는다", async () => {
+  for (const uri of [TORRENT_URL, "https://EXAMPLE.com/path/FILE.TORRENT?token=abc", "HTTPS://example.com/a.torrent"]) {
+    const { env } = makeEnv();
+    const response = await call(env, torrentCmd("torrent_add", { uri }));
+    assert.equal(response.status, 202, `${uri} → ${response.status}`);
+  }
+});
+
+test("torrent_add는 잘못된 .torrent URL을 400으로 거부한다", async () => {
+  const badUrls = [
+    "http://example.com/a.torrent", // https 아님
+    "https://example.com/a.iso", // .torrent 아님
+    "https://user:pass@example.com/a.torrent", // userinfo
+    "https://example.com/a.torrent with space", // 공백
+    "https://example.com/a.torrent\u0007", // 제어문자
+    "https://", // 호스트 없음/형식 오류
+    "ftp://example.com/a.torrent", // 다른 스킴
+  ];
+  for (const uri of badUrls) {
+    const { env, cmdq } = makeEnv();
+    const response = await call(env, torrentCmd("torrent_add", { uri }));
+    assert.equal(response.status, 400, `${uri}는 거부되어야 한다`);
+    assert.equal(cmdq.entries.size, 0);
+  }
+
+  // 길이 2048 초과(마그넷이 아닌 URL)
+  const { env } = makeEnv();
+  const tooLong = "https://example.com/" + "a".repeat(2048) + ".torrent";
+  assert.equal((await call(env, torrentCmd("torrent_add", { uri: tooLong }))).status, 400);
+});
+
+test("torrent_add name은 1~120자 문자열만 받는다", async () => {
+  const ok = await call(envOf(), torrentCmd("torrent_add", { uri: MAGNET_V1_HEX, name: "  우분투 24.04  " }));
+  assert.equal(ok.status, 202);
+  assert.equal((await call(envOf(), torrentCmd("torrent_add", { uri: MAGNET_V1_HEX, name: "가".repeat(120) }))).status, 202);
+  assert.equal((await call(envOf(), torrentCmd("torrent_add", { uri: MAGNET_V1_HEX, name: "가".repeat(121) }))).status, 400);
+  assert.equal((await call(envOf(), torrentCmd("torrent_add", { uri: MAGNET_V1_HEX, name: "   " }))).status, 400);
+  assert.equal((await call(envOf(), torrentCmd("torrent_add", { uri: MAGNET_V1_HEX, name: "\u0001\u0002" }))).status, 400);
+  assert.equal((await call(envOf(), torrentCmd("torrent_add", { uri: MAGNET_V1_HEX, name: 5 }))).status, 400);
+  assert.equal((await call(envOf(), torrentCmd("torrent_add", { uri: MAGNET_V1_HEX, name: null }))).status, 400);
+});
+
+function envOf(): Env {
+  return makeEnv().env;
+}
+
+test("torrent_pause·resume·remove는 12자리 소문자 hex id가 필수다", async () => {
+  for (const cmd of ["torrent_pause", "torrent_resume", "torrent_remove"]) {
+    assert.equal((await call(envOf(), torrentCmd(cmd, { id: "0123456789ab" }))).status, 202, cmd);
+    assert.equal((await call(envOf(), torrentCmd(cmd, { id: "0123456789AB" }))).status, 400, `${cmd} 대문자`);
+    assert.equal((await call(envOf(), torrentCmd(cmd, { id: "0123456789a" }))).status, 400, `${cmd} 짧음`);
+    assert.equal((await call(envOf(), torrentCmd(cmd, { id: "0123456789abc" }))).status, 400, `${cmd} 김`);
+    assert.equal((await call(envOf(), torrentCmd(cmd, {}))).status, 400, `${cmd} 누락`);
+    assert.equal((await call(envOf(), torrentCmd(cmd, { id: 123 }))).status, 400, `${cmd} 숫자`);
+  }
+});
+
+test("torrent_status는 인자 없이 또는 올바른 id로 통과한다", async () => {
+  assert.equal((await call(envOf(), torrentCmd("torrent_status", {}))).status, 202);
+  assert.equal((await call(envOf(), torrentCmd("torrent_status", { id: "0123456789ab" }))).status, 202);
+  assert.equal((await call(envOf(), torrentCmd("torrent_status", { id: "0123456789AB" }))).status, 400);
+  assert.equal((await call(envOf(), torrentCmd("torrent_status", { id: "nope" }))).status, 400);
+  assert.equal((await call(envOf(), torrentCmd("torrent_status", { id: 123 }))).status, 400);
+});
+
+test("torrent_remove의 deleteFiles는 불리언만 받는다", async () => {
+  assert.equal((await call(envOf(), torrentCmd("torrent_remove", { id: "0123456789ab", deleteFiles: true }))).status, 202);
+  assert.equal((await call(envOf(), torrentCmd("torrent_remove", { id: "0123456789ab", deleteFiles: false }))).status, 202);
+  assert.equal((await call(envOf(), torrentCmd("torrent_remove", { id: "0123456789ab", deleteFiles: "yes" }))).status, 400);
+  assert.equal((await call(envOf(), torrentCmd("torrent_remove", { id: "0123456789ab", deleteFiles: 1 }))).status, 400);
+  assert.equal((await call(envOf(), torrentCmd("torrent_remove", { id: "0123456789ab", deleteFiles: null }))).status, 400);
+});
+
+test("큐 상한 32건 — 33번째 명령은 429로 거부하고 큐는 그대로다", async () => {
+  const { env, cmdq } = makeEnv();
+  for (let i = 0; i < MAX_QUEUE_LENGTH; i += 1) {
+    const response = await call(env, torrentCmd("torrent_status", {}, `fill${i}`));
+    assert.equal(response.status, 202);
+  }
+  assert.equal((queueOf(cmdq) as unknown[]).length, MAX_QUEUE_LENGTH);
+
+  const full = await call(env, torrentCmd("torrent_status", {}, "overflow"));
+  assert.equal(full.status, 429);
+  const body = await jsonOf<{ ok: boolean; error: string }>(full);
+  assert.equal(body.ok, false);
+  assert.match(body.error, /큐가 가득/);
+  assert.equal((queueOf(cmdq) as unknown[]).length, MAX_QUEUE_LENGTH, "거부된 명령은 큐에 들어가지 않는다");
+
+  // 한 건을 꺼내 자리가 나면 다시 받는다.
+  assert.equal((await call(env, { path: "/next" })).status, 200);
+  assert.equal((await call(env, torrentCmd("torrent_status", {}, "after-pop"))).status, 202);
+  assert.equal((queueOf(cmdq) as unknown[]).length, MAX_QUEUE_LENGTH);
+});
+
+test("큐 상한은 만료된 항목을 자리에서 제외한다", async () => {
+  const { env, cmdq } = makeEnv();
+  const now = Date.now();
+  const old = now - (DEFAULT_COMMAND_TTL_SECONDS + 5) * 1000;
+  const entries = Array.from({ length: MAX_QUEUE_LENGTH }, (_, i) => ({
+    id: `old${i}`,
+    cmd: "state",
+    args: {},
+    at: i === 0 ? now - 1000 : old,
+  }));
+  await cmdq.put(QUEUE_KEY, JSON.stringify(entries), { expirationTtl: 120 });
+
+  const response = await call(env, torrentCmd("torrent_status", {}, "fresh"));
+  assert.equal(response.status, 202, "만료된 31건은 자리를 차지하지 않는다");
+  const queued = queueOf(cmdq) as { id: string }[];
+  assert.equal(queued.length, 2);
+  assert.deepEqual(queued.map((item) => item.id).sort(), ["fresh", "old0"]);
+});
+
+test("토렌트 명령 결과도 저장·조회하고 cmd 이름이 유지된다", async () => {
+  const { env } = makeEnv();
+  const data = {
+    active: 1,
+    total: 1,
+    progress: 0.42,
+    downloadRateBps: 1240000,
+    uploadRateBps: 0,
+    error: null,
+  };
+  const posted = await call(env, {
+    method: "POST",
+    path: "/result",
+    body: { id: "tr1", cmd: "torrent_status", ok: true, data },
+  });
+  assert.equal(posted.status, 201);
+  const read = await jsonOf<{ id: string; cmd: string; data: typeof data }>(
+    await call(env, { path: "/result/tr1" }),
+  );
+  assert.equal(read.cmd, "torrent_status");
+  assert.equal(read.data.active, 1);
+  assert.equal(read.data.progress, 0.42);
+});
+
+test("torrent_add → next → result → result/:id 왕복", async () => {
+  const { env, cmdq } = makeEnv();
+  const queued = await call(env, torrentCmd("torrent_add", { uri: TORRENT_URL, name: "우분투" }, "ta1"));
+  assert.equal(queued.status, 202);
+
+  const next = await jsonOf<{ command: { id: string; cmd: string; args: { uri: string; name: string } } }>(
+    await call(env, { path: "/next" }),
+  );
+  assert.equal(next.command.id, "ta1");
+  assert.equal(next.command.cmd, "torrent_add");
+  assert.equal(next.command.args.uri, TORRENT_URL);
+  assert.equal(next.command.args.name, "우분투");
+
+  const data = { id: "a1b2c3d4e5f6", duplicate: false, state: "metadata", name: "우분투", queued: false };
+  const saved = await call(env, {
+    method: "POST",
+    path: "/result",
+    body: { id: "ta1", cmd: "torrent_add", ok: true, data },
+  });
+  assert.equal(saved.status, 201);
+  const read = await jsonOf<{ cmd: string; ok: boolean; data: typeof data }>(
+    await call(env, { path: "/result/ta1" }),
+  );
+  assert.equal(read.cmd, "torrent_add");
+  assert.deepEqual(read.data, data);
+  assert.equal(cmdq.counts.list, 0, "토렌트 명령 경로에서도 list 0회");
 });
 
 // ---- 결과 ----------------------------------------------------------------

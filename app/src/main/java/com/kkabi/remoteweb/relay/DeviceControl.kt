@@ -26,11 +26,13 @@ interface DeviceControl {
 
     companion object {
         /** 서비스가 없을 때(테스트·정지 상태) 돌려주는 값. */
-        fun idleStatus(): Map<String, Any?> = com.kkabi.remoteweb.state.RemotePowerPlan.statusData(
-            serviceRunning = false,
-            screenAwake = false,
-            mode = com.kkabi.remoteweb.state.RemoteMode.DEFAULT,
-            activityVisible = false,
-        )
+        fun idleStatus(torrent: com.kkabi.remoteweb.torrent.TorrentSummary? = null): Map<String, Any?> =
+            com.kkabi.remoteweb.state.RemotePowerPlan.statusData(
+                serviceRunning = false,
+                screenAwake = false,
+                mode = com.kkabi.remoteweb.state.RemoteMode.DEFAULT,
+                activityVisible = false,
+                torrent = torrent,
+            )
     }
 }
