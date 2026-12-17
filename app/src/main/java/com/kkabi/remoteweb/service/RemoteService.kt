@@ -9,12 +9,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.Manifest
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.StatFs
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
@@ -45,12 +49,24 @@ import com.kkabi.remoteweb.state.ServicePhase
 import com.kkabi.remoteweb.state.StatusText
 import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.state.UrlValidator
+import com.kkabi.remoteweb.torrent.LibtorrentEngine
+import com.kkabi.remoteweb.torrent.TorrentEnvironment
+import com.kkabi.remoteweb.torrent.TorrentLimits
+import com.kkabi.remoteweb.torrent.TorrentManager
+import com.kkabi.remoteweb.torrent.TorrentScheduler
+import com.kkabi.remoteweb.torrent.TorrentStopDispatcher
+import com.kkabi.remoteweb.torrent.TorrentStore
+import com.kkabi.remoteweb.torrent.TorrentSummary
+import com.kkabi.remoteweb.torrent.TorrentWakeLockAction
+import com.kkabi.remoteweb.torrent.TorrentWakeLockPlan
 import com.kkabi.remoteweb.ui.MainActivity
 import com.kkabi.remoteweb.web.RemoteModeStore
 import com.kkabi.remoteweb.web.RemoteSettings
 import com.kkabi.remoteweb.web.RemoteWebContainer
 import com.kkabi.remoteweb.web.ScreenAwakeStore
 import com.kkabi.remoteweb.web.ScreenCapture
+import com.kkabi.remoteweb.web.TorrentSettingsStore
+import java.io.File
 
 /**
  * 앱 범위 WebView를 붙잡고 화면이 꺼져도 재생·폴링이 이어지게 하는 Foreground Service.
@@ -84,6 +100,7 @@ class RemoteService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val TICK_MILLIS = 1_000L
         private const val WAKE_LOCK_TAG = "kkabiRemoteWeb:playback"
+        private const val TORRENT_WAKE_LOCK_TAG = "kkabiRemoteWeb:torrent"
         private const val WIFI_LOCK_TAG = "kkabiRemoteWeb:wifi"
 
         /** `PARTIAL_WAKE_LOCK` 타임아웃 — 잡은 채 잊고 남는 락이 없도록 매번 시간을 건다. */
@@ -112,7 +129,15 @@ class RemoteService : Service() {
     private val throttle = NotificationThrottle()
 
     private var wakeLock: PowerManager.WakeLock? = null
+    /** 토렌트 전용 `PARTIAL_WAKE_LOCK` — 활성 다운로드가 있을 때만 유지하고, 없으면 즉시 해제한다(§6.3). */
+    private var torrentWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+
+    /** 원격 토렌트 관리자 — 서비스 수명주기에 귀속하고 [cleanup]/[onDestroy]에서 정리한다. */
+    private var torrentManager: TorrentManager? = null
+
+    /** 토렌트 정지(엔진 플러시·스레드 join으로 수 초 걸릴 수 있음)를 메인 스레드 밖에서 한 번만 실행한다. */
+    private val torrentStopDispatcher = TorrentStopDispatcher()
     private var stateListener: ((RemoteSnapshot) -> Unit)? = null
     private var publishedUrl: String = ""
 
@@ -138,7 +163,9 @@ class RemoteService : Service() {
         override fun status(): Map<String, Any?> = currentStatus()
     }
 
-    private val commandRunner by lazy { WebCommandRunner(applicationContext, deviceControl) }
+    private val commandRunner by lazy {
+        WebCommandRunner(applicationContext, deviceControl, torrentControl = torrentManager)
+    }
     private var poller: RelayPoller? = null
 
     /** 폴러를 다시 만들 때도(설정 변경·명령 재시작) 처리한 id를 기억하게 서비스가 들고 있는다. */
@@ -150,6 +177,12 @@ class RemoteService : Service() {
             // 타임아웃으로 락이 풀렸으면 다시 잡는다(잡은 채 방치하지 않는다).
             ensureWakeLock()
             probePlayback()
+            applyTorrentWakeLockAction(
+                TorrentWakeLockPlan.action(
+                    activeCount = torrentManager?.activeCount() ?: 0,
+                    held = torrentWakeLock?.isHeld == true,
+                ),
+            )
             handler.postDelayed(this, TICK_MILLIS)
         }
     }
@@ -158,6 +191,8 @@ class RemoteService : Service() {
         super.onCreate()
         createChannel()
         mode = RemoteModeStore.load(this)
+        // 토렌트 관리자 준비 — tasks.json 복원(자동 재개 없음). 엔진은 첫 torrent_* 명령에 지연 시작한다.
+        torrentManager = createTorrentManager().also { it.start() }
         val listener: (RemoteSnapshot) -> Unit = { snapshot ->
             // 상태 저장소는 폴링 스레드에서도 갱신되므로 알림 발행은 메인 스레드로 모은다.
             handler.post { publishNotification(snapshot) }
@@ -216,6 +251,8 @@ class RemoteService : Service() {
         RemoteWebState.store.update {
             it.copy(lastCommand = "시스템 제한으로 중지됨(Android 15 dataSync 6시간) — 다시 시작해 주세요")
         }
+        // 안전 일시정지 + 메타데이터·리줌 저장 — 다음 시작에서 torrent_resume으로 이어 받는다.
+        runCatching { torrentManager?.pauseAllForTimeout() }
         stopAndCleanup("시스템 제한 종료")
         stopSelf(startId)
     }
@@ -283,10 +320,14 @@ class RemoteService : Service() {
         stopSelf()
     }
 
-    /** 폴링 중지 → WebView 파괴 → 락 해제 → 상태 초기화. 여러 번 불려도 안전하다. */
+    /** 폴링 중지 → 락·토렌트 WakeLock 해제 → 토렌트 정지(백그라운드) → WebView 파괴 → 상태 초기화. 여러 번 불려도 안전하다. */
     private fun cleanup() {
         handler.removeCallbacks(tick)
         stopPolling()
+        // 토렌트: WakeLock은 메인에서 즉시 해제하고, 엔진 정리는 메인 스레드를 막지 않게 백그라운드로 넘긴다.
+        // `TorrentManager.stop()`은 fastresume 플러시 대기·엔진 스레드 join으로 수 초 걸릴 수 있다(ANR 방지).
+        releaseTorrentWakeLock()
+        torrentStopDispatcher.dispatch(torrentManager)
         RemoteWebContainer.destroy()
         releaseLocks()
         RemoteWebState.store.update {
@@ -298,6 +339,7 @@ class RemoteService : Service() {
                 relayNote = "",
                 poll = null,
                 pageError = "",
+                torrentSummary = null,
                 // 화면 꺼짐 방지·모드 저장값은 남기고 표시만 현재 값으로 맞춘다(밝기는 다음 render에서 -1f).
                 screenAwake = ScreenAwakeStore.load(this).keepScreenOn,
                 mode = mode,
@@ -464,12 +506,13 @@ class RemoteService : Service() {
         poller?.poke()
     }
 
-    /** 서비스·화면·모드의 지금 상태. `state` 응답의 `serviceRunning`·`screenAwake`·`standby`·`activityVisible`. */
+    /** 서비스·화면·모드의 지금 상태. `state` 응답의 `serviceRunning`·`screenAwake`·`standby`·`activityVisible`(+`torrent`). */
     private fun currentStatus(): Map<String, Any?> = RemotePowerPlan.statusData(
         serviceRunning = lifecycle.phase != ServicePhase.IDLE && lifecycle.phase != ServicePhase.STOPPING,
         screenAwake = ScreenAwakeStore.load(this).keepScreenOn,
         mode = mode,
         activityVisible = ActivityVisibility.visible,
+        torrent = torrentManager?.summary(),
     )
 
     /** 저장값을 앱 상태(화면 표시)에 반영한다. 토큰·URL은 건드리지 않는다. */
@@ -477,6 +520,120 @@ class RemoteService : Service() {
         RemoteWebState.store.update {
             it.copy(screenAwake = ScreenAwakeStore.load(this).keepScreenOn, mode = mode)
         }
+    }
+
+    // ---- 원격 토렌트 ----------------------------------------------------------
+
+    /**
+     * `TorrentManager`를 만든다 — Activity·Context를 저장하지 않고 저장 경로·스케줄러·환경 값만 넘긴다.
+     * - 저장: 메타데이터 `filesDir/torrents/`, 다운로드 `getExternalFilesDir(DOWNLOADS)/torrents/`
+     *   (외부 저장소가 없으면 `filesDir/torrents/`로 폴백·`storage:"internal"`), 권한 0.
+     * - 엔진: `LibtorrentEngine` — 첫 `torrent_add`·`torrent_resume` 때 지연 시작(재시작 직후 자동 통신 없음).
+     */
+    private fun createTorrentManager(): TorrentManager {
+        val metaDir = File(filesDir, "torrents")
+        val external = runCatching {
+            applicationContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        }.getOrNull()
+        val downloadRoot = if (external != null) File(external, "torrents") else File(filesDir, "torrents")
+        runCatching { downloadRoot.mkdirs() }
+        val store = TorrentStore(
+            metaDir = metaDir,
+            downloadRoot = downloadRoot,
+            storage = if (external != null) "external" else "internal",
+        )
+        val engine = LibtorrentEngine(
+            rootDir = downloadRoot,
+            sessionDir = File(metaDir, TorrentStore.SESSION_DIR_NAME),
+        )
+        val scheduler = object : TorrentScheduler {
+            override fun post(task: Runnable) {
+                handler.post(task)
+            }
+
+            override fun postDelayed(task: Runnable, delayMillis: Long) {
+                handler.postDelayed(task, delayMillis)
+            }
+
+            override fun removeCallbacks(task: Runnable) {
+                handler.removeCallbacks(task)
+            }
+        }
+        val environment = object : TorrentEnvironment {
+            override fun wifiConnected(): Boolean = isWifiConnected()
+
+            override fun wifiOnly(): Boolean = TorrentSettingsStore.loadWifiOnly(applicationContext)
+
+            override fun freeSpaceBytes(): Long = torrentFreeSpaceBytes(downloadRoot)
+
+            override fun onSummaryChanged(summary: TorrentSummary?) {
+                // 정지가 백그라운드 스레드에서 돌 수 있으므로 상태 저장은 메인 스레드로 모은다.
+                val apply = Runnable { RemoteWebState.store.update { it.copy(torrentSummary = summary) } }
+                if (handler.looper === Looper.getMainLooper()) {
+                    apply.run()
+                } else {
+                    handler.post(apply)
+                }
+            }
+
+            override fun onActiveChanged(active: Boolean) {
+                val held = torrentWakeLock?.isHeld == true
+                val action = TorrentWakeLockPlan.action(activeCount = if (active) 1 else 0, held = held)
+                if (handler.looper === Looper.getMainLooper()) {
+                    applyTorrentWakeLockAction(action)
+                } else {
+                    handler.post { applyTorrentWakeLockAction(action) }
+                }
+            }
+        }
+        return TorrentManager(engine, store, scheduler, environment)
+    }
+
+    /** Wi‑Fi 전용 판정 — `ACCESS_NETWORK_STATE`의 `NET_CAPABILITY_NOT_METERED`만 본다(위치 권한 없음). */
+    private fun isWifiConnected(): Boolean {
+        return try {
+            val cm = applicationContext.getSystemService(ConnectivityManager::class.java) ?: return false
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /** 저장소 여유 공간 — 다운로드 폴더(없으면 내부 저장소)의 `StatFs.availableBytes`. */
+    private fun torrentFreeSpaceBytes(downloadRoot: File): Long {
+        val path = if (downloadRoot.exists()) downloadRoot.absolutePath else filesDir.absolutePath
+        return runCatching { StatFs(path).availableBytes }.getOrDefault(0L)
+    }
+
+    private fun applyTorrentWakeLockAction(action: TorrentWakeLockAction) {
+        when (action) {
+            TorrentWakeLockAction.ACQUIRE -> ensureTorrentWakeLock()
+            TorrentWakeLockAction.RELEASE -> releaseTorrentWakeLock()
+            TorrentWakeLockAction.NONE -> Unit
+        }
+    }
+
+    /** 토렌트 전용 락 — 타임아웃(10분)을 걸고, 활성인 동안 1초 tick에서 풀렸으면 다시 잡는다. */
+    @Suppress("DEPRECATION")
+    private fun ensureTorrentWakeLock() {
+        val existing = torrentWakeLock
+        if (existing != null && existing.isHeld) return
+        val lock = existing ?: getSystemService(PowerManager::class.java)
+            ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, TORRENT_WAKE_LOCK_TAG)
+            ?.apply { setReferenceCounted(false) }
+            ?: return
+        torrentWakeLock = lock
+        runCatching { lock.acquire(TorrentLimits.WAKE_LOCK_TIMEOUT_MILLIS) }
+    }
+
+    /** 완료·일시정지·제거·정리 시 즉시 해제하고 참조를 버린다. */
+    private fun releaseTorrentWakeLock() {
+        val lock = torrentWakeLock ?: return
+        runCatching { if (lock.isHeld) lock.release() }
+        torrentWakeLock = null
     }
 
     // ---- 락 ---------------------------------------------------------------

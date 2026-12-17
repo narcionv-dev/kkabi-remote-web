@@ -2,6 +2,90 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-18 · 원격 토렌트 2단계 PR B (엔진·서비스 통합, `0.5.0` / `versionCode 6`) · `feat/torrent-engine-pr-b`
+
+**범위**: `AI/DESIGN-torrent.md`(2026-12-18 까비 검수 확정 §14)의 **PR B**다. `main` `841ff76`에서 분기했고,
+`libtorrent4j 2.1.0-38`으로 실제 다운로드·일시정지·재개·제거를 붙이고 `TorrentManager`·`TorrentStore`·
+토렌트 WakeLock·`RemoteService` 통합·상세 줄/알림/설정 체크박스·문서를 완성했다. 권한 추가 0종(7종 유지).
+
+### A. 네이티브 의존성·빌드·버전
+
+- `app/build.gradle.kts`: `versionCode = 6` · `versionName = "0.5.0"`, `ndk.abiFilters = arm64-v8a, armeabi-v7a`(단일 APK), `packaging.jniLibs.useLegacyPackaging = false`, 의존성 `org.libtorrent4j:libtorrent4j:2.1.0-38` + `-android-arm64` + `-android-arm`(MIT/BSD)
+- `app/proguard-rules.pro`: `-keep class org.libtorrent4j.swig.libtorrent_jni { *; }` + `org.libtorrent4j.**` 유지
+- **`.so` 16KB 정렬 확인**: jar를 풀어 ELF 프로그램 헤더를 직접 검사(`readelf` 없음)
+  - `lib/arm64-v8a/libtorrent4j.so` 16,645,560B — `PT_LOAD align 0x4000`(16KB) ✓
+  - `lib/armeabi-v7a/libtorrent4j.so` 13,858,964B — `PT_LOAD align 0x1000`(4KB, 32비트 ABI·32비트 커널용)
+  - → arm64 16KB 요구 충족, FrostWire `jlibtorrent`로 바꿀 필요 없었음
+- **APK 패키징**: 두 `.so` 모두 APK에 **무압축(STORED)·16KB 데이터 오프셋 정렬**(`0x3f0000`, `0x13d0000`, `mod 16384 = 0`). 다른 ABI 없음.
+
+### B. `torrent/LibtorrentEngine.kt` (신규 — `TorrentEngine` 구현)
+
+- 전용 `HandlerThread("torrent-engine")` 하나에서 libtorrent 호출을 순차 실행, 콜백은 이 스레드에서 한 번
+- `SessionManager` 설정(`TorrentSessionPolicy.DEFAULT`): 업로드(시딩) 상한 **16 KiB/s** · `enable_upnp=false` · `enable_natpmp=false` · `enable_lsd=false` · DHT 켠다 · 리슨 `0.0.0.0:0`(임시 포트) · `active_downloads=3`. 받은 파일을 열거나 실행하지 않는다(`opensDownloadedFiles=false`). 완료(`finished`/`seeding`)되면 즉시 `pause()` + 리줌 저장(자동 시딩 안 함)
+- 마그넷은 `AddTorrentParams.parseMagnetUri` → `info_hashes.get_best()` 앞 12hex를 작업 id로, 저장 폴더는 항상 `rootDir/<id>`만 쓴다(사용자 경로 없음). HTTPS `.torrent`는 직접 받아(https만·리다이렉트 최대 3회·본문 2MiB 상한·연결/읽기 8초) 
+  `TorrentInfo`로 파싱 후 `TorrentPolicy.validateMetadataPaths`(경로 탈출 차단)·작업당 4GiB 검사, 바이트는 디스크에 남기지 않는다
+- 알림 리스너(`AlertListener`): `ADD_TORRENT`·`METADATA_RECEIVED`·`METADATA_FAILED`·`TORRENT_FINISHED`·`TORRENT_ERROR`·`FILE_ERROR`·`SAVE_RESUME_DATA` 타입만 등록(`SessionManager`가 특수 처리하는 메타데이터·리줌 알림은 타입 지정 필수). `SAVE_RESUME_DATA`에서 `AddTorrentParams.writeResumeDataBuf`를 `sessionDir/<id>.fastresume`로 저장
+- 오류 문구는 `TorrentPolicy.sanitizeError`로 마스킹 — 로그·결과에 URI·트래커·피어 IP 없음. `UnsatisfiedLinkError`면 토렌트 명령만 “이 기기의 ABI에서 토렌트 엔진을 불러올 수 없습니다”로 실패
+- 재개: 핸들이 없으면(서비스 재시작) 내부 `fastresume`을 `libtorrent.read_resume_data_ex`로 읽어 `async_add_torrent` 후 `ADD_TORRENT` 알림에서 `handle.resume()`·콜백 1회(10초 안전 타임아웃). fastresume이 없으면 “다시 받을 정보가 없습니다 — torrent_add로 다시 추가해 주세요”
+- **`stop()`(중점 검수)**: idempotent, 엔진 스레드에 정지 요청 → 진행 중 핸들 `pause()`+`saveResumeData()` → 600ms 플러시 대기 → **`removeListener` → `SessionManager.stop()`** → `handles/metas` 비움 → `handler.removeCallbacksAndMessages(null)` → `quitSafely()` → `join(2초)` → 남으면 `interrupt()` → `handler/thread/sessionManager/listener = null`. 정지 뒤 공개 메서드는 콜백을 부르지 않는다
+
+### C. `torrent/TorrentManager.kt`·`TorrentStore.kt`·정책(신규, 순수 Kotlin)
+
+- `TorrentManager`(`TorrentControl` 구현, `RemoteService` 소유): `TorrentScheduler`·`TorrentEnvironment` 인터페이스로 Android를 분리해 JVM 테스트 가능. Activity·Context 저장 없음
+  - `start()`: `tasks.json` 복원 — 진행 중(`metadata`·`downloading`·`queued`)만 `interrupted`로, 완료·사용자 일시정지·오류는 유지. **엔진은 첫 `torrent_add`·`torrent_resume` 때 지연 시작**(재시작 직후 자동 네트워크 없음)
+  - `add`: 소스 재검증 → 마그넷 중복 즉시 `duplicate:true` → `evaluateAdd`(Wi‑Fi·전체 10개·동시 활성 3개·여유 1GB) → 엔진 add → `TorrentPolicy.newRecord` 저장·`tasks.json` 원자적 기록 → 요약/락 콜백
+  - `status`: 엔진 스냅샷 반영 후 `TorrentSnapshot.toStatusMap()`(tasks[].name은 정제된 표시 이름, 마그넷 원본·트래커·passkey 없음, `storage` 포함). `id`가 있으면 `tasks[]`를 그 작업만 추림
+  - `pause`: 활성 작업은 엔진 `pause()`, 이미 멈춘·복구된 작업은 엔진 호출 없이 `paused`·`pausedByUser=true`. `resume`: Wi‑Fi·여유 공간·활성 수 재확인 후 엔진 `resume()`, 이전 라이브 상태(`metadata`/`downloading`) 유지
+  - `remove(deleteFiles)`: 엔진 제거(+`deleteFiles:true`면 canonical 검증 폴더 삭제), 엔진 미시작(재시작 복구 작업)이면 매니저가 `TorrentStore.deleteTaskFiles`로 삭제. `deletedFiles` 반환
+  - 1초 ticker(테스트 가능한 `TorrentScheduler`): 엔진 스냅샷 갱신·**완료 상태 반영→락 해제 콜백**·**메타데이터 크기 총 8GiB/여유 1.10배 검사→초과 시 엔진 pause+`error`**·**Wi‑Fi 끊김 자동 일시정지(`Wi‑Fi 끊김으로 일시정지`)→복귀 시 자동 일시정지분만 자동 재개(사용자 pause는 유지)**·**여유 1GiB 미만 자동 일시정지(`저장소 여유 공간 부족`, 자동 재개 안 함)**
+  - `pauseAllForTimeout()`: 활성 작업 pause+`paused` 기록·저장·락 콜백
+  - **`stop()`(중점 검수)**: `stopped` CAS 1회 → ticker `removeCallbacks` → 진행 중 기록 `interrupted` 저장 → 활성이었으면 `onActiveChanged(false)`(락 해제) → **`engine.stop()` 정확히 1회** → 최종 저장·참조 비움. 엔진 콜백은 모두 `scheduler`를 거쳐 `stopped` 검사 후에만 응답 → 늦은 콜백·타이머 0
+- `TorrentStore`: `filesDir/torrents/tasks.json`(같은 폴더 `.tmp`에 쓰고 `fd.sync()`→`ATOMIC_MOVE` rename, 실패 시 REPLACE_EXISTING), `session/<id>.fastresume`, `getExternalFilesDir(DIRECTORY_DOWNLOADS)/torrents/<id>/`(외부 저장소 null이면 `filesDir/torrents/`·`storage:"internal"`), 리줌·폴더 삭제 헬퍼
+- `TorrentPolicy` 추가: `taskIdForMagnet`(v1 `btih` 우선·v2 `btmh:1220` 접두 제외 → 앞 12hex, libtorrent `get_best()`와 일치), `taskIdFromHashHex`, `recoveredState`, `ERROR_WIFI_LOST`·`ERROR_LOW_SPACE`, `deleteTaskDir`(canonical 검증 + 심볼릭 링크 미추적, API 26 호환 `java.io.File`만 사용)
+- `TorrentWakeLockPlan`: 활성(`metadata`·`downloading`)일 때만 유지, 0이면 `RELEASE`, tick 재획득 판단, `sleep`은 토렌트를 멈추지 않음
+- `TorrentSessionPolicy`: 세션 설정 기본값을 순수 데이터로 고정(테스트로 확인)
+- `TorrentEngine.TorrentSnapshot`에 `storage`(기본 `external`) 키 추가
+
+### D. `RemoteService`·UI 통합
+
+- `RemoteService.onCreate`: `TorrentManager` 생성·`start()`(저장 경로는 `filesDir/torrents` + 외부 `Download/torrents`, `storage` 라벨). `WebCommandRunner(applicationContext, deviceControl, torrentControl = torrentManager)`
+- **토렌트 전용 WakeLock**: 태그 `kkabiRemoteWeb:torrent`, `PARTIAL_WAKE_LOCK`, `acquire(10분)` 타임아웃. `onActiveChanged(true)`에서 획득, 1초 tick에서 `TorrentWakeLockPlan.action(activeCount, held)`로 재획득/해제, 완료·일시정지·제거 시 `onActiveChanged(false)`로 **즉시 해제**, `cleanup()`·`onDestroy()`에서 `releaseTorrentWakeLock()`·참조 null. 기존 `kkabiRemoteWeb:playback` 락·WifiLock은 그대로
+- `DeviceControl.status()` → `RemotePowerPlan.statusData(..., torrent = torrentManager?.summary())` → `state` 응답 `torrent` 6키 요약. `cleanup()`은 `torrentManager.stop()` → `releaseTorrentWakeLock()` → 기존 정리 순서, 상태에 `torrentSummary=null`
+- `onTimeout(startId, fgsType)`(Android 15 dataSync 6시간): `pauseAllForTimeout()` 후 정리·`stopSelf` — 안전 일시정지·리줌 저장
+- Wi‑Fi 판정: `ConnectivityManager.getNetworkCapabilities(activeNetwork)`의 `NET_CAPABILITY_NOT_METERED`+`INTERNET`(기존 `ACCESS_NETWORK_STATE`만, 위치 권한 없음). 여유 공간은 `StatFs(downloadRoot).availableBytes`
+- UI: 상세 줄 맨 아래 `torrentLine`(`토렌트: 없음` / `토렌트: 1개 받는 중 · 42% · 1.2 MB/s`), 설정 패널 `Wi‑Fi에서만 토렌트 받기` 체크박스(기본 ON, `web/TorrentSettingsStore`에 저장). 알림은 기존 `StatusText.notificationBody`의 활성 시 한 줄 그대로(파일 이름·URI 없음). 추가 버튼 없음
+
+### E. 문서
+
+- `README.md`: `torrent_status` 설명을 실제 응답에 맞게 **정정** — `tasks[].name`은 **정제된 표시 이름을 포함**하고 원본 마그넷·트래커·passkey는 없다. v0.5.0 기능·명령 5종 표(PR A 표기 제거)·`state`의 `torrent` 요약·슬립 중 다운로드 계속·보안 원칙·기술 스택(libtorrent4j MIT/BSD)
+- `AI/TASKS.md`: ⑦ PR B 완료 표시, ⑧ PR B 마일스톤 추가, 진행 기록 행
+- 이 파일
+
+### 검증 결과
+
+| 항목 | 결과 |
+| --- | --- |
+| `./gradlew --no-daemon -Dorg.gradle.jvmargs="-Xmx1536m" testDebugUnitTest lintDebug assembleDebug` | **BUILD SUCCESSFUL** |
+| 앱 단위 테스트 | 통과 — **330개**, 실패 0 (기존 286 + 신규 44: `TorrentManagerTest` 25 · `TorrentWakeLockPlanTest` 5 · `TorrentStoreTest` 6 · `TorrentSessionPolicyTest` 4 · `TorrentRecoveryPolicyTest` 4) |
+| `lintDebug` | 통과 — 오류 0 (경고 8: GradleDependency 3 · DiscouragedApi 1 · ChromeOsAbiSupport 1(의도한 arm 전용) · SetJavaScriptEnabled 1 · DataExtractionRules 1 · ObsoleteSdkInt 1) |
+| `assembleDebug` | 성공 — `app-debug.apk` **35,177,601 bytes**(약 33.5MB, 0.4.1 4,277,563B 대비 +약 30.9MB), `versionCode 6` / `versionName 0.5.0`, SHA-256 `1237b1928c75fa08bd7cceca96a80d8ff39da2fa7974b2537deaa9489d480fce` |
+| APK `.so` | `lib/arm64-v8a/libtorrent4j.so` 16,645,560B · `lib/armeabi-v7a/libtorrent4j.so` 13,858,964B — 둘 다 무압축(STORED), 데이터 오프셋 16KB 정렬(`0x3f0000`, `0x13d0000`) |
+| `.so` ELF `PT_LOAD` 정렬 | arm64-v8a **0x4000(16KB)** ✓ · armeabi-v7a 0x1000(4KB — 32비트 ABI) → 16KB 문제 없음(FrostWire 전환 불필요) |
+| APK 권한(`aapt2 dump permissions`) | 기존 7종 그대로(`INTERNET`·`ACCESS_NETWORK_STATE`·`FOREGROUND_SERVICE`·`FOREGROUND_SERVICE_DATA_SYNC`·`FOREGROUND_SERVICE_MEDIA_PLAYBACK`·`POST_NOTIFICATIONS`·`WAKE_LOCK`) + androidx 자동 `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`. 추가 0종, 저장소·위험 권한 0건 |
+| Worker `npm test` (Node 22.24) | 통과 — **48개** (Worker 코드 변경 없음) |
+| 중점 검수 — `TorrentManager.stop()` | 테스트로 확인: 엔진 `stop()` 정확히 1회, 남은 타이머 0, 늦은 스냅샷 콜백 0, 활성 `onActiveChanged` true→false, 진행 중 기록 `interrupted` 저장, 두 번째 `stop()`·`stop()` 뒤 명령은 콜백 0. 코드 확인: `LibtorrentEngine.stop()`이 `removeListener`→`SessionManager.stop()`→`quitSafely()`→`join(2초)`→`interrupt`→참조 null, 서비스 `cleanup()`·`onDestroy()`에서 `releaseTorrentWakeLock()` |
+| 토렌트 민감 정보 | `tasks.json`·리줌 파일 밖의 결과·`state`·알림·로그에 원본 마그넷·트래커·passkey 없음(기존 `TorrentPrivacyTest` + `TorrentManagerTest` 2건). `tasks[].name`은 정제된 표시 이름 |
+
+### 남은 점검 (병합 후 / 실기기 까비 검수)
+
+- 공기계 ABI(`ro.product.cpu.abi`) 기록, 새 APK 덮어쓰기 설치
+- `torrent_add`(공식 리눅스 ISO 마그넷) → `metadata`→`downloading`, `sleep` 뒤 10분 이상 진행률 증가·`dumpsys power`에 `kkabiRemoteWeb:torrent` 유지, 완료 시 자동 시딩 정지·락 해제·`completed`
+- `torrent_pause`/`torrent_resume`/Wi‑Fi 끊김 자동 일시정지·복귀 재개/`torrent_remove(deleteFiles false·true)`
+- 서비스 알림 `중지`·`onTimeout` 뒤 안전 일시정지·재시작 후 `interrupted` 복구·`torrent_resume` 이어 받기
+- 10회 add/remove 뒤 `dumpsys meminfo` Java·Native Pss 추세 없음, 모바일 데이터 `torrent_add` 거부, 알림·`state`·결과에 이름·마그넷·패스키 미노출
+- 이 환경에는 실기기·에뮬레이터가 없어 네이티브 실행(실제 다운로드)은 빌드·단위 테스트·정적 검사로만 확인했다. PR 단계 규칙대로 APK는 사람에게 전달하지 않는다
+- untracked `.github/workflows/ci.yml`은 이 PR에서 스테이징하지 않았다(CI 금지 권한 패턴 확장·`.so` 목록 기록은 별도 반영 필요)
+
 ## 2026-12-18 · 원격 토렌트 1단계 PR A (프로토콜·정책·인터페이스, 버전 `0.4.1` 유지) · `feat/torrent-protocol-pr-a`
 
 **범위**: 원격 토렌트 다운로드 기능 통합 설계 `AI/DESIGN-torrent.md`(2026-12-18 까비 검수 통과, §14 결정 6가지 확정)의 **PR A**다.

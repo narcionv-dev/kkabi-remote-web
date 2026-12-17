@@ -136,9 +136,27 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 - [x] 중점 검수 — `tasks.json`·로그·알림·결과 JSON에 원본 마그넷·트래커 passkey 미노출 (`TorrentPrivacyTest` 8건)
 - [x] 테스트: 앱 286개(기존 227 + 신규 59: `TorrentPolicyTest` 23·`TorrentCapacityTest` 8·`TorrentCommandParserTest` 10·`StateProbeTorrentTest` 4·`StatusTextTorrentTest` 6·`TorrentPrivacyTest` 8), Worker 48개(기존 34 중 200건 폴링 테스트를 큐 상한에 맞게 시드 방식으로 조정 + 신규 14)
 - [x] `assembleDebug`에 `.so` 0개·권한 7종 그대로(네이티브 의존성 없음), 버전 `0.4.1`/`versionCode 5` 유지
-- [ ] PR B(`v0.5.0` / `versionCode 6`): `libtorrent4j 2.1.0-38` + `arm64-v8a`·`armeabi-v7a` ABI jar 연동, `TorrentManager`/`LibtorrentEngine`/`RemoteService`·전용 WakeLock·저장소·UI·CI·실측 크기·실기기 검수
+- [x] PR B(`v0.5.0` / `versionCode 6`) 완료 — ⑧ 참고(각주: CI 파일 `.github/workflows/ci.yml`은 이 작업 브랜치에서 스테이징하지 않음)
 
 **DoD**: 새 Worker와 앱이 토렌트 명령 5종의 계약(검증·큐·파싱·정책·마스킹)을 이중으로 맞추고, 기존 11종 명령·권한 7종·네이티브 의존성 0은 그대로다. Worker를 먼저 재배포해도 구 앱(≤0.4.1)은 모르는 명령을 실패 결과로 돌려줘 안전하다.
+
+### ⑧ 원격 토렌트 2단계 — PR B (엔진·서비스 통합·저장소·락·UI, `v0.5.0`)
+
+설계: [`AI/DESIGN-torrent.md`](DESIGN-torrent.md) — 까비 검수 확정 사항(§14) 준수.
+
+- [x] `app/build.gradle.kts`: `versionCode = 6`·`versionName = "0.5.0"`, `ndk.abiFilters = arm64-v8a, armeabi-v7a`, `packaging.jniLibs.useLegacyPackaging = false`, 의존성 `org.libtorrent4j:libtorrent4j:2.1.0-38` + `-android-arm64` + `-android-arm`; `proguard-rules.pro` JNI keep 규칙
+- [x] `torrent/LibtorrentEngine.kt`: `SessionManager`(업로드 16KiB/s 상한·UPnP/NAT‑PMP/LSD 끔·DHT 켬·리슨 임시 포트) · 전용 `HandlerThread("torrent-engine")` · 마그넷 파싱/HTTPS `.torrent`(https만, 리다이렉트 3회, 2MB 상한) · 메타데이터 경로 탈출·4GB 상한 검사 · 완료 시 자동 일시정지(시딩 안 함) · `stop()`에서 리스너 해제→세션 정지→스레드 quitSafely/join(2초 뒤 interrupt)→참조 해제(여러 번 안전)
+- [x] `torrent/TorrentManager.kt`(순수 Kotlin, `TorrentControl` 구현): `RemoteService` 수명주기 소유 · 1초 스냅샷·정책 타이머 · add/status/pause/resume/remove · 중복 `duplicate:true` · 동시 3개·전체 10개·총 8GB·여유 1GB·Wi‑Fi 전용 · 서비스 재시작 시 `interrupted` 수동 재개(엔진은 첫 `torrent_add`·`torrent_resume` 때 지연 시작) · Wi‑Fi 끊김/복귀 자동 일시정지·재개, 여유 공간 부족 자동 일시정지 · `pauseAllForTimeout()`
+- [x] `torrent/TorrentStore.kt`: `filesDir/torrents/tasks.json` 원자적 저장(temp+fsync+rename) · 내부 `session/<id>.fastresume` · `getExternalFilesDir(DIRECTORY_DOWNLOADS)/torrents/<taskId>/`(없으면 `filesDir` 폴백·`storage:"internal"`) · 경로 탈출·심볼릭 링크 차단 삭제(`TorrentPolicy.deleteTaskDir`)
+- [x] `torrent/TorrentWakeLockPlan.kt`·`TorrentSessionPolicy.kt`: 활성(`metadata`·`downloading`)일 때만 락 유지·0 시 즉시 해제·`sleep`은 토렌트 안 멈춤, 세션 설정 기본값을 순수 데이터로 고정
+- [x] `service/RemoteService.kt`: `TorrentManager` 생성·정리(`cleanup`/`onDestroy` 한 번) · `WebCommandRunner(torrentControl = torrentManager)` · `DeviceControl.status()`에 `torrent` 요약 병합 · 토렌트 전용 `PARTIAL_WAKE_LOCK`(`kkabiRemoteWeb:torrent`, 10분 타임아웃·1초 tick 갱신/해제) · `onTimeout`에서 `pauseAllForTimeout()` → 정리 · Wi‑Fi 판정은 `NET_CAPABILITY_NOT_METERED`(권한 추가 0)
+- [x] UI: 상세 줄 `토렌트:` 한 줄(`StatusText.torrentLine`) · 설정 패널 `Wi‑Fi에서만 토렌트 받기` 체크박스(기본 ON, `TorrentSettingsStore`) · 알림은 활성 작업이 있을 때만 `토렌트 N개 · N% · 속도` 한 줄(이름·URI 없음)
+- [x] 문서: `README.md` `torrent_status` 설명 정정(`tasks[].name` 정제된 표시 이름 포함, 원본 마그넷·트래커·passkey 없음) 및 v0.5.0 기능·명령 16종·크기·라이선스, `AI/CHANGELOG.md` 실측 기록
+- [x] 테스트: 앱 **330개**(기존 286 + 신규 44: `TorrentManagerTest` 25 · `TorrentWakeLockPlanTest` 5 · `TorrentStoreTest` 6 · `TorrentSessionPolicyTest` 4 · `TorrentRecoveryPolicyTest` 4) · `lintDebug` 오류 0 · Worker 48개(변경 없음)
+- [x] 실측: debug APK **35,177,601 bytes**(약 33.5MB), `.so` 2개(arm64 16,645,560B · arm 13,858,964B, 무압축·16KB 정렬), **`readelf` 대신 ELF 프로그램 헤더 직접 확인: arm64-v8a `PT_LOAD align 0x4000`(16KB) ✓** · arm은 0x1000(32비트 ABI는 4KB 커널) · 권한 7종 유지·추가 0종
+- [ ] 실기기 검수(까비): 공기계 ABI 기록·덮어쓰기 설치, `torrent_add`→`torrent_status` 전이, `sleep` 뒤 10분 이상 진행률 증가·`dumpsys power` 토렌트 락 유지, 완료 시 자동 시딩 정지·락 해제, `torrent_pause`/Wi‑Fi 끊김/`remove(deleteFiles)` 동작, `onTimeout`·알림 중지 뒤 `interrupted` 복구, 10회 add/remove `dumpsys meminfo` 추세 없음, 알림·`state`·결과에 이름/마그넷/패스키 미노출, 모바일 데이터에서 `torrent_add` 거부
+
+**DoD**: `libtorrent4j`로 실제 다운로드·일시정지·재개·제거가 동작하고, 슬립 중에도 활성 작업이 이어지며 완료·정지 시 락이 즉시 해제된다. `TorrentManager.stop()`은 엔진 `stop()` 1회·타이머 0·늦은 콜백 0·락 해제 콜백으로 정리된다(단위 테스트로 확인). 권한 7종 유지, `.so` 16KB 정렬, 실측 크기 기록.
 
 ## 3. 진행 기록
 
@@ -152,6 +170,7 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 | 2026-12-17 | ⑤ 백그라운드 유지·원격 전원 제어(`sleep`/`wake`/`standby`/`resume`)·`type`/`scroll`·쿠키 플러시·팝업 현재 창 처리(`0.4.0`/versionCode 4, `feat/v0.4.0-server-background-mode`) — 앱 테스트 184개·Worker 34개·`assembleDebug`·`lintDebug` 통과 | PR #6 검수 대기 |
 | 2026-12-18 | ⑥ 화면 UX 다듬기 — 상태 배지·요약 2줄, 빈 화면/중계 주소 안내 카드, 주소창 정리, `이동`·`새로고침`, 설정 패널 접기(`0.4.1`/versionCode 5, `feat/ux-polish-v041`) — 앱 테스트 227개·`lintDebug`·`assembleDebug` 통과 | PR #7 검수 대기 |
 | 2026-12-18 | ⑦ 원격 토렌트 1단계 PR A — Worker 토렌트 명령 5종·큐 상한 32건, 앱 `TorrentEngine`/`TorrentPolicy`/`TorrentLimits`/`TorrentControl`·`state` 토렌트 요약·마스킹, `AI/DESIGN-torrent.md`(`feat/torrent-protocol-pr-a`, `ed0be16` 기준) — 앱 테스트 286개·Worker 48개·`lintDebug`·`assembleDebug` 통과, `.so` 0개·권한 7종 유지 | PR 검수 대기 |
+| 2026-12-18 | ⑧ 원격 토렌트 2단계 PR B — `libtorrent4j 2.1.0-38`(arm64+arm)·`LibtorrentEngine`·`TorrentManager`·`TorrentStore`·토렌트 WakeLock·`RemoteService` 통합·상세 줄/알림·Wi‑Fi 전용 체크박스·문서(`feat/torrent-engine-pr-b`, `main` `841ff76` 기준) — 앱 테스트 330개·`lintDebug` 오류 0·`assembleDebug` 35,177,601 bytes·`versionCode 6`/`0.5.0`·`.so` arm64 16KB 정렬·권한 7종 유지 | PR 검수 대기 |
 
 ## 4. 참고
 

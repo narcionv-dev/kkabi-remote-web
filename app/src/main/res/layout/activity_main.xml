@@ -157,6 +157,14 @@
                 android:text="@string/label_mode_placeholder"
                 android:textColor="@color/text_tertiary"
                 android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/torrentLine"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/label_torrent_placeholder"
+                android:textColor="@color/text_tertiary"
+                android:textSize="12sp" />
         </LinearLayout>
     </LinearLayout>
 
@@ -294,6 +302,14 @@
                 android:textColor="@color/text_primary"
                 android:textSize="12sp" />
         </LinearLayout>
+
+        <CheckBox
+            android:id="@+id/torrentWifiOnlyCheck"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/torrent_wifi_only_label"
+            android:textColor="@color/text_primary"
+            android:textSize="12sp" />
 
         <Button
             android:id="@+id/relaySettingsButton"
