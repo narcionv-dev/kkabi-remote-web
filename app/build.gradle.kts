@@ -35,8 +35,13 @@ android {
         applicationId = "com.kkabi.remoteweb"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.4.1"
+        versionCode = 6
+        versionName = "0.5.0"
+
+        ndk {
+            // 원격 토렌트(libtorrent4j) 네이티브: 공기계 호환을 위해 64비트·32비트 ARM 두 ABI를 단일 APK에 넣는다.
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     signingConfigs {
@@ -87,6 +92,10 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+        jniLibs {
+            // 기본값(false) 유지 — .so를 무압축·16KB 정렬로 저장한다(Android 15 16KB 페이지 호환).
+            useLegacyPackaging = false
+        }
     }
 }
 
@@ -95,6 +104,11 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     // Bearer 토큰 저장: Android Keystore 기반 EncryptedSharedPreferences
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+
+    // 원격 토렌트 엔진 — libtorrent4j 2.1.0-38(API 26 지원, MIT/BSD). 래퍼 + ARM 네이티브 jar.
+    implementation("org.libtorrent4j:libtorrent4j:2.1.0-38")
+    implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-38")
+    implementation("org.libtorrent4j:libtorrent4j-android-arm:2.1.0-38")
 
     testImplementation("junit:junit:4.13.2")
 }

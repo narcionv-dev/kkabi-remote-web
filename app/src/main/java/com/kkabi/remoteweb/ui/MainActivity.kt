@@ -40,6 +40,7 @@ import com.kkabi.remoteweb.state.WebPlaceholderPlan
 import com.kkabi.remoteweb.web.RemoteSettings
 import com.kkabi.remoteweb.web.RemoteWebContainer
 import com.kkabi.remoteweb.web.ScreenAwakeStore
+import com.kkabi.remoteweb.web.TorrentSettingsStore
 import com.kkabi.remoteweb.web.UiPanelStore
 
 /**
@@ -191,6 +192,7 @@ class MainActivity : AppCompatActivity() {
         binding.relayLine.text = StatusText.relayLine(snapshot)
         binding.pollLine.text = StatusText.pollLine(snapshot)
         binding.modeLine.text = StatusText.modeLine(snapshot)
+        binding.torrentLine.text = StatusText.torrentLine(snapshot)
 
         binding.uaButton.text = getString(R.string.ua_button_format, snapshot.uaMode.label)
         binding.startButton.isEnabled = !snapshot.running
@@ -308,6 +310,11 @@ class MainActivity : AppCompatActivity() {
         binding.dimScreenCheck.setOnCheckedChangeListener { _, checked ->
             if (syncingToggles) return@setOnCheckedChangeListener
             saveScreenAwake(screenSettings.copy(dimScreen = checked))
+        }
+        // “Wi‑Fi에서만 토렌트 받기” — 기본 ON, 바꾸면 바로 다음 판정부터 적용된다.
+        binding.torrentWifiOnlyCheck.isChecked = TorrentSettingsStore.loadWifiOnly(this)
+        binding.torrentWifiOnlyCheck.setOnCheckedChangeListener { _, checked ->
+            TorrentSettingsStore.saveWifiOnly(this, checked)
         }
     }
 

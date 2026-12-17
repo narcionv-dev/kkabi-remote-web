@@ -42,6 +42,18 @@ object TorrentPolicy {
     )
     private const val BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
+    /** 자동 일시정지 이유 — Wi‑Fi 끊김(복귀 시 자동 재개 대상). */
+    const val ERROR_WIFI_LOST = "Wi‑Fi 끊김으로 일시정지"
+
+    /** 자동 일시정지 이유 — 저장소 여유 공간 부족(자동 재개하지 않는다). */
+    const val ERROR_LOW_SPACE = "저장소 여유 공간 부족"
+
+    /** 서비스 재시작 뒤 복구된 작업의 상태. 완료·오류·사용자가 멈춘 작업은 그대로 둔다. */
+    fun recoveredState(state: TorrentState): TorrentState = when (state) {
+        TorrentState.COMPLETED, TorrentState.ERROR, TorrentState.PAUSED, TorrentState.INTERRUPTED -> state
+        TorrentState.METADATA, TorrentState.DOWNLOADING, TorrentState.QUEUED -> TorrentState.INTERRUPTED
+    }
+
     // ---- 검증 -----------------------------------------------------------------
 
     sealed class SourceCheck {
@@ -135,6 +147,58 @@ object TorrentPolicy {
         if (uri.isNullOrEmpty()) return null
         if (!MAGNET_URI_START.containsMatchIn(uri)) return null
         return magnetXt(uri)
+    }
+
+    /**
+     * 작업 id — 정보 해시 앞 12자리 소문자 16진수(`^[a-f0-9]{12}$`).
+     * 정보 해시 hex가 짧거나 16진수가 아니면 null.
+     */
+    fun taskIdFromHashHex(hex: String?): String? {
+        val value = hex?.trim()?.lowercase(Locale.US) ?: return null
+        if (value.length < 12) return null
+        if (!value.take(12).matches(Regex("^[a-f0-9]{12}$"))) return null
+        return value.take(12)
+    }
+
+    /**
+     * 마그넷 URI에서 작업 id를 미리 계산한다(중복 추가 판정·저장 폴더 이름).
+     * xt가 여러 개면 **btih(v1)를 우선**한다 — libtorrent `info_hash_t::get_best()`가
+     * v1이 있으면 v1을 고르는 규칙과 같아 엔진이 계산한 id와 어긋나지 않는다.
+     */
+    fun taskIdForMagnet(uri: String?): String? {
+        if (uri.isNullOrEmpty()) return null
+        if (!MAGNET_URI_START.containsMatchIn(uri)) return null
+        val queryStart = uri.indexOf('?')
+        if (queryStart < 0) return null
+        var fallback: String? = null
+        for (part in uri.substring(queryStart + 1).split('&')) {
+            val eq = part.indexOf('=')
+            if (eq <= 0) continue
+            val key = part.substring(0, eq).lowercase(Locale.US)
+            if (key != "xt" && !key.startsWith("xt.")) continue
+            val rawValue = part.substring(eq + 1)
+            val value = try {
+                URLDecoder.decode(rawValue, "UTF-8")
+            } catch (e: Exception) {
+                rawValue
+            }
+            if (MAGNET_XT_BTIH.matches(value)) {
+                val rest = value.substring("urn:btih:".length)
+                val hex = if (rest.length == 40) {
+                    rest.lowercase(Locale.US)
+                } else {
+                    decodeBase32(rest)
+                }
+                taskIdFromHashHex(hex)?.let { return it }
+            }
+            if (MAGNET_XT_BTMH.matches(value) && fallback == null) {
+                // xt=urn:btmh:1220<64 hex>에서 멀티해시 접두(1220)를 뺀 sha256 hex.
+                // libtorrent info_hash_t::get_best()는 v2 해시의 앞 20바이트(40 hex)를 돌려준다.
+                val hex = value.substring("urn:btmh:1220".length).lowercase(Locale.US)
+                fallback = taskIdFromHashHex(hex)
+            }
+        }
+        return fallback
     }
 
     private fun decodeBase32(input: String): String? {
@@ -245,6 +309,43 @@ object TorrentPolicy {
         if (!isValidId(taskId)) return null
         val dir = File(root, taskId)
         return if (isInsideRoot(root, dir)) dir else null
+    }
+
+    /**
+     * 작업 폴더(`<root>/<id>`)를 통째로 지운다(`torrent_remove(deleteFiles:true)` 전용).
+     * canonical 검증으로 root 밖은 거부하고, 심볼릭 링크는 따라가지 않고 링크 자체만 지운다.
+     * 폴더가 없으면 true(지울 것이 없음), 검증 실패·삭제 실패면 false.
+     */
+    fun deleteTaskDir(root: File, taskId: String): Boolean {
+        val dir = taskDir(root, taskId) ?: return false
+        return try {
+            if (!dir.exists()) return true
+            if (Files.isSymbolicLink(dir.toPath())) return false
+            deleteTree(dir)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** 심볼릭 링크는 따라가지 않고 링크 자체만 지운다(Android API 26 호환을 위해 java.io.File만 사용). */
+    private fun deleteTree(target: File): Boolean {
+        return try {
+            if (Files.isSymbolicLink(target.toPath())) {
+                return target.delete() || !target.exists()
+            }
+            if (target.isDirectory) {
+                val children = target.listFiles() ?: return false
+                var ok = true
+                for (child in children) {
+                    if (!deleteTree(child)) ok = false
+                }
+                ok && (target.delete() || !target.exists())
+            } else {
+                target.delete() || !target.exists()
+            }
+        } catch (e: Exception) {
+            false
+        }
     }
 
     // ---- 용량·네트워크 상한 ------------------------------------------------------

@@ -29,7 +29,7 @@
 - **설정 화면**: 앱 안에서 자기 **릴레이 URL**(`https://…`)과 **Bearer 토큰**을 입력·교체합니다. 특정 도메인·토큰을 코드에 넣지 않아 누구의 Worker든 자기 것으로 쓸 수 있습니다. 토큰은 Android Keystore 기반 `EncryptedSharedPreferences`에만 저장하고, 화면·알림에는 `설정됨 / 미설정`만 표시합니다(원문 미노출).
 - **상태 표시(v0.3.0)**: 화면에 연결 상태·URL·재생 시간·**폴링 상세**(최근 확인 시각, 연속 실패 횟수, HTTP 코드, 다음 재시도 간격)를 보여 주고, 같은 요약을 ForegroundService 알림에도 넣습니다(토큰·민감 정보 제외).
 - **화면 UX(v0.4.1)**: 위쪽에 **상태 배지**(중지 / 연결 대기 / 실행 중 / 절전 / 연결 오류)와 요약 두 줄(마지막 폴링, 마지막 명령·언제)만 남기고, URL·제목·재생·릴레이·폴링 상세는 `자세히` 안에 그대로 둡니다. 웹 화면이 비어 있거나(`about:blank`) 중계 주소가 열려 검게 보일 때는 웹뷰 위에 **안내 카드**(“원격 대기 중 — 명령이 오면 여기에 페이지가 열립니다”)를 겹쳐 보여 주고, 주소 입력칸·상세 줄에서는 중계 주소를 사람이 읽을 말로 바꿉니다. 주소 줄에 `이동`·`새로고침`을 나란히 두고, 릴레이·화면 설정 패널은 실행 중이면 기본으로 접혀 웹 화면을 넓힙니다.
-- **원격 토렌트(v0.5.0 PR A — 계약·검증 계층)**: `torrent_add`·`torrent_status`·`torrent_pause`·`torrent_resume`·`torrent_remove` 5종을 Worker와 앱의 명령 파싱·정책·인터페이스에 추가했습니다. **PR A에는 네이티브 엔진(`libtorrent4j`)과 `TorrentManager` 구현이 아직 없어** 이 5종은 “토렌트 엔진이 준비되지 않았습니다”로 응답하고, 실제 다운로드는 PR B(`v0.5.0`)에서 붙입니다. `state` 응답에는 `torrent` 요약(`active`·`total`·`progress`·`downloadRateBps`·`uploadRateBps`·`error`)이 추가됩니다. 네이티브 의존성이 없어 APK에 `.so`는 0개이고 권한 7종은 그대로입니다. 정책·안전 기준은 [AI/DESIGN-torrent.md](AI/DESIGN-torrent.md)에 있습니다.
+- **원격 토렌트(v0.5.0 PR B — 실제 다운로드)**: `torrent_add`·`torrent_status`·`torrent_pause`·`torrent_resume`·`torrent_remove` 5종으로 합법·공개 자료(공식 리눅스 ISO 마그넷 등)를 공기계에 내려받습니다. 엔진은 **`libtorrent4j 2.1.0-38`**(MIT/BSD)이며 `arm64-v8a` + `armeabi-v7a` 두 ABI를 단일 APK(약 33.5MB)에 넣습니다. **추가 권한 0종**(기존 7종 그대로), 저장은 앱 전용 외부 저장소 `getExternalFilesDir(DIRECTORY_DOWNLOADS)/torrents/<taskId>/`(권한 0, 외부 저장소가 없으면 `filesDir/torrents/`로 폴백)입니다. 활성 다운로드가 있을 때만 토렌트 전용 `PARTIAL_WAKE_LOCK`(`kkabiRemoteWeb:torrent`, 10분 타임아웃·1초 tick 갱신)을 유지하고 완료·일시정지·제거 시 즉시 해제하므로 **`sleep`(화면 꺼짐) 상태에서도 다운로드가 이어집니다**. 기본 정책은 시딩(업로드) 끔·업로드 16KiB/s 상한·완료 시 자동 일시정지, **Wi‑Fi에서만 받기(기본 ON, 설정 패널 체크박스)**, UPnP/NAT‑PMP/LSD 비활성, 동시 활성 3개·전체 10개·총 8GB·작업당 4GB·최소 여유 1GB, 서비스 재시작 시 `interrupted`로 복구(자동 재개 없음, `torrent_resume`으로만). Android 15 `dataSync` 6시간 `onTimeout`에서는 안전 일시정지 후 리줌 데이터를 저장합니다. 상세 줄(`자세히`)에 `토렌트:` 한 줄, 알림에는 활성 작업이 있을 때만 `토렌트 1개 · 42% · 1.2 MB/s` 한 줄이 붙습니다(파일 이름·URI 없음). `state` 응답에는 `torrent` 요약(`active`·`total`·`progress`·`downloadRateBps`·`uploadRateBps`·`error`)이 들어갑니다. 정책·안전 기준은 [AI/DESIGN-torrent.md](AI/DESIGN-torrent.md)에 있습니다.
 
 ## 명령 API
 
@@ -40,17 +40,17 @@
 | `type` | `selector`, `text`, `submit?`, `clear?` | 칸에 글자 입력(native setter + `input`·`change`), `submit:true`면 Enter·폼 제출. 결과는 `{tag,length,submitted}` — 입력값은 반환하지 않음 |
 | `scroll` | `selector` 또는 `x`,`y`, `behavior?` | 요소를 화면 가운데로(`scrollIntoView`) 또는 좌표로 문서 스크롤. 결과 `{x,y}` |
 | `eval` | `js` | 페이지에서 JS 실행, 직렬화 가능한 결과 반환 |
-| `state` | — | 현재 URL·title·`<video>` 상태 + **기기 상태** `serviceRunning`·`screenAwake`·`standby`·`activityVisible`(·`mode`, `pollIntervalMillis`) |
+| `state` | — | 현재 URL·title·`<video>` 상태 + **기기 상태** `serviceRunning`·`screenAwake`·`standby`·`activityVisible`(·`mode`, `pollIntervalMillis`) + `torrent` 요약(`active`·`total`·`progress`·`downloadRateBps`·`uploadRateBps`·`error`) — 파일 이름·마그넷·트래커는 없음 |
 | `screenshot` | — | WebView 영역 픽셀 캡처(`PixelCopy`, 안 되면 `Canvas` draw) → 최대 1080px → JPEG 품질 60 → base64 |
 | `sleep` | `standby?`(기본 `true`) | 화면 꺼짐 방지 OFF + 밝기 원복(`BRIGHTNESS_OVERRIDE_NONE`). `standby:true`면 저전력 대기(30초 폴링)로 내려가되 **서비스는 계속** |
 | `wake` | — | 화면 꺼짐 방지 ON + 활성(3초) 폴링 복귀 |
 | `standby` | — | 화면 설정은 그대로, 저전력 대기(30초 폴링) |
 | `resume` | — | 화면 설정은 그대로, 활성(3초 폴링) |
-| `torrent_add` | `uri`(마그넷 또는 `https://….torrent`), `name?` | **(PR A: 계약·검증만, 실행은 PR B)** 마그넷 v1(hex 40/base32 32)·v2(`urn:btmh:1220`+64 hex) 또는 HTTPS `.torrent` URL. 동시 3개·전체 10개·총 8GB·여유 1GB·Wi‑Fi 전용 기본 |
-| `torrent_status` | `id?` | **(PR A: 계약만)** 요약(`active`·`total`·`progress`·`downloadRateBps`·`uploadRateBps`·`error`) + `tasks[]`. 파일 이름·마그넷·트래커·passkey 없음 |
-| `torrent_pause` | `id` | **(PR A: 계약만)** 일시정지 |
-| `torrent_resume` | `id` | **(PR A: 계약만)** 재개(공간·Wi‑Fi·활성 수 재확인) |
-| `torrent_remove` | `id`, `deleteFiles?`(기본 `false`) | **(PR A: 계약만)** 작업 제거 — 기본 파일 보존, `true`일 때만 경로 검증 후 폴더 삭제 |
+| `torrent_add` | `uri`(마그넷 또는 `https://….torrent`), `name?` | 마그넷 v1(hex 40/base32 32)·v2(`urn:btmh:1220`+64 hex) 또는 HTTPS `.torrent` URL(리다이렉트 최대 3회·https만·2MB 상한). 동시 3개·전체 10개·총 8GB·여유 1GB·Wi‑Fi 전용 기본 확인 후 추가. 결과 `{ id, duplicate, state, name?, queued }` |
+| `torrent_status` | `id?` | 요약(`active`·`paused`·`completed`·`error`·`total`·`progress`·`downloadRateBps`·`uploadRateBps`·`wifiOnly`·`wifiConnected`·`freeSpaceBytes`·`storageLimitBytes`·`storage`) + `tasks[]`(`id`·`name`(정제된 표시 이름)·`state`·`progress`·속도·바이트·`paused`·`error`). **마그넷 원본·트래커·passkey 없음**, `id`를 주면 `tasks[]`가 그 작업만 담음 |
+| `torrent_pause` | `id` | 일시정지(리줌 데이터 저장). 마지막 활성이면 토렌트 WakeLock 해제. 결과 `{ id, state:"paused", ...요약 }` |
+| `torrent_resume` | `id` | 재개(공간·Wi‑Fi·활성 수 재확인, 재시작 뒤에는 내부 fastresume으로 이어 받음). 결과 `{ id, state, ...요약 }` |
+| `torrent_remove` | `id`, `deleteFiles?`(기본 `false`) | 작업 제거 — 기본 파일 보존, `true`일 때만 canonical 경로 검증 후 작업 폴더 삭제. 결과 `{ id, removed, deletedFiles, ...요약 }` |
 
 명령·결과는 JSON입니다: `{ "id", "cmd", "args", "ok", "data", "error", "at" }`.
 명령은 **1회 실행**(id 재사용·재실행 방지), TTL 만료(명령 120초·결과 600초) 시 폐기합니다.
@@ -66,6 +66,10 @@
 | 슬립·저전력 대기(`sleep`/`standby`) | 30초 | 유지 | **가능** |
 | 완전 정지(알림 `중지`) | 없음 | `destroy()`·`release()` | 불가(다시 시작해야 함) |
 
+슬립(`sleep`)은 화면만 끄고 **토렌트 다운로드는 멈추지 않습니다**. 활성 토렌트가 있으면 토렌트 전용
+`PARTIAL_WAKE_LOCK`과 `WifiLock`을 유지해 계속 받고, 완료·일시정지·제거로 활성 작업이 없어지면
+토렌트 락을 즉시 해제합니다. 다운로드까지 멈추려면 `torrent_pause`를 함께 보내세요.
+
 작업이 끝난 뒤 공기계가 스스로 잠들게 하려면 보수교육 마지막에 `sleep`을 보내면 됩니다. 화면 꺼짐 방지가
 꺼지므로 기기의 화면 자동 꺼짐 시간이 지나면 슬립으로 들어가고, 그 뒤에도 폴링은 살아 있어 `wake`로
 다시 깨울 수 있습니다.
@@ -76,7 +80,7 @@ Worker 엔드포인트와 배포 절차는 [worker/README.md](worker/README.md)�
 
 1. **Bearer 토큰 인증** — 모든 Worker 엔드포인트는 `Authorization: Bearer <token>`을 요구합니다. 토큰은 Worker secret(`wrangler secret put`)과 앱의 `EncryptedSharedPreferences`에만 있고, **저장소에 절대 커밋하지 않습니다**(`.dev.vars`, `local.properties`, keystore는 `.gitignore`). 앱 화면·알림·로그에는 토큰 원문을 표시하지 않고 `설정됨 / 미설정`과 마스킹된 길이만 보여 줍니다.
    - **상주 알림에는 URL·페이지 내용·토큰을 넣지 않습니다** — 재생 상태와 모드, 폴링 시각·횟수·HTTP 코드만 표시합니다(잠금화면 노출 방지). URL은 앱 화면에서만 확인합니다.
-   - **토렌트 민감 정보 미노출** — 마그넷의 `tr=`에 들어갈 수 있는 트래커 passkey를 포함해 원본 마그넷·URL은 `tasks.json`·로그·알림·결과 JSON·`state` 요약 어디에도 남기지 않습니다. 표시·기록은 `TorrentPolicy.redactUri`/`sanitizeError`/`logLine`이 마스킹하며 단위 테스트(`TorrentPrivacyTest`)로 확인합니다.
+   - **토렌트 민감 정보 미노출** — 마그넷의 `tr=`에 들어갈 수 있는 트래커 passkey를 포함해 원본 마그넷·URL·트래커 주소는 `tasks.json`·리줌 데이터 밖의 로그·알림·결과 JSON·`state` 요약 어디에도 남기지 않습니다(`torrent_status.tasks[].name`에는 정제된 표시 이름이 들어가며 원본 마그넷·트래커·passkey는 없습니다). 표시·기록은 `TorrentPolicy.redactUri`/`sanitizeError`/`logLine`이 마스킹하며 단위 테스트(`TorrentPrivacyTest`, `TorrentManagerTest`)로 확인합니다. 리줌 데이터(`fastresume`)는 앱 내부 `filesDir/torrents/session/`에만 둡니다.
    - `type`에 넣는 글자는 `JSONObject.quote` 규칙으로 이스케이프해 JS 문자열로만 들어가고, 결과로는 길이만 돌려줍니다. 쿠키는 `CookieManager.flush()`로 디스크에 쓰기만 하고 값은 응답·로그에 남기지 않습니다.
 2. **접근성 서비스(AccessibilityService) 미사용** — 조작은 앱 내부 WebView 안에서만 합니다. 위험 권한이 없어 Play 프로텍트·보안 앱 차단 위험이 없습니다.
 3. **HTTPS 전용** — cleartext 트래픽 금지, WebView `setAllowFileAccess(false)`·`setAllowContentAccess(false)`, `addJavascriptInterface` 노출 금지(명령 실행은 앱 내부 큐에서만).
@@ -89,6 +93,7 @@ Worker 엔드포인트와 배포 절차는 [worker/README.md](worker/README.md)�
 
 - Android: Kotlin, minSdk 26 / targetSdk 35, AGP 8.7.x, Gradle 8.9
 - 모듈: `app/` (Android), `worker/` (Cloudflare Worker, Wrangler)
+- 토렌트 엔진: `org.libtorrent4j:libtorrent4j:2.1.0-38` + `libtorrent4j-android-arm64`·`libtorrent4j-android-arm` (MIT/BSD, `abiFilters = arm64-v8a, armeabi-v7a`, `.so` 무압축·16KB 정렬 저장)
 - APK: `main` 푸시·PR에서 GitHub Actions(`.github/workflows/ci.yml`)가 단위 테스트·`assembleDebug`·Worker 검사를 돌리고 APK를 아티팩트(`kkabi-remote-web-v{versionName}`)로 올립니다. 고정 서명 키를 Secrets(`KEYSTORE_BASE64`·`KEYSTORE_PASSWORD`·`KEY_ALIAS`·`KEY_PASSWORD`)에 넣으면 release APK도 그 키로 서명해 SHA-256과 함께 올립니다(없으면 debug 서명으로 폴백)
 
 ## 역할 분담

@@ -121,6 +121,8 @@ data class TorrentSnapshot(
     val freeSpaceBytes: Long = 0L,
     val storageLimitBytes: Long = TorrentLimits.TOTAL_LIMIT_BYTES,
     val tasks: List<TorrentTask> = emptyList(),
+    /** 저장 위치 종류 — `external`(앱 전용 외부 저장소) 또는 `internal`(외부 저장소 없음 폴백). */
+    val storage: String = "external",
 ) {
     /** `torrent_status` 결과 JSON. 목록은 최대 [TorrentLimits.MAX_TASKS]개, 민감 정보 없음. */
     fun toStatusMap(): Map<String, Any?> = linkedMapOf(
@@ -136,6 +138,7 @@ data class TorrentSnapshot(
         "wifiConnected" to wifiConnected,
         "freeSpaceBytes" to freeSpaceBytes.coerceAtLeast(0L),
         "storageLimitBytes" to storageLimitBytes.coerceAtLeast(0L),
+        "storage" to storage,
         "tasks" to tasks.take(TorrentLimits.MAX_TASKS).map { it.toSafeMap() },
     )
 
