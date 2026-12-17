@@ -258,6 +258,111 @@ test("JSON이 아니거나 본문이 비면 400", async () => {
   assert.equal((await call(env, { method: "POST", path: "/cmd", rawBody: "" })).status, 400);
 });
 
+// ---- v0.4.0 명령 — type·scroll·전원 제어 --------------------------------
+
+test("type 명령은 selector와 text를 받아 큐에 들어간다", async () => {
+  const { env, cmdq } = makeEnv();
+  const response = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: {
+      id: "t1",
+      cmd: "type",
+      args: { selector: "#email", text: "me@example.com\"\\\n줄", submit: true },
+    },
+  });
+  assert.equal(response.status, 202);
+  const queued = queueOf(cmdq) as { id: string; cmd: string; args: { text: string } }[];
+  assert.equal(queued[0].cmd, "type");
+  assert.equal(queued[0].args.text, "me@example.com\"\\\n줄", "원문 그대로 저장된다(이스케이프는 JSON 계층 몫)");
+});
+
+test("type 인자를 검사한다 — selector·text 필수, 상한 초과 거부", async () => {
+  const { env } = makeEnv();
+  const noSelector = await call(env, { method: "POST", path: "/cmd", body: { cmd: "type", args: { text: "a" } } });
+  assert.equal(noSelector.status, 400);
+  assert.match((await jsonOf<{ error: string }>(noSelector)).error, /selector/);
+
+  const noText = await call(env, { method: "POST", path: "/cmd", body: { cmd: "type", args: { selector: "#a" } } });
+  assert.equal(noText.status, 400);
+  assert.match((await jsonOf<{ error: string }>(noText)).error, /text/);
+
+  const tooLong = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: { cmd: "type", args: { selector: "#a", text: "x".repeat(10_001) } },
+  });
+  assert.equal(tooLong.status, 400);
+
+  const badSubmit = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: { cmd: "type", args: { selector: "#a", text: "a", submit: "yes" } },
+  });
+  assert.equal(badSubmit.status, 400);
+
+  // 빈 문자열은 지우기(clear) 요청으로 허용한다.
+  const clear = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: { cmd: "type", args: { selector: "#a", text: "" } },
+  });
+  assert.equal(clear.status, 202);
+});
+
+test("scroll 명령은 selector 또는 좌표를 받고 음수·거대 좌표는 거부한다", async () => {
+  const { env } = makeEnv();
+  const bySelector = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: { cmd: "scroll", args: { selector: "#agree" } },
+  });
+  assert.equal(bySelector.status, 202);
+
+  const byPoint = await call(env, { method: "POST", path: "/cmd", body: { cmd: "scroll", args: { x: 0, y: 2400 } } });
+  assert.equal(byPoint.status, 202);
+
+  const empty = await call(env, { method: "POST", path: "/cmd", body: { cmd: "scroll", args: {} } });
+  assert.equal(empty.status, 400);
+
+  const negative = await call(env, { method: "POST", path: "/cmd", body: { cmd: "scroll", args: { y: -1 } } });
+  assert.equal(negative.status, 400);
+
+  const huge = await call(env, { method: "POST", path: "/cmd", body: { cmd: "scroll", args: { y: 10_000_000 } } });
+  assert.equal(huge.status, 400);
+
+  const badBehavior = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: { cmd: "scroll", args: { selector: "#a", behavior: "bounce" } },
+  });
+  assert.equal(badBehavior.status, 400);
+});
+
+test("전원·폴링 명령 sleep·wake·standby·resume을 받는다", async () => {
+  const { env, cmdq } = makeEnv();
+  for (const [index, cmd] of ["sleep", "wake", "standby", "resume"].entries()) {
+    const response = await call(env, {
+      method: "POST",
+      path: "/cmd",
+      body: { id: `p${index}`, cmd, args: cmd === "sleep" ? { standby: true } : {} },
+    });
+    assert.equal(response.status, 202, `${cmd}는 허용되어야 한다`);
+  }
+  assert.deepEqual(
+    (queueOf(cmdq) as { cmd: string }[]).map((item) => item.cmd),
+    ["sleep", "wake", "standby", "resume"],
+  );
+});
+
+test("sleep의 standby는 true/false만 받는다", async () => {
+  const { env } = makeEnv();
+  const ok = await call(env, { method: "POST", path: "/cmd", body: { cmd: "sleep", args: { standby: false } } });
+  assert.equal(ok.status, 202);
+  const bad = await call(env, { method: "POST", path: "/cmd", body: { cmd: "sleep", args: { standby: 1 } } });
+  assert.equal(bad.status, 400);
+});
+
 // ---- GET /next -----------------------------------------------------------
 
 test("대기 명령이 없으면 204", async () => {
@@ -474,6 +579,32 @@ test("큰 본문은 413", async () => {
 });
 
 // ---- 왕복(엔드투엔드) -----------------------------------------------------
+
+test("v0.4.0 전원 명령 왕복 — sleep 결과에 serviceRunning·screenAwake·standby·activityVisible이 실린다", async () => {
+  const { env } = makeEnv();
+  await call(env, { method: "POST", path: "/cmd", body: { id: "sleep1", cmd: "sleep", args: { standby: true } } });
+
+  const next = await jsonOf<{ command: { id: string; cmd: string; args: { standby: boolean } } }>(
+    await call(env, { path: "/next" }),
+  );
+  assert.equal(next.command.id, "sleep1");
+  assert.equal(next.command.cmd, "sleep");
+  assert.equal(next.command.args.standby, true);
+
+  const data = { serviceRunning: true, screenAwake: false, standby: true, activityVisible: false };
+  const saved = await call(env, {
+    method: "POST",
+    path: "/result",
+    body: { id: "sleep1", cmd: "sleep", ok: true, data },
+  });
+  assert.equal(saved.status, 201);
+
+  const read = await jsonOf<{ cmd: string; ok: boolean; data: typeof data }>(
+    await call(env, { path: "/result/sleep1" }),
+  );
+  assert.equal(read.cmd, "sleep");
+  assert.deepEqual(read.data, data);
+});
 
 test("cmd → next → result → result/:id 왕복", async () => {
   const { env, cmdq, results } = makeEnv();

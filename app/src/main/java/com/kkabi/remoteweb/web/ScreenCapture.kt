@@ -126,9 +126,9 @@ object ScreenCapture {
         return runCatching { Bitmap.createScaledBitmap(bitmap, width, height, true) }.getOrNull()
     }
 
-    /** View가 붙어 있지 않아도 크기를 갖게 한다(WebView 렌더링 요구사항). */
+    /** View가 붙어 있지 않거나(오프스크린) 크기가 0이면 렌더링에 필요한 크기를 갖게 한다. */
     fun ensureMeasured(view: View, width: Int = 1080, height: Int = 1920) {
-        if (view.parent == null && (view.width == 0 || view.height == 0)) {
+        if (view.width == 0 || view.height == 0) {
             view.measure(
                 View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),

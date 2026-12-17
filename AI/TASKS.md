@@ -24,7 +24,7 @@
 
 ### 완료 정의 (Definition of Done)
 
-- [x] `./gradlew assembleDebug` 성공, 단위 테스트 통과 (2026-12-16: ③ 단계에서 앱 111개 + Worker 21개 / 2026-12-17: ④ 단계에서 앱 139개)
+- [x] `./gradlew assembleDebug` 성공, 단위 테스트 통과 (2026-12-16: ③ 단계에서 앱 111개 + Worker 21개 / 2026-12-17: ④ 단계에서 앱 139개, ⑤ 단계에서 앱 184개 + Worker 34개)
 - [x] 위험 권한 0건 (`AndroidManifest.xml` 확인 — ③ 단계에서 `FOREGROUND_SERVICE_MEDIA_PLAYBACK` 1개만 추가, 위험 권한 아님)
 - [x] 토큰·키 하드코딩 0건
 - [ ] RAM 누수 점검 결과 기록(전/후 `Pss Total`, 10회 open/close) — 실기기 필요
@@ -92,6 +92,22 @@
 
 **DoD**: 재생 중 화면이 자동으로 꺼지지 않고, 중지·앱 이탈 시 절전·밝기가 원래대로 돌아오며, 폴링 상태가 화면·알림에서 보인다.
 
+### ⑤ 백그라운드 유지 · 원격 전원 제어 · 웹 자동화 보강 (PR #6 · `0.4.0`)
+
+- [x] ① 백그라운드 실행 유지: WebView는 서비스 소유 호스트(`RemoteWebContainer.park()`, applicationContext 기반)가 보관. 화면이 사라지면 파기 대신 옮기기만 하고 `onPause()`·`pauseTimers()`를 부르지 않는다(`onResume()`·`resumeTimers()`). `destroy()`는 서비스 `cleanup`/`onDestroy` 한 곳뿐
+- [x] `PARTIAL_WAKE_LOCK`은 `acquire(10분)`으로 타임아웃을 걸고 tick에서 놓쳤으면 다시 잡으며 `cleanup`에서 `release()`
+- [x] ② `sleep`·`wake`·`standby`·`resume` 명령(Worker + 앱 `DeviceControl`) — `sleep`은 꺼짐 방지 OFF·밝기 `BRIGHTNESS_OVERRIDE_NONE` 원복 + (기본) 저전력 대기. **서비스를 끄지 않아 `wake`를 받는다**; 완전 정지는 알림 `중지`뿐
+- [x] 폴링 주기 동적 전환: `RemoteMode`(활성 3초 / 대기 30초) + `RemotePollSettings.intervalMillis` + `RelayPoller.poke()` (폴러 재생성 없음), 모드는 `RemoteModeStore`에 저장
+- [x] `state` 응답에 `serviceRunning`·`screenAwake`·`standby`·`activityVisible`(+`mode`, `pollIntervalMillis`) 포함
+- [x] ③ `type`(CSS selector·text·`input`/`change` 이벤트, native value setter, 선택 Enter·form submit) · `scroll`(selector 또는 x/y) 명령 + 단위 테스트
+- [x] 입력값은 결과로 되돌리지 않고 길이만 반환(비밀번호 칸 보호). 글자는 `JSONObject.quote` 규칙 이스캐프
+- [x] `CookieManager.flush()`를 페이지 로드·클릭·입력 뒤에 수행(값 미독취·미기록) · 팝업(`window.open`/`target=_blank`)은 https만 현재 창에서 열기(`PopupPolicy`)
+- [x] ④ 버전 `versionCode 4`·`versionName "0.4.0"`, 위험 권한 0건(권한 7종 그대로)
+- [x] 알림 본문에서 URL 제거 — 재생·모드·폴링 요약만(토큰·페이지 내용 없음)
+- [ ] 실기기 확인(까비 검수): 앱을 뒤로 보내거나 화면을 꾸어도 재생·폴링 지속, `sleep` 뒤 자동 슬립·`wake` 복귀, `type`·`scroll`으로 출석체크·로그인 유지, 10회 open/close `dumpsys meminfo`
+
+**DoD**: 앱이 백그라운드·화면 꺼짐에서도 재생과 폴링을 유지하고, 외부에서 `sleep`/`wake`/`standby`/`resume`으로 상태를 바꾸며 `state`로 확인할 수 있고, `type`·`scroll`·쿠키 플러시로 로그인·응모 폼을 매끄럽게 처리한다. 위험 권한 0건.
+
 ## 3. 진행 기록
 
 | 날짜 | 내용 | 상태 |
@@ -100,7 +116,8 @@
 | 2026-12-16 | ① Android 골격 + 릴레이 설정 구조 구현(`feat/android-skeleton`) — 로컬 테스트 52개·`assembleDebug` 통과, 실기기 누수 점검 대기 | PR #1 병합 |
 | 2026-12-16 | ② Worker 릴레이·명령 API + 앱 폴링 클라이언트·명령 5종(`feat/worker-relay-and-commands`) — Worker 테스트 21개·앱 테스트 103개·`assembleDebug` 통과 | PR #2 병합 |
 | 2026-12-16 | ③ CI(`ci.yml`)·고정 서명(`0.2.0`/versionCode 2)·동적 `mediaPlayback` FGS 전환(`feat/ci-and-mediaplayback-fgs`) — 앱 테스트 111개·Worker 21개·`assembleDebug`/`assembleRelease` 통과 | PR #3 검수 대기 |
-| 2026-12-17 | ④ 화면 꺼짐 방지(`FLAG_KEEP_SCREEN_ON`)·최저 밝기 토글·폴링 상태 상세(`0.3.0`/versionCode 3, `feat/keep-screen-on-v030`) — 앱 테스트 139개·`assembleDebug` 통과 | PR #5 검수 대기 |
+| 2026-12-17 | ④ 화면 꺼짐 방지(`FLAG_KEEP_SCREEN_ON`)·최저 밝기 토글·폴링 상태 상세(`0.3.0`/versionCode 3, `feat/keep-screen-on-v030`) — 앱 테스트 139개·`assembleDebug` 통과 | PR #5 병합 |
+| 2026-12-17 | ⑤ 백그라운드 유지·원격 전원 제어(`sleep`/`wake`/`standby`/`resume`)·`type`/`scroll`·쿠키 플러시·팝업 현재 창 처리(`0.4.0`/versionCode 4, `feat/v0.4.0-server-background-mode`) — 앱 테스트 184개·Worker 34개·`assembleDebug`·`lintDebug` 통과 | PR #6 검수 대기 |
 
 ## 4. 참고
 

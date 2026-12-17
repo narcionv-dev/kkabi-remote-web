@@ -19,13 +19,17 @@ interface CommandRunner {
 }
 
 /**
- * 명령 5종 실행기.
+ * 명령 실행기.
  *
  * WebView API는 전부 메인 스레드에서만 만질 수 있으므로 [run]은 곧바로 메인 핸들러로 넘긴다.
  * 결과 콜백은 메인 스레드에서 한 번만 불린다(중복·늦은 콜백은 [OnceCallback]이 막는다).
+ *
+ * 전원·폴링 제어(`sleep`·`wake`·`standby`·`resume`)는 WebView가 아니라 [DeviceControl]로 넘긴다.
+ * 쿠키는 `CookieManager.flush()`로 디스크에만 쓰고, 값은 응답·로그에 담지 않는다.
  */
 class WebCommandRunner(
     private val context: Context,
+    private val control: DeviceControl? = null,
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
 ) : CommandRunner {
 
@@ -49,10 +53,34 @@ class WebCommandRunner(
         when (command.cmd) {
             CommandName.OPEN -> open(command, once)
             CommandName.CLICK -> click(command, once)
+            CommandName.TYPE -> type(command, once)
+            CommandName.SCROLL -> scroll(command, once)
             CommandName.EVAL -> eval(command, once)
             CommandName.STATE -> state(once)
             CommandName.SCREENSHOT -> screenshot(once)
+            CommandName.SLEEP,
+            CommandName.WAKE,
+            CommandName.STANDBY,
+            CommandName.RESUME,
+            -> power(command, once)
         }
+    }
+
+    // ---- 전원·폴링 제어 -------------------------------------------------------
+
+    private fun power(command: RelayCommand, once: OnceCallback) {
+        val device = control ?: run {
+            once.fail("서비스가 실행 중이 아닙니다")
+            return
+        }
+        val data = when (command.cmd) {
+            CommandName.SLEEP -> device.sleep(command.standby)
+            CommandName.WAKE -> device.wake()
+            CommandName.STANDBY -> device.standby()
+            CommandName.RESUME -> device.resume()
+            else -> null
+        }
+        if (data == null) once.fail("전원 명령을 처리하지 못했습니다") else once.succeed(data)
     }
 
     // ---- open --------------------------------------------------------------
@@ -122,6 +150,8 @@ class WebCommandRunner(
                 return@evaluateJavascript
             }
             if (parsed["ok"] == true) {
+                // 로그인·출석체크 뒤 세션이 유지되도록 쿠키를 디스크에 기록한다(값은 어디에도 남기지 않는다).
+                RemoteWebContainer.flushCookies()
                 once.succeed(
                     mapOf(
                         "tag" to parsed["tag"],
@@ -153,6 +183,75 @@ class WebCommandRunner(
         once.succeed(mapOf("x" to x, "y" to y, "clicked" to true))
     }
 
+    // ---- type --------------------------------------------------------------
+
+    private fun type(command: RelayCommand, once: OnceCallback) {
+        val selector = command.selector
+        val text = command.text
+        if (selector == null || text == null) {
+            once.fail("type에는 selector와 text가 필요합니다")
+            return
+        }
+        val view = RemoteWebContainer.obtain()
+        ScreenCapture.ensureMeasured(view)
+        val script = WebScripts.typeScript(selector, text, command.clearFirst, command.submit)
+        val cancel = withTimeout(EVAL_TIMEOUT_MILLIS, once) { "글자 입력 시간 초과" }
+        view.evaluateJavascript(script) { raw ->
+            cancel()
+            RemoteWebContainer.flushCookies()
+            val parsed = StateProbe.parse(raw)
+            if (parsed == null) {
+                once.fail("입력 결과를 읽지 못했습니다")
+                return@evaluateJavascript
+            }
+            if (parsed["ok"] == true) {
+                once.succeed(
+                    mapOf(
+                        "tag" to parsed["tag"],
+                        // 넣은 글자 자체는 돌려주지 않는다(비밀번호 칸 보호). 길이만.
+                        "length" to parsed["length"],
+                        "submitted" to (parsed["submitted"] == true),
+                    ),
+                )
+            } else {
+                once.fail(parsed["reason"]?.toString()?.takeIf { it.isNotBlank() } ?: "글자를 넣지 못했습니다")
+            }
+        }
+    }
+
+    // ---- scroll -------------------------------------------------------------
+
+    private fun scroll(command: RelayCommand, once: OnceCallback) {
+        val selector = command.selector
+        if (selector == null && !command.hasPoint) {
+            once.fail("scroll에는 selector 또는 x·y가 필요합니다")
+            return
+        }
+        val view = RemoteWebContainer.obtain()
+        ScreenCapture.ensureMeasured(view)
+        val script = WebScripts.scrollScript(selector, command.x, command.y, command.scrollBehavior)
+        val cancel = withTimeout(EVAL_TIMEOUT_MILLIS, once) { "스크롤 시간 초과" }
+        view.evaluateJavascript(script) { raw ->
+            cancel()
+            val parsed = StateProbe.parse(raw)
+            if (parsed == null) {
+                once.fail("스크롤 결과를 읽지 못했습니다")
+                return@evaluateJavascript
+            }
+            if (parsed["ok"] == true) {
+                once.succeed(
+                    mapOf(
+                        "x" to parsed["x"],
+                        "y" to parsed["y"],
+                        "height" to parsed["height"],
+                    ),
+                )
+            } else {
+                once.fail(parsed["reason"]?.toString()?.takeIf { it.isNotBlank() } ?: "스크롤하지 못했습니다")
+            }
+        }
+    }
+
     // ---- eval --------------------------------------------------------------
 
     private fun eval(command: RelayCommand, once: OnceCallback) {
@@ -173,28 +272,12 @@ class WebCommandRunner(
 
     private fun state(once: OnceCallback) {
         val view = RemoteWebContainer.obtain()
+        val device = control?.status() ?: DeviceControl.idleStatus()
         val cancel = withTimeout(EVAL_TIMEOUT_MILLIS, once) { "상태 확인 시간 초과" }
         view.evaluateJavascript(StateProbe.SCRIPT) { raw ->
             cancel()
             val data = StateProbe.parse(raw)
-            if (data == null) {
-                once.succeed(
-                    mapOf(
-                        "url" to (view.url ?: ""),
-                        "title" to (view.title ?: ""),
-                        "video" to null,
-                    ),
-                )
-            } else {
-                once.succeed(
-                    mapOf(
-                        "url" to (data["url"] ?: view.url ?: ""),
-                        "title" to (data["title"] ?: view.title ?: ""),
-                        "readyState" to data["readyState"],
-                        "video" to data["video"],
-                    ),
-                )
-            }
+            once.succeed(StateProbe.merge(data, view.url ?: "", view.title ?: "", device))
         }
     }
 

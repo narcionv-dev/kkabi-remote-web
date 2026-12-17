@@ -2,9 +2,12 @@ package com.kkabi.remoteweb.web
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
+import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.webkit.CookieManager
@@ -14,12 +17,15 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.annotation.MainThread
 import com.kkabi.remoteweb.state.RemoteWebState
 import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.state.UrlValidator
 import com.kkabi.remoteweb.state.UserAgentMode
 import com.kkabi.remoteweb.state.UserAgents
+import com.kkabi.remoteweb.state.WebHostAction
+import com.kkabi.remoteweb.state.WebHostPlan
 import java.lang.ref.WeakReference
 
 /** 페이지 로딩 결과. 명령 실행기가 `open` 결과로 그대로 돌려준다. */
@@ -41,6 +47,17 @@ data class PageLoadEvent(
  * 보안 기본값: 파일·콘텐츠 접근 차단, 혼합 콘텐츠 차단, `addJavascriptInterface` 미사용.
  * 페이지 조작은 중계 명령 실행기가 `evaluateJavascript`로만 수행한다.
  *
+ * ## 백그라운드 유지(v0.4.0)
+ * 화면이 사라지면 [park]로 **서비스가 소유한 오프스크린 호스트**에 잠시 옮겨 둔다. WebView를
+ * `onPause()`·`pauseTimers()`로 멈추지 않고 `onResume()`·`resumeTimers()`만 부르므로, 앱이 뒤로
+ * 가거나 화면이 꺼져도 JS 타이머·네트워크·영상 재생이 이어진다. **`destroy()`는 서비스가 끝날 때
+ * 한 번**뿐이다(Activity 생명주기와 무관).
+ *
+ * ## 팝업·새 창
+ * 사람이 없어 팝업을 닫아 줄 수 없으므로 `onCreateWindow`를 가로채 [PopupPolicy]가 https로
+ * 확인한 주소를 **현재 창에서** 연다(보이지 않는 sink WebView 하나만 재사용하고, 서비스 종료 시
+ * 함께 파기한다).
+ *
  * 주소는 **[loadUrl] 안에서 다시 검증**한다. 서비스·명령 실행기·화면 어디서 들어오든
  * http·file·javascript 같은 스킴이 WebView까지 닿지 않게 한 곳에서 막는다.
  */
@@ -51,6 +68,13 @@ object RemoteWebContainer {
     private var webView: WebView? = null
     private var hostRef: WeakReference<ViewGroup>? = null
     private var windowRef: WeakReference<Window>? = null
+
+    /** 화면이 없을 때 WebView를 담아 두는 서비스 소유 호스트(Activity 참조 없음). */
+    private var parkHost: FrameLayout? = null
+
+    /** 팝업 요청을 받아 현재 창으로 옮기는 보이지 않는 WebView(필요할 때 1개만). */
+    private var popupSink: WebView? = null
+
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
@@ -76,6 +100,22 @@ object RemoteWebContainer {
 
     fun peek(): WebView? = webView
 
+    /** 지금 화면(Activity) 자리에 붙어 있는가. 화면이 상태를 그릴 때 불필요한 재부착을 피하는 데 쓴다. */
+    @MainThread
+    fun isOnScreen(): Boolean {
+        val view = webView ?: return false
+        val screen = hostRef?.get() ?: return false
+        return view.parent === screen
+    }
+
+    /** 서비스 소유 오프스크린 호스트에 붙어 있는가. */
+    @MainThread
+    fun isParked(): Boolean {
+        val view = webView ?: return false
+        val host = parkHost ?: return false
+        return view.parent === host
+    }
+
     /** 화면에 붙어 있을 때의 Window. `screenshot`이 PixelCopy를 쓸 수 있는지 판단하는 데 쓴다. */
     fun peekWindow(): Window? = windowRef?.get()
 
@@ -92,7 +132,9 @@ object RemoteWebContainer {
             domStorageEnabled = true
             // VOD 자동재생: 사용자 제스처 없이도 재생되게 한다.
             mediaPlaybackRequiresUserGesture = false
-            javaScriptCanOpenWindowsAutomatically = false
+            // 새 창·팝업은 onCreateWindow에서 받아 현재 창으로 옮긴다(아래 WebChromeClient).
+            javaScriptCanOpenWindowsAutomatically = true
+            setSupportMultipleWindows(true)
             allowFileAccess = false
             allowContentAccess = false
             setSupportZoom(true)
@@ -107,6 +149,8 @@ object RemoteWebContainer {
 
         created.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
+                // 로그인 세션이 다음 실행에도 남도록 쿠키를 디스크에 기록한다(값은 읽지 않는다).
+                flushCookies()
                 RemoteWebState.store.update {
                     it.copy(url = url, title = view.title.orEmpty(), lastCommand = "페이지 열림")
                 }
@@ -124,6 +168,26 @@ object RemoteWebContainer {
             override fun onReceivedTitle(view: WebView?, title: String?) {
                 RemoteWebState.store.update { it.copy(title = title.orEmpty()) }
             }
+
+            /**
+             * `window.open`·`target="_blank"` 등 새 창 요청. 팝업을 사람이 다룰 수 없으므로
+             * https로 확인한 주소를 **현재 창에서** 연다. 확인되지 않는 주소는 버린다.
+             */
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message,
+            ): Boolean {
+                val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+                transport.webView = popupSink()
+                resultMsg.sendToTarget()
+                return true
+            }
+
+            override fun onCloseWindow(window: WebView?) {
+                // 팝업은 현재 창으로 옮겼으므로 닫을 창이 없다(재사용할 sink는 그대로 둔다).
+            }
         }
 
         // 로그인 1회 유지: 쿠키 허용 + 서드파티 쿠키 허용.
@@ -133,13 +197,59 @@ object RemoteWebContainer {
         }
 
         webView = created
+        resumeWebView(created)
         return created
     }
 
-    /** 화면 프리뷰 자리에 붙인다. 이미 붙어 있으면 아무 것도 하지 않는다(파괴 금지). */
+    /**
+     * 새 창 요청을 받아 두는 보이지 않는 WebView. 실제로는 `onPageStarted`에서 주소만 꺼내
+     * [loadUrl]로 현재 창에 싣고 자기 자신은 `about:blank`로 되돌린다(JS·저장소는 끔).
+     * 서비스 종료 시 [destroy]에서 함께 파기한다.
+     */
+    @MainThread
+    private fun popupSink(): WebView {
+        popupSink?.let { return it }
+        val context = appContext ?: error("RemoteWebContainer.install()을 먼저 호출해야 합니다")
+        val sink = WebView(context)
+        sink.settings.apply {
+            javaScriptEnabled = false
+            domStorageEnabled = false
+            allowFileAccess = false
+            allowContentAccess = false
+            blockNetworkImage = true
+            cacheMode = WebSettings.LOAD_NO_CACHE
+        }
+        sink.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                openPopupInCurrentView(url)
+                runCatching {
+                    view.stopLoading()
+                    view.loadUrl("about:blank")
+                }
+            }
+
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                openPopupInCurrentView(request.url?.toString())
+                return true
+            }
+        }
+        popupSink = sink
+        return sink
+    }
+
+    private fun openPopupInCurrentView(raw: String?) {
+        val target = PopupPolicy.target(raw) ?: return
+        mainHandler.post { loadUrl(target) }
+    }
+
+    /**
+     * 화면 프리뷰 자리에 붙인다. 이미 붙어 있으면 아무 것도 하지 않는다(파괴 금지).
+     * **WebView를 새로 만들지 않는다** — 서비스가 시작할 때만 생기고, 화면은 있는 것을 붙일 뿐이다
+     * (서비스가 멈춘 뒤 화면이 빈 WebView를 새로 만들어 메모리에 남기는 일을 막는다).
+     */
     @MainThread
     fun attachTo(host: ViewGroup) {
-        val view = obtain()
+        val view = webView ?: return
         val currentParent = view.parent as? ViewGroup
         if (currentParent === host) return
         currentParent?.removeView(view)
@@ -155,6 +265,75 @@ object RemoteWebContainer {
         windowRef = runCatching {
             (host.context as? android.app.Activity)?.window?.let { WeakReference(it) }
         }.getOrNull()
+        resumeWebView(view)
+    }
+
+    /**
+     * 서비스가 WebView를 얻은 직후 불러 **먼저 서비스 오프스크린 호스트에 자리를 잡게** 한다.
+     *
+     * [WebHostPlan.onServiceObtain] 판단을 따르므로 **화면에 이미 붙어 있는 WebView는 떼어내지 않고**,
+     * 이미 오프스크린 호스트에 있으면 아무 것도 하지 않는다(idempotent). 그래서 앱을 보는 중에
+     * 서비스를 다시 시작하거나 주소를 열어도 화면이 깜빡이거나 입력 포커스를 잃지 않는다.
+     */
+    @MainThread
+    fun parkUnlessOnScreen() {
+        val view = webView ?: return
+        when (
+            WebHostPlan.onServiceObtain(
+                alive = true,
+                onScreen = isOnScreen(),
+                onParkHost = isParked(),
+            )
+        ) {
+            WebHostAction.PARK_OFFSCREEN -> park()
+            // 이미 자리가 맞다 — 옮기지 않고 타이머만 깨워 둔다.
+            WebHostAction.LEAVE, WebHostAction.ATTACH_SCREEN -> resumeWebView(view)
+        }
+    }
+
+    /**
+     * 화면에서 떼어 내 **서비스가 소유한 오프스크린 호스트**에 옮긴다. WebView는 파기하지 않고
+     * `onResume()`·`resumeTimers()`로 JS 타이머·네트워크·재생을 계속 돌린다.
+     * 호스트는 applicationContext로 만들어 Activity를 붙잡지 않는다.
+     * 이미 그 호스트에 있으면 아무 것도 하지 않는다(idempotent).
+     */
+    @MainThread
+    fun park() {
+        val view = webView ?: return
+        val context = appContext ?: return
+        val host = parkHost ?: FrameLayout(context).also { parkHost = it }
+        if (view.parent === host) {
+            resumeWebView(view)
+            return
+        }
+        (view.parent as? ViewGroup)?.removeView(view)
+        host.removeAllViews()
+        host.addView(
+            view,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        view.visibility = View.VISIBLE
+        hostRef?.clear()
+        hostRef = null
+        windowRef?.clear()
+        windowRef = null
+        resumeWebView(view)
+    }
+
+    /** WebView 타이머를 깨운다. `onPause()`·`pauseTimers()`는 어디에서도 부르지 않는다. */
+    private fun resumeWebView(view: WebView) {
+        runCatching {
+            view.onResume()
+            view.resumeTimers()
+        }
+    }
+
+    /** 쿠키를 디스크에 기록한다(로그인 유지). 쿠키 값은 읽지도, 남기지도 않는다. */
+    fun flushCookies() {
+        runCatching { CookieManager.getInstance().flush() }
     }
 
     /** 화면에서만 떼어 낸다. WebView와 재생 상태는 그대로 둔다. */
@@ -240,10 +419,25 @@ object RemoteWebContainer {
             waiter.callback(PageLoadEvent(url = "", title = "", ok = false, error = "WebView가 종료되었습니다"))
         }
 
+        popupSink?.let { sink ->
+            popupSink = null
+            runCatching {
+                sink.stopLoading()
+                sink.loadUrl("about:blank")
+                sink.clearHistory()
+                sink.removeAllViews()
+                sink.destroy()
+            }
+        }
+        parkHost?.let { host ->
+            parkHost = null
+            runCatching { host.removeAllViews() }
+        }
+
         val view = webView ?: return
         detach()
         webView = null
-        runCatching { CookieManager.getInstance().flush() }
+        flushCookies()
         runCatching {
             view.stopLoading()
             view.loadUrl("about:blank")

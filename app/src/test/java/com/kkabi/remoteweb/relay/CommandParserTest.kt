@@ -105,4 +105,90 @@ class CommandParserTest {
         assertFalse(CommandParser.isValidId("a".repeat(65)))
         assertTrue(CommandParser.isValidId("a".repeat(64)))
     }
+
+    @Test
+    fun `v0_4_0 명령 type·scroll·전원 제어를 읽는다`() {
+        val cases = mapOf(
+            "type" to """{"command":{"id":"t","cmd":"type","args":{"selector":"#email","text":"a@b.c","submit":true}}}""",
+            "scroll-selector" to """{"command":{"id":"s1","cmd":"scroll","args":{"selector":"#agree"}}}""",
+            "scroll-point" to """{"command":{"id":"s2","cmd":"scroll","args":{"x":0,"y":2400}}}""",
+            "sleep" to """{"command":{"id":"p1","cmd":"sleep","args":{"standby":true}}}""",
+            "wake" to """{"command":{"id":"p2","cmd":"wake","args":{}}}""",
+            "standby" to """{"command":{"id":"p3","cmd":"standby"}}""",
+            "resume" to """{"command":{"id":"p4","cmd":"resume"}}""",
+        )
+        for ((name, body) in cases) {
+            assertTrue("$name → $body", CommandParser.parseEnvelope(body) is CommandParse.Ok)
+        }
+
+        val type = CommandParser.parseEnvelope(cases.getValue("type")) as CommandParse.Ok
+        assertEquals(CommandName.TYPE, type.command.cmd)
+        assertEquals("#email", type.command.selector)
+        assertEquals("a@b.c", type.command.text)
+        assertTrue(type.command.submit)
+        assertTrue(type.command.clearFirst)
+
+        val scroll = CommandParser.parseEnvelope(cases.getValue("scroll-point")) as CommandParse.Ok
+        assertEquals(0, scroll.command.x)
+        assertEquals(2400, scroll.command.y)
+
+        val sleep = CommandParser.parseEnvelope(cases.getValue("sleep")) as CommandParse.Ok
+        assertTrue(sleep.command.standby)
+        assertTrue(sleep.command.cmd.isDeviceCommand)
+    }
+
+    @Test
+    fun `sleep의 standby는 기본 true이고 false도 받는다`() {
+        val default = CommandParser.parseEnvelope("""{"command":{"id":"x","cmd":"sleep"}}""") as CommandParse.Ok
+        assertTrue(default.command.standby)
+
+        val off = CommandParser.parseEnvelope(
+            """{"command":{"id":"x","cmd":"sleep","args":{"standby":false}}}""",
+        ) as CommandParse.Ok
+        assertFalse(off.command.standby)
+    }
+
+    @Test
+    fun `type은 selector와 text가 모두 필요하다`() {
+        fun reasonOf(body: String): String = (CommandParser.parseEnvelope(body) as CommandParse.Bad).reason
+
+        assertTrue(
+            reasonOf("""{"command":{"id":"x","cmd":"type","args":{"text":"a"}}}""").contains("selector"),
+        )
+        assertTrue(
+            reasonOf("""{"command":{"id":"x","cmd":"type","args":{"selector":"#a"}}}""").contains("text"),
+        )
+        val tooLongBody = "{\"command\":{\"id\":\"x\",\"cmd\":\"type\",\"args\":{\"selector\":\"#a\",\"text\":\"" +
+            "x".repeat(10_001) + "\"}}}"
+        val tooLong = reasonOf(tooLongBody)
+        assertTrue(tooLong.contains("10000") || tooLong.contains("10,000"))
+
+        // 빈 문자열은 칸을 비우는 유효한 요청이다.
+        val empty = CommandParser.parseEnvelope(
+            """{"command":{"id":"x","cmd":"type","args":{"selector":"#a","text":""}}}""",
+        )
+        assertTrue(empty is CommandParse.Ok)
+        assertEquals("", (empty as CommandParse.Ok).command.text)
+    }
+
+    @Test
+    fun `scroll은 selector나 좌표가 필요하고 음수는 거부한다`() {
+        assertTrue(
+            CommandParser.parseEnvelope("""{"command":{"id":"x","cmd":"scroll","args":{}}}""") is CommandParse.Bad,
+        )
+        assertTrue(
+            CommandParser.parseEnvelope(
+                """{"command":{"id":"x","cmd":"scroll","args":{"y":-5}}}""",
+            ) is CommandParse.Bad,
+        )
+    }
+
+    @Test
+    fun `새 명령에도 한글 이름표가 있다`() {
+        for (name in CommandName.entries) {
+            assertTrue("${name.wire} 이름표", name.label.isNotBlank())
+        }
+        assertTrue(CommandName.SLEEP.isDeviceCommand)
+        assertFalse(CommandName.TYPE.isDeviceCommand)
+    }
 }

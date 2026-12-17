@@ -6,9 +6,32 @@
  * 잘못된 요청은 저장하지 않고 400으로 돌려 이유를 알려 준다.
  */
 
-export const ALLOWED_COMMANDS = ["open", "click", "eval", "state", "screenshot"] as const;
+export const ALLOWED_COMMANDS = [
+  "open",
+  "click",
+  "type",
+  "scroll",
+  "eval",
+  "state",
+  "screenshot",
+  "sleep",
+  "wake",
+  "standby",
+  "resume",
+] as const;
 
 export type CommandName = (typeof ALLOWED_COMMANDS)[number];
+
+/** 웹 조작 명령. 브라우저 안에서만 동작한다. */
+export const WEB_COMMANDS: readonly CommandName[] = ["open", "click", "type", "scroll", "eval", "screenshot"];
+
+/**
+ * 전원·폴링 제어 명령(v0.4.0).
+ *
+ * `sleep`은 서비스를 끄지 않는다 — 화면 꺼짐 방지만 놓고 저빈도(30초) 폴링으로 들어가
+ * 외부에서 `wake`를 계속 받을 수 있다. 완전 정지는 알림의 "중지"(ACTION_STOP)뿐이다.
+ */
+export const POWER_COMMANDS: readonly CommandName[] = ["sleep", "wake", "standby", "resume"];
 
 /** 명령 id는 앱의 중복 실행 방지 키로도 쓰이므로 문자 집합을 좁혀 둔다. */
 export const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -70,6 +93,21 @@ export function parseCommandInput(body: unknown, now: number): Parsed<RelayComma
 }
 
 /** 명령별 필수 인자. 앱도 같은 규칙으로 한 번 더 확인한다. */
+/** `type`으로 넣을 수 있는 글자 수 상한. 폼 한 칸을 넘는 값은 거부한다. */
+export const MAX_TYPE_TEXT_LENGTH = 10_000;
+/** 스크롤 좌표 상한(px). 오타로 만든 거대한 값이 WebView를 붙잡지 않게 한다. */
+export const MAX_SCROLL_COORDINATE = 1_000_000;
+const SCROLL_BEHAVIORS = ["instant", "smooth", "auto"] as const;
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isCoordinate(value: unknown): boolean {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= MAX_SCROLL_COORDINATE;
+}
+
+/** 명령별 필수 인자. 앱도 같은 규칙으로 한 번 더 확인한다. */
 export function validateArgs(cmd: CommandName, args: Record<string, unknown>): string | null {
   switch (cmd) {
     case "open": {
@@ -80,10 +118,38 @@ export function validateArgs(cmd: CommandName, args: Record<string, unknown>): s
     }
     case "click": {
       const selector = args.selector;
-      const hasSelector = typeof selector === "string" && selector.trim().length > 0;
+      const hasSelector = isNonEmptyString(selector);
       const hasPoint = typeof args.x === "number" && typeof args.y === "number";
       if (!hasSelector && !hasPoint) return "click에는 selector 또는 x·y 좌표가 필요합니다";
       if (hasSelector && typeof selector === "string" && selector.length > 2_000) return "selector가 너무 깁니다";
+      return null;
+    }
+    case "type": {
+      const selector = args.selector;
+      if (!isNonEmptyString(selector)) return "type에는 selector 문자열이 필요합니다";
+      if (typeof selector === "string" && selector.length > 2_000) return "selector가 너무 깁니다";
+      if (typeof args.text !== "string") return "type에는 text 문자열이 필요합니다";
+      if ((args.text as string).length > MAX_TYPE_TEXT_LENGTH) {
+        return `type의 text는 ${MAX_TYPE_TEXT_LENGTH}자까지 넣을 수 있습니다`;
+      }
+      if (args.submit !== undefined && typeof args.submit !== "boolean") return "type의 submit은 true/false여야 합니다";
+      if (args.clear !== undefined && typeof args.clear !== "boolean") return "type의 clear는 true/false여야 합니다";
+      return null;
+    }
+    case "scroll": {
+      const hasSelector = isNonEmptyString(args.selector);
+      if (hasSelector && typeof args.selector === "string" && args.selector.length > 2_000) {
+        return "selector가 너무 깁니다";
+      }
+      const hasPoint = args.x !== undefined || args.y !== undefined;
+      if (!hasSelector && !hasPoint) return "scroll에는 selector 또는 x·y 좌표가 필요합니다";
+      if (hasPoint) {
+        if (args.x !== undefined && !isCoordinate(args.x)) return "scroll의 x는 0 이상의 숫자여야 합니다";
+        if (args.y !== undefined && !isCoordinate(args.y)) return "scroll의 y는 0 이상의 숫자여야 합니다";
+      }
+      if (args.behavior !== undefined && !(SCROLL_BEHAVIORS as readonly unknown[]).includes(args.behavior)) {
+        return `scroll의 behavior는 ${SCROLL_BEHAVIORS.join("/")} 중 하나여야 합니다`;
+      }
       return null;
     }
     case "eval": {
@@ -92,8 +158,15 @@ export function validateArgs(cmd: CommandName, args: Record<string, unknown>): s
       if (js.length > 200_000) return "js가 너무 큽니다";
       return null;
     }
+    case "sleep": {
+      if (args.standby !== undefined && typeof args.standby !== "boolean") return "sleep의 standby는 true/false여야 합니다";
+      return null;
+    }
     case "state":
     case "screenshot":
+    case "wake":
+    case "standby":
+    case "resume":
       return null;
     default:
       return "허용되지 않은 명령입니다";

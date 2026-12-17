@@ -113,14 +113,14 @@ class PollReportTextTest {
             poll = PollReport(PollPhase.IDLE, lastPollAtMillis = 1_000L, nextDelayMillis = 3_000L),
         )
         assertEquals(
-            "재생 중 · 01:05 / 10:00 · https://vod.optic.or.kr/play\n폴링 정상 · 최근 00:00:01",
+            "재생 중 · 01:05 / 10:00 · 활성\n폴링 정상 · 최근 00:00:01",
             StatusText.notificationBody(snapshot, utc),
         )
     }
 
     @Test
-    fun `폴링 기록이 없으면 알림 본문은 예전 그대로다`() {
-        assertEquals("재생 정보 없음 · 주소 없음", StatusText.notificationBody(RemoteSnapshot(), utc))
+    fun `폴링 기록이 없으면 알림 본문은 모드만 보여준다`() {
+        assertEquals("재생 정보 없음 · 활성", StatusText.notificationBody(RemoteSnapshot(), utc))
     }
 
     @Test

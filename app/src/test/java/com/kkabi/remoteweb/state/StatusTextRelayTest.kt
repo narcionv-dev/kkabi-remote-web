@@ -1,6 +1,7 @@
 package com.kkabi.remoteweb.state
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class StatusTextRelayTest {
@@ -24,7 +25,7 @@ class StatusTextRelayTest {
     }
 
     @Test
-    fun `알림 본문에는 토큰 자리가 없다`() {
+    fun `알림 본문에는 토큰도 URL도 없다`() {
         val snapshot = RemoteSnapshot(
             phase = ServicePhase.RUNNING,
             url = "https://vod.optic.or.kr/play",
@@ -32,6 +33,8 @@ class StatusTextRelayTest {
             relayConfigured = true,
         )
         val body = StatusText.notificationBody(snapshot)
-        assertEquals("재생 정보 없음 · https://vod.optic.or.kr/play", body)
+        assertEquals("재생 정보 없음 · 활성", body)
+        assertFalse(body.contains("vod.optic.or.kr"))
+        assertFalse(body.contains("relay.example.workers.dev"))
     }
 }

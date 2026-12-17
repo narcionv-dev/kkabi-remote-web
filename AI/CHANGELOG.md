@@ -2,6 +2,85 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-17 · 0.4.0 (versionCode 4) · `feat/v0.4.0-server-background-mode`
+
+**범위**: v0.4.0 (PR #6) — ① 백그라운드 실행 유지 ② 서버처럼 외부에서 켜고 끄기 ③ 웹 자동화 보강 ④ 버전·문서.
+`main` `4c7fef7`에서 분기했고, 까비 검수 필수 4항목(권한·알림 보안 / RAM·수명주기 / `sleep`·`wake`·폴링 / `type`·쿠키·Worker 호환)을 반영했습니다.
+
+### A. 백그라운드 실행 유지 (①)
+
+- `web/RemoteWebContainer`: 화면이 사라지면 `park()`로 WebView를 **서비스가 소유한 오프스크린 호스트**(`applicationContext`으로 만든 `FrameLayout`)에 옮긴다. 파기하지 않고 `onResume()`·`resumeTimers()`만 불러 JS 타이머·네트워크·재생을 이어 간다. `onPause()`·`pauseTimers()`는 코드 어디에서도 부르지 않는다.
+- `MainActivity.onStop`/`onDestroy`: `detach()` 대신 `park()` — 서비스가 재생 중이든 아니든 Activity 생명주기가 WebView를 파기하지 않는다.
+- `RemoteWebContainer.attachTo()`가 **WebView를 새로 만들지 않는다**(서비스만 `obtain()`으로 생성). 서비스가 멈춘 뒤 화면이 빈 WebView를 새로 만들어 남기는 경로를 없앴다.
+- `RemoteService.onDestroy`: `handler.removeCallbacksAndMessages(null)` → 폴러 정지 → 리스너 해제 → **무조건 `cleanup()`**(WebView `destroy()`·WakeLock `release()`·알림 정리). `lifecycle` 판단과 무관하게 한 번 더 정리하는데, 각 정리 함수는 여러 번 불러도 안전하다.
+- `PARTIAL_WAKE_LOCK`은 `acquire(10분)` 타임아웃으로 잡고, 1초 tick에서 놓쳤으면 다시 잡는다. `cleanup`에서 반드시 `release()`.
+
+### B. 외부에서 켜고 끄기 (②)
+
+- `worker/src/commands.ts`: 허용 명령을 5종 → **11종**으로 확장(`type`·`scroll`·`sleep`·`wake`·`standby`·`resume`). `WEB_COMMANDS`/`POWER_COMMANDS` 상수로 구분.
+- `state/RemoteMode.kt`: `ACTIVE`(3초 폴링) / `STANDBY`(30초 폴링) + `standby`·`intervalLabel`. `RemoteModeStore`(SharedPreferences)에 저장해 재시작 뒤에도 유지.
+- `relay/RelayPoller`: `RelayPollSettings.intervalMillis`를 매 주기 읽어 모드 전환을 반영하고, `poke()`로 `sleep`/`wake`/`standby`/`resume` 직후 바로 한 번 확인한다(폴러 재생성 없음). `STANDBY_INTERVAL_MILLIS = 30_000`·`MIN_INTERVAL_MILLIS = 1_000`.
+- `RemoteService`의 `DeviceControl` 구현:
+  - `sleep(standby=true)`: `ScreenAwakeStore` 꺼짐 방지 OFF + 밝기 원복(`BRIGHTNESS_OVERRIDE_NONE` = -1f, 다음 `render`에서 창에 적용) + 저전력 대기. **서비스·폴러·WebView는 그대로** — 30초 폴링으로 `wake`를 받는다.
+  - `wake`: 꺼짐 방지 ON + 활성(3초) 복귀 + WakeLock 재확보.
+  - `standby`/`resume`: 화면 설정은 그대로, 폴링 주기만 전환.
+- `state` 응답(앱 → `POST /result` data)에 `serviceRunning`·`screenAwake`·`standby`·`activityVisible`(+`mode`, `pollIntervalMillis`) 포함(`RemotePowerPlan.statusData` + `StateProbe.merge`). `activityVisible`은 `state/ActivityVisibility`(boolean 하나, Activity 참조 없음)에서 온다.
+
+### C. 웹 자동화 보강 (③)
+
+- `relay/WebScripts.kt`
+  - `type(selector, text, clear, submit)`: `querySelector` → `scrollIntoView`·`focus` → **native value setter**(React/Vue 인식) 또는 `contenteditable` → `input`·`change` 이벤트 → (옵션) Enter 키 이벤트 + `form.requestSubmit()`/`form.submit()`. `input`·`textarea`·`contenteditable`만 허용하고 그 밖은 실패로 돌려준다. 결과는 `{tag,length,submitted}` — **입력값은 반환하지 않는다**.
+  - `scroll(selector|x,y,behavior)`: selector면 `scrollIntoView({block:'center'})`, 좌표면 `window.scrollTo`. `behavior`는 `instant`·`smooth`·`auto`만.
+  - 글자·selector는 `WebScripts.quote()`가 `JSONObject.quote`로 이스캐프하고, JVM 단위 테스트(org.json 스텁)에서는 같은 JSON 규칙의 `Json.stringify`로 대신한다. 따옴표·역슬래시·줄바꿈·제어문자 왕복 테스트 포함.
+- `relay/WebCommandRunner.kt`: `type`·`scroll`·전원 4종 dispatch, `state`에 기기 상태 병합, `open`(페이지 완료)·`click`·`type` 뒤 `RemoteWebContainer.flushCookies()`.
+- `web/PopupPolicy.kt` + `RemoteWebContainer.onCreateWindow`: `window.open`·`target="_blank"`을 가로채 https로 확인한 주소만 **현재 창에서** 연다(보이지 않는 sink WebView 1개 재사용, 서비스 종료 시 파기). `supportMultipleWindows=true`.
+- `ScreenCapture.ensureMeasured`: 오프스크린(park)에서도 크기가 0이면 측정해 렌더링·캡처가 가능하게 함.
+
+### D. 까비 검수 필수 4항목
+
+1. **권한·알림 보안** — 권한은 7종 그대로(`INTERNET`·`ACCESS_NETWORK_STATE`·`FOREGROUND_SERVICE`·`FOREGROUND_SERVICE_DATA_SYNC`·`FOREGROUND_SERVICE_MEDIA_PLAYBACK`·`POST_NOTIFICATIONS`·`WAKE_LOCK`). **상주 알림 본문에서 URL을 제거**하고 재생 상태·모드·폴링 요약(시각·횟수·HTTP 코드)만 남겼다. 알림 제목·본문·상태 문구·결과 어디에도 토큰·페이지 내용이 없다(테스트로 확인).
+2. **RAM·수명주기** — 서비스는 `applicationContext`만 쓰고 Activity/Window 참조를 필드로 갖지 않는다(화면 여부는 `ActivityVisibility` boolean). WakeLock은 항상 타임아웃을 걸고 `onDestroy`/`cleanup`에서 해제. `onDestroy`는 `lifecycle` 판단과 무관하게 `cleanup()`을 불러 **WebView `destroy()`를 보장**한다. `park` 호스트·popup sink도 같은 `destroy()`에서 파기.
+3. **`sleep`/`wake`·폴링 제어** — `sleep`·서비스 종료 시 밝기를 `BRIGHTNESS_OVERRIDE_NONE`(-1f)로 되돌린다. `sleep`/`standby`(30초 폴링, `wake` 수신 가능)와 **완전 정지**(알림 `중지` → `destroy()`·`release()`, 폴링 없음, 다시 시작해야 함)를 코드·문서·`state`(`serviceRunning`+`standby`)에서 구분했다.
+4. **`type`·스크롤·쿠키·Worker 호환** — 기존 `/cmd`·`/next`·`/result` 계약은 그대로이고 명령 이름만 추가됐다(기존 5종 동작 불변, Worker 테스트 28건 그대로 통과 + 6건 추가). `type` 글자는 `JSONObject.quote` 규칙 이스캐프, 쿠키는 `CookieManager.flush()`만 쓰고 값은 응답·로그에 남기지 않는다.
+
+### E. 버전·문서
+
+- `app/build.gradle.kts`: `versionCode = 4`, `versionName = "0.4.0"`
+- `README.md`(백그라운드·원격 전원 제어·명령 11종·sleep/정지 구분·보안), `worker/README.md`(명령 11종), `AI/TASKS.md`(⑤ 마일스톤·진행 기록), 이 파일
+
+### F. 까비 검수 회귀 수정 — WebView 동적 부착 (2026-12-17)
+
+**지적**: 앱 화면을 보는 중에 서비스가 WebView를 만드는 순간(`시작`·`열기` 첫 호출) 화면 프리뷰 자리(`webHost`)에 아무 것도 붙지 않아 **빈 검정 영역**으로 남고, 반대로 모든 상태 갱신마다 붙이면 `removeView`/`addView`가 반복되어 **깜빡임·입력 포커스 손실**이 난다.
+
+- `state/WebHostPlan.kt`(신규·순수 Kotlin): `WebHostAction`(ATTACH_SCREEN·PARK_OFFSCREEN·LEAVE)과 두 판단을 한 곳에 모았다.
+  - `onRender(running, alive, screenActive, onScreen)` — 서비스 실행 중(STARTING·RUNNING) + WebView 생존 + 화면이 앞에 있을 때만 `ATTACH_SCREEN`, **이미 화면에 붙어 있으면 `LEAVE`**(idempotent). `screenActive == false`(뒤로 간 화면에 늦게 온 갱신)면 붙이지 않는다 — `onStop`이 park한 WebView를 되돌리면 백그라운드 유지가 깨진다.
+  - `onServiceObtain(alive, onScreen, onParkHost)` — 새 WebView(부모 없음)면 `PARK_OFFSCREEN`, **화면에 붙어 있으면 `LEAVE`**(앱을 보는 중 `ACTION_START`/`ACTION_OPEN`을 다시 눌러도 화면에서 떼어 내지 않음), 이미 오프스크린 호스트에 있으면 `LEAVE`.
+- `web/RemoteWebContainer`
+  - `parkUnlessOnScreen()`(신규) — `obtain()` 직후 불러 **서비스 오프스크린 호스트에 우선 자리를 잡게** 한다. `park()`를 그대로 부르면 보이는 화면에서 WebView를 낚아채므로, 화면에 붙어 있을 때는 건드리지 않는다.
+  - `isOnScreen()`·`isParked()`(신규) — 부모가 화면 호스트인지/오프스크린 호스트인지 boolean으로만 알려 준다(Activity·Window 참조를 넘기지 않음).
+  - `attachTo()`는 기존대로 **부모가 같은 호스트면 즉시 반환**하고 `park()`도 이미 오프스크린 호스트에 있으면 아무 것도 하지 않는다(둘 다 idempotent).
+- `service/RemoteService.ensureWebView()` — `obtain()` → `RemoteWebContainer.parkUnlessOnScreen()` → `ScreenCapture.ensureMeasured(view)` 순서로 바꿔, 화면이 없어도 크기를 갖고(렌더링·`screenshot` 가능) 화면이 보이면 그대로 둔다.
+- `ui/MainActivity.render()` — `syncWebHost(snapshot)` 추가: `WebHostPlan.onRender`가 `ATTACH_SCREEN`을 돌려줄 때만 `RemoteWebContainer.attachTo(binding.webHost)`를 부른다. 상태 갱신은 3초 폴링·명령마다 여러 번 오므로 `LEAVE`면 아무 것도 하지 않아 깜빡임·포커스 손실이 없다.
+- 테스트: `state/WebHostPlanTest.kt` 8건 — ① 실행 중이면 화면에 붙임 ② 이미 붙어 있으면 다시 옮기지 않음 ③ 서비스 멈추면 빈 WebView를 붙이지 않음 ④ 뒤로 간 화면의 늦은 갱신은 붙이지 않음 ⑤ 새 WebView는 오프스크린에 먼저 부착 ⑥ 화면에 붙은 WebView는 서비스가 떼어내지 않음 ⑦ 이미 오프스크린이면 무동작 ⑧ WebView 없으면 무동작
+
+### 검증 결과
+
+| 항목 | 결과 |
+| --- | --- |
+| `./gradlew testDebugUnitTest` | 통과 — **192개**(0.4.0 184 + 검수 회귀 수정 `WebHostPlanTest` 8), 실패 0 |
+| Worker `npm test` (Node 22.24) | 통과 — **34개** (기존 28 + 신규 6: `type`/`scroll` 검증·전원 명령·sleep standby·전원 명령 왕복) |
+| Worker `npm run typecheck` | 통과 — `tsc --noEmit`(src·test) |
+| `./gradlew assembleDebug` | 성공 — `app-debug.apk` 4,255,363 bytes, `versionCode 4` / `versionName 0.4.0`, SHA-256 `7ad8e63fe40ff6274b2b978b47de162a0da214957e22678d40ce7c025adebab3` |
+| `./gradlew lintDebug` | 성공 — 오류 0 (경고 10건은 기존 GradleDependency·ButtonStyle·SetJavaScriptEnabled 등 스타일 경고). 확인 중 `NotificationManagerCompat.notify`의 `MissingPermission` 1건을 발견해 Android 13+ `POST_NOTIFICATIONS` 검사를 인라인으로 넣고 해결 |
+| APK 권한(`aapt2 dump permissions`) | 7종 + `com.kkabi.remoteweb.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`(androidx 자동, 위험 권한 아님). 0.3.0과 동일, 추가 0건 |
+| 위험 권한 | 0건 — `AccessibilityService`·`SYSTEM_ALERT_WINDOW`·`READ_SMS` 없음 |
+| 토큰·URL·쿠키 노출 | 알림·화면 상태·결과에 토큰 없음, 알림에는 URL 없음. `type` 결과는 길이만, 쿠키는 flush만 (테스트 포함) |
+
+### 남은 점검 (병합 전)
+
+- 실기기(까비 검수): 앱을 뒤로 보내거나 화면을 꾸어도 재생·폴링 지속 / `sleep` 뒤 자동 슬립 및 `wake` 복귀 / `type`·`scroll`로 로그인·출석체크 폼 처리 / 팝업이 현재 창에서 열리는지 / 10회 open/close `dumpsys meminfo` RAM
+- Worker 재배포(까비·주민균 님 측 담당): 새 명령 6종은 배포된 Worker에 반영돼야 실제로 쓸 수 있다. 기존 API 계약은 그대로라 Worker를 먼저 배포해도 0.3.0 앱이 깨지지 않는다(모르는 명령은 앱이 `Bad`로 거부).
+
 ## 2026-12-17 · 0.3.0 (versionCode 3) · `feat/keep-screen-on-v030`
 
 **범위**: 사용자 요청 "안 꺼지게 업데이트"(2026-12-16 16:48) — 화면 꺼짐 방지·최저 밝기·폴링 상태 상세. PR #5, `main` `84a92a3`에서 분기.

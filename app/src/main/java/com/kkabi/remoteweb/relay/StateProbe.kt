@@ -24,6 +24,29 @@ object StateProbe {
         return value.entries.associate { it.key.toString() to it.value }
     }
 
+    /**
+     * `state` 응답 조립 — 페이지 정보(URL·title·readyState·video)와 기기 상태
+     * (`serviceRunning`·`screenAwake`·`standby`·`activityVisible`)를 한 객체로 묶는다.
+     *
+     * [page]가 `null`이면(JS를 못 읽은 경우) WebView가 아는 URL·title로 대신하고 `video`는 `null`이다.
+     * 페이지 내용·쿠키·토큰은 여기에 넣지 않는다.
+     */
+    fun merge(
+        page: Map<String, Any?>?,
+        fallbackUrl: String,
+        fallbackTitle: String,
+        device: Map<String, Any?>,
+    ): Map<String, Any?> {
+        val result = linkedMapOf<String, Any?>(
+            "url" to ((page?.get("url") as? String)?.takeIf { it.isNotBlank() } ?: fallbackUrl),
+            "title" to ((page?.get("title") as? String) ?: fallbackTitle),
+            "video" to page?.get("video"),
+        )
+        if (page != null && page.containsKey("readyState")) result["readyState"] = page["readyState"]
+        result.putAll(device)
+        return result
+    }
+
     /** 화면에 보여 줄 한 줄 요약(마지막 명령 표시에 쓴다). */
     fun summary(data: Map<String, Any?>?): String {
         if (data == null) return "상태 없음"

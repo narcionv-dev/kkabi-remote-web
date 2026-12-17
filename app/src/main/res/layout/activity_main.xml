@@ -57,6 +57,13 @@
         android:textSize="12sp"
         android:text="@string/label_poll_placeholder" />
 
+    <TextView
+        android:id="@+id/modeLine"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textSize="12sp"
+        android:text="@string/label_mode_placeholder" />
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

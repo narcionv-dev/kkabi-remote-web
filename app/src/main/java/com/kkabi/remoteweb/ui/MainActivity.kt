@@ -19,6 +19,7 @@ import com.kkabi.remoteweb.relay.RelaySettings
 import com.kkabi.remoteweb.relay.SecretMasking
 import com.kkabi.remoteweb.relay.SecretStoreFactory
 import com.kkabi.remoteweb.service.RemoteService
+import com.kkabi.remoteweb.state.ActivityVisibility
 import com.kkabi.remoteweb.state.RemoteSnapshot
 import com.kkabi.remoteweb.state.RemoteWebState
 import com.kkabi.remoteweb.state.ScreenAwakePolicy
@@ -27,6 +28,8 @@ import com.kkabi.remoteweb.state.ServicePhase
 import com.kkabi.remoteweb.state.StatusText
 import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.state.UrlValidator
+import com.kkabi.remoteweb.state.WebHostAction
+import com.kkabi.remoteweb.state.WebHostPlan
 import com.kkabi.remoteweb.web.RemoteSettings
 import com.kkabi.remoteweb.web.RemoteWebContainer
 import com.kkabi.remoteweb.web.ScreenAwakeStore
@@ -53,6 +56,9 @@ class MainActivity : AppCompatActivity() {
 
     /** 화면 설정(메모리 캐시). 1초마다 상태를 그리므로 매번 SharedPreferences를 읽지 않는다. */
     private var screenSettings: ScreenAwakeSettings = ScreenAwakeSettings.DEFAULT
+
+    /** 원격 `sleep`·`wake`가 저장값을 바꿀 때 체크박스를 리스너 없이 맞추기 위한 것. */
+    private var syncingToggles = false
 
     private val stateListener: (RemoteSnapshot) -> Unit = { snapshot ->
         // 상태는 폴링 스레드에서도 바뀌므로 화면 갱신은 항상 메인 스레드로 모은다.
@@ -92,6 +98,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         screenActive = true
+        ActivityVisibility.onActivityStarted()
         RelaySettings.publish(this)
         RemoteWebState.store.addListener(stateListener)
         RemoteWebContainer.attachTo(binding.webHost)
@@ -100,17 +107,19 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         screenActive = false
+        ActivityVisibility.onActivityStopped()
         // 앱을 벗어나면 화면 켜 둠 플래그와 밝기를 바로 놓아 기기 기본 절전·기본 밝기로 돌아간다.
         applyScreenAwake(RemoteWebState.store.snapshot())
         RemoteWebState.store.removeListener(stateListener)
-        // 서비스가 재생 중이면 화면에서 떼지 않는다(백그라운드 재생 유지). 화면이 사라질 때만 뗀다.
-        if (!RemoteWebState.store.snapshot().running) RemoteWebContainer.detach()
+        // WebView는 파기하지 않고 서비스 소유 호스트로 옮긴다(백그라운드 재생·폴링 유지).
+        RemoteWebContainer.park()
         super.onStop()
     }
 
     override fun onDestroy() {
         dismissRelayDialog()
-        RemoteWebContainer.detach()
+        // 여기서 destroy()하면 안 된다 — 서비스가 살아 있으면 재생이 끊긴다. 서비스 cleanup이 파기한다.
+        RemoteWebContainer.park()
         super.onDestroy()
     }
 
@@ -133,10 +142,41 @@ class MainActivity : AppCompatActivity() {
             getString(R.string.label_last_command_prefix, snapshot.lastCommand.ifBlank { "없음" })
         binding.relayLine.text = StatusText.relayLine(snapshot)
         binding.pollLine.text = StatusText.pollLine(snapshot)
+        binding.modeLine.text = StatusText.modeLine(snapshot)
         binding.uaButton.text = getString(R.string.ua_button_format, snapshot.uaMode.label)
         binding.startButton.isEnabled = !snapshot.running
         binding.stopButton.isEnabled = snapshot.phase != ServicePhase.IDLE
+        syncScreenToggles(snapshot)
+        syncWebHost(snapshot)
         applyScreenAwake(snapshot)
+    }
+
+    /**
+     * 서비스가 실행 중이고 WebView가 살아 있으면 화면 자리(`binding.webHost`)에 붙인다.
+     *
+     * 이게 없으면 **앱 화면을 보는 중에 서비스가 WebView를 만드는 경우**(시작·열기 첫 순간) 화면
+     * 프리뷰가 빈 검정 영역으로 남는다(v0.4.0 검수 지적). 상태 갱신은 폴링 주기·명령마다 여러 번
+     * 오므로, 판단은 [WebHostPlan.onRender]에 맡기고 **이미 붙어 있으면 아무 것도 하지 않는다** —
+     * `attachTo`도 부모가 같은 호스트면 즉시 돌아오므로 `removeView`/`addView` 반복으로 인한
+     * 깜빡임·입력 포커스 손실이 없다.
+     */
+    private fun syncWebHost(snapshot: RemoteSnapshot) {
+        val action = WebHostPlan.onRender(
+            running = snapshot.running,
+            alive = RemoteWebContainer.isAlive(),
+            screenActive = screenActive,
+            onScreen = RemoteWebContainer.isOnScreen(),
+        )
+        if (action == WebHostAction.ATTACH_SCREEN) RemoteWebContainer.attachTo(binding.webHost)
+    }
+
+    /** 원격 `sleep`/`wake`가 바꿔 둔 저장값을 체크박스에 반영한다(리스너 재진입 없이). */
+    private fun syncScreenToggles(snapshot: RemoteSnapshot) {
+        if (screenSettings.keepScreenOn == snapshot.screenAwake) return
+        screenSettings = screenSettings.copy(keepScreenOn = snapshot.screenAwake)
+        syncingToggles = true
+        binding.keepScreenCheck.isChecked = snapshot.screenAwake
+        syncingToggles = false
     }
 
     // ---- 화면 꺼짐 방지 · 최저 밝기 -----------------------------------------
@@ -146,9 +186,11 @@ class MainActivity : AppCompatActivity() {
         binding.keepScreenCheck.isChecked = screenSettings.keepScreenOn
         binding.dimScreenCheck.isChecked = screenSettings.dimScreen
         binding.keepScreenCheck.setOnCheckedChangeListener { _, checked ->
+            if (syncingToggles) return@setOnCheckedChangeListener
             saveScreenAwake(screenSettings.copy(keepScreenOn = checked))
         }
         binding.dimScreenCheck.setOnCheckedChangeListener { _, checked ->
+            if (syncingToggles) return@setOnCheckedChangeListener
             saveScreenAwake(screenSettings.copy(dimScreen = checked))
         }
     }
