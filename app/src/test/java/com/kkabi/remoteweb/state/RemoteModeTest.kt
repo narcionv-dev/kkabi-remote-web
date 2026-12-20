@@ -10,11 +10,13 @@ import org.junit.Test
 class RemoteModeTest {
 
     @Test
-    fun `활성은 3초, 저전력 대기는 30초 폴링이다`() {
-        assertEquals(3_000L, RemoteMode.ACTIVE.pollIntervalMillis)
+    fun `활성은 유휴 7초, 저전력 대기는 30초 기준 간격이다`() {
+        assertEquals(7_000L, RemoteMode.ACTIVE.pollIntervalMillis)
         assertEquals(30_000L, RemoteMode.STANDBY.pollIntervalMillis)
-        assertEquals(RemoteMode.ACTIVE.pollIntervalMillis, RelayPoller.POLL_INTERVAL_MILLIS)
+        assertEquals(RemoteMode.ACTIVE.pollIntervalMillis, RelayPoller.IDLE_INTERVAL_MILLIS)
         assertEquals(RemoteMode.STANDBY.pollIntervalMillis, RelayPoller.STANDBY_INTERVAL_MILLIS)
+        assertEquals(750L, RelayPoller.ACTIVE_INTERVAL_MILLIS)
+        assertEquals(30_000L, RelayPoller.GRACE_WINDOW_MILLIS)
     }
 
     @Test
@@ -45,8 +47,10 @@ class RemoteModeTest {
 
     @Test
     fun `모드 이름표에 폴링 주기가 드러난다`() {
-        assertEquals("활성(3초 폴링)", RemoteMode.ACTIVE.intervalLabel)
+        assertEquals("활성(0.75~7초 폴링)", RemoteMode.ACTIVE.intervalLabel)
         assertEquals("저전력 대기(30초 폴링)", RemoteMode.STANDBY.intervalLabel)
+        assertEquals("활성(0.75~7초)", RemoteMode.ACTIVE.chipLabel)
+        assertEquals("절전(30초)", RemoteMode.STANDBY.chipLabel)
         assertEquals("active", RemoteMode.ACTIVE.wire)
         assertEquals("standby", RemoteMode.STANDBY.wire)
     }

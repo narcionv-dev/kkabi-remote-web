@@ -18,6 +18,8 @@ export const ALLOWED_COMMANDS = [
   "wake",
   "standby",
   "resume",
+  "batch",
+  "light_mode",
   "torrent_add",
   "torrent_status",
   "torrent_pause",
@@ -37,6 +39,34 @@ export const WEB_COMMANDS: readonly CommandName[] = ["open", "click", "type", "s
  * 외부에서 `wake`를 계속 받을 수 있다. 완전 정지는 알림의 "중지"(ACTION_STOP)뿐이다.
  */
 export const POWER_COMMANDS: readonly CommandName[] = ["sleep", "wake", "standby", "resume"];
+
+/**
+ * `batch` 한 번으로 묶어 보낼 수 있는 스텝 종류(v0.6.0).
+ *
+ * `batch`(중첩)와 토렌트 5종은 넣지 않는다 — 토렌트는 비동기 핸들·정책 확인이 얽혀 있고, 중첩 배치는
+ * 결과 배열이 중첩돼 소비자(원격)가 다루기 어렵다. `wait`는 앱이 지정한 ms만큼 기다리는 스텝이다.
+ */
+export const BATCH_STEP_COMMANDS = [
+  "open",
+  "wait",
+  "click",
+  "type",
+  "scroll",
+  "eval",
+  "state",
+  "screenshot",
+  "sleep",
+  "wake",
+  "standby",
+  "resume",
+  "light_mode",
+] as const;
+
+/** 한 batch에 넣을 수 있는 스텝 수 상한. */
+export const MAX_BATCH_STEPS = 30;
+/** batch 전체 타임아웃 상한(ms). 앱도 같은 값으로 클램프한다. */
+export const MAX_BATCH_TIMEOUT_MS = 30_000;
+export const DEFAULT_BATCH_TIMEOUT_MS = 30_000;
 
 /**
  * 원격 토렌트 명령(v0.5.0 PR A — 프로토콜·검증 계약).
@@ -211,6 +241,76 @@ export function validateTorrentUri(uri: unknown): string | null {
   return null;
 }
 
+/**
+ * `batch` 인자 검증 — 스텝 배열·상한·스텝별 인자를 여기서 한 번 더 확인한다.
+ *
+ * 스텝 모양(둘 다 허용):
+ *   { "type": "open", "url": "https://…" }              (평평한 인자)
+ *   { "type": "click", "args": { "selector": "#a" } }  (args 객체)
+ * 결과의 `index`는 0부터 시작하는 `steps` 배열 위치다.
+ */
+export function validateBatchArgs(args: Record<string, unknown>): string | null {
+  const steps = args.steps;
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return "batch에는 steps 배열(1개 이상)이 필요합니다";
+  }
+  if (steps.length > MAX_BATCH_STEPS) {
+    return `batch의 steps는 최대 ${MAX_BATCH_STEPS}개입니다`;
+  }
+  if (args.stopOnError !== undefined && typeof args.stopOnError !== "boolean") {
+    return "batch의 stopOnError는 true/false여야 합니다";
+  }
+  if (
+    args.timeoutMs !== undefined &&
+    (typeof args.timeoutMs !== "number" || !Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0)
+  ) {
+    return "batch의 timeoutMs는 양수여야 합니다";
+  }
+
+  for (let index = 0; index < steps.length; index += 1) {
+    const error = validateBatchStep(steps[index], index);
+    if (error) return error;
+  }
+  return null;
+}
+
+function stepArgsOf(raw: Record<string, unknown>): Record<string, unknown> {
+  const merged: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === "type" || key === "cmd" || key === "args") continue;
+    merged[key] = value;
+  }
+  if (raw.args !== undefined) {
+    // 검증 단계에서 args가 객체인지 먼저 확인한다.
+    const nested = raw.args as Record<string, unknown>;
+    for (const [key, value] of Object.entries(nested)) merged[key] = value;
+  }
+  return merged;
+}
+
+export function validateBatchStep(raw: unknown, index: number): string | null {
+  const label = `batch steps[${index}]`;
+  if (!isPlainObject(raw)) return `${label}는 JSON 객체여야 합니다`;
+
+  const rawType = raw.type ?? raw.cmd;
+  if (typeof rawType !== "string" || !(BATCH_STEP_COMMANDS as readonly string[]).includes(rawType)) {
+    return `${label}의 type이 올바르지 않습니다 (${BATCH_STEP_COMMANDS.join(", ")})`;
+  }
+  if (raw.args !== undefined && !isPlainObject(raw.args)) {
+    return `${label}.args는 JSON 객체여야 합니다`;
+  }
+
+  const stepArgs = stepArgsOf(raw);
+  if (rawType === "wait") {
+    const ms = stepArgs.ms;
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0 || ms > MAX_BATCH_TIMEOUT_MS) {
+      return `${label}(wait)의 ms는 0~${MAX_BATCH_TIMEOUT_MS} 사이의 숫자여야 합니다`;
+    }
+    return null;
+  }
+  return validateArgs(rawType as CommandName, stepArgs);
+}
+
 /** 작업 id — 정보 해시 앞 12자리 소문자 16진수. */
 export function isValidTorrentId(value: unknown): value is string {
   return typeof value === "string" && TORRENT_ID_PATTERN.test(value);
@@ -270,6 +370,13 @@ export function validateArgs(cmd: CommandName, args: Record<string, unknown>): s
     case "sleep": {
       if (args.standby !== undefined && typeof args.standby !== "boolean") return "sleep의 standby는 true/false여야 합니다";
       return null;
+    }
+    case "light_mode": {
+      if (typeof args.enabled !== "boolean") return "light_mode의 enabled는 true/false여야 합니다";
+      return null;
+    }
+    case "batch": {
+      return validateBatchArgs(args);
     }
     case "torrent_add": {
       const uriError = validateTorrentUri(args.uri);

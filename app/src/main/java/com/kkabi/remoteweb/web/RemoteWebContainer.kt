@@ -19,6 +19,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.annotation.MainThread
+import com.kkabi.remoteweb.state.LightModePolicy
 import com.kkabi.remoteweb.state.RemoteWebState
 import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.state.UrlDisplay
@@ -81,6 +82,10 @@ object RemoteWebContainer {
     @Volatile
     private var mode: UserAgentMode = UserAgentMode.DESKTOP
 
+    /** 경량 모드(이미지 로딩 차단) — [applyLightMode]로 켜고 [fallbackFromLightMode]로 자동 해제한다. */
+    @Volatile
+    private var lightMode: Boolean = false
+
     /** `open` 명령이 페이지 로딩 끝을 기다릴 때 쓰는 대기열. */
     private val pageWaiters = mutableListOf<PageWaiter>()
 
@@ -90,6 +95,44 @@ object RemoteWebContainer {
     )
 
     val userAgentMode: UserAgentMode get() = mode
+
+    /** 지금 경량 모드(이미지 차단)가 켜져 있는가. */
+    val isLightModeEffective: Boolean get() = lightMode
+
+    /**
+     * 경량 모드 토글 — `WebSettings.blockNetworkImage`를 바꾸고(새로 불러오는 리소스부터 적용)
+     * 설정과 상태 스냅샷에 반영한다. [persist]가 false면 저장소는 건드리지 않는다(앱 시작 시 복원).
+     */
+    @MainThread
+    fun applyLightMode(enabled: Boolean, persist: Boolean = true): Boolean {
+        lightMode = enabled
+        webView?.settings?.blockNetworkImage = enabled
+        if (persist) appContext?.let { RemoteSettings.saveLightMode(it, enabled) }
+        RemoteWebState.store.update { it.copy(lightMode = enabled) }
+        return enabled
+    }
+
+    /**
+     * 경량 모드 자동 해제 폴백(`[Muse]` 제안) — 캡차·이미지 요소가 필요해 보이면 이미지 로딩을
+     * 되살리고 저장값도 OFF로 바꾼다. 이미 꺼져 있으면 아무 것도 안 하고 false.
+     */
+    @MainThread
+    fun fallbackFromLightMode(reason: String): Boolean {
+        if (!lightMode) return false
+        lightMode = false
+        webView?.settings?.blockNetworkImage = false
+        appContext?.let { RemoteSettings.saveLightMode(it, false) }
+        RemoteWebState.store.update {
+            it.copy(lightMode = false, lastCommand = "경량 모드 자동 해제(이미지 로딩 재개): $reason")
+        }
+        return true
+    }
+
+    /** 화면을 켜 둘 때 WebView에도 `keepScreenOn`을 같이 걸어 둔다(창 플래그 보강). */
+    @MainThread
+    fun setKeepScreenOn(keep: Boolean) {
+        webView?.keepScreenOn = keep
+    }
 
     fun install(context: Context) {
         appContext = context.applicationContext
@@ -164,22 +207,30 @@ object RemoteWebContainer {
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
             userAgentString = UserAgents.of(mode)
+            // 경량 모드면 이미지 네트워크 요청을 막는다(텍스트·버튼 위주 작업에서 빠르고 가볍다).
+            blockNetworkImage = lightMode
         }
 
         created.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
                 // 로그인 세션이 다음 실행에도 남도록 쿠키를 디스크에 기록한다(값은 읽지 않는다).
                 flushCookies()
-                RemoteWebState.store.update {
-                    it.copy(
-                        url = url,
-                        title = view.title.orEmpty(),
-                        lastCommand = "페이지 열림",
-                        // 빈 화면으로 끝났으면(오류 페이지 포함) 앞서 기록한 오류 사유를 남겨 둔다.
-                        pageError = if (UrlDisplay.isBlankUrl(url)) it.pageError else "",
-                    )
+                if (!lightMode) {
+                    publishPageFinished(view, url)
+                    return
                 }
-                deliverPageEvent(PageLoadEvent(url = url, title = view.title.orEmpty(), ok = true))
+                // 경량 모드: 캡차 요소가 있는 페이지면 이미지 로딩을 되살리고 페이지를 한 번 다시 읽는다.
+                // fallbackFromLightMode가 lightMode를 false로 바꾸므로 다시 들어왔을 때는 그대로 완료된다.
+                view.evaluateJavascript(LightModePolicy.PROBE_SCRIPT) { raw ->
+                    val probe = LightModePolicy.parseProbe(raw)
+                    if (LightModePolicy.shouldFallbackOnProbe(lightMode, probe) &&
+                        fallbackFromLightMode("캡차 요소 감지")
+                    ) {
+                        runCatching { view.reload() }
+                        return@evaluateJavascript
+                    }
+                    publishPageFinished(view, url)
+                }
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -262,6 +313,20 @@ object RemoteWebContainer {
         }
         popupSink = sink
         return sink
+    }
+
+    /** 페이지 로딩 완료를 상태·대기열에 알린다. 경량 모드 폴백 재로딩이 끝난 뒤에만 불린다. */
+    private fun publishPageFinished(view: WebView, url: String) {
+        RemoteWebState.store.update {
+            it.copy(
+                url = url,
+                title = view.title.orEmpty(),
+                lastCommand = "페이지 열림",
+                // 빈 화면으로 끝났으면(오류 페이지 포함) 앞서 기록한 오류 사유를 남겨 둔다.
+                pageError = if (UrlDisplay.isBlankUrl(url)) it.pageError else "",
+            )
+        }
+        deliverPageEvent(PageLoadEvent(url = url, title = view.title.orEmpty(), ok = true))
     }
 
     private fun openPopupInCurrentView(raw: String?) {

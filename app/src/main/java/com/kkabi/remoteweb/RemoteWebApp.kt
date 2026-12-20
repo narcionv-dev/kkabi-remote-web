@@ -14,7 +14,9 @@ class RemoteWebApp : Application() {
         val savedMode = RemoteSettings.loadUserAgentMode(this)
         val lastUrl = RemoteSettings.loadLastUrl(this)
         RemoteWebContainer.setUserAgentMode(savedMode, reload = false)
-        RemoteWebState.store.update { it.copy(uaMode = savedMode, url = lastUrl) }
+        val lightMode = RemoteSettings.loadLightMode(this)
+        RemoteWebContainer.applyLightMode(lightMode, persist = false)
+        RemoteWebState.store.update { it.copy(uaMode = savedMode, url = lastUrl, lightMode = lightMode) }
         // 중계 설정은 "설정됨/미설정"만 상태로 올린다(토큰 원문은 SecretStore에만).
         RelaySettings.publish(this)
     }

@@ -13,8 +13,21 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import worker, { type Env } from "../src/index.ts";
-import { ALLOWED_COMMANDS, TORRENT_COMMANDS } from "../src/commands.ts";
-import { DEFAULT_COMMAND_TTL_SECONDS, MAX_QUEUE_LENGTH, QUEUE_KEY, resultKey } from "../src/store.ts";
+import {
+  ALLOWED_COMMANDS,
+  BATCH_STEP_COMMANDS,
+  MAX_BATCH_STEPS,
+  MAX_BATCH_TIMEOUT_MS,
+  TORRENT_COMMANDS,
+} from "../src/commands.ts";
+import {
+  DEFAULT_COMMAND_TTL_SECONDS,
+  MAX_QUEUE_LENGTH,
+  QUEUE_KEY,
+  RESULT_CACHE_TTL_SECONDS,
+  contentHash,
+  resultKey,
+} from "../src/store.ts";
 
 const TOKEN = "test-token-0123456789abcdef";
 const BASE = "https://relay.example.workers.dev";
@@ -530,8 +543,10 @@ function torrentCmd(cmd: string, args: Record<string, unknown> = {}, id = `tc-${
   return { method: "POST", path: "/cmd", body: { id, cmd, args } };
 }
 
-test("허용 명령은 16종이고 토렌트 명령 5종이 포함된다", () => {
-  assert.equal(ALLOWED_COMMANDS.length, 16);
+test("허용 명령은 18종이고 토렌트 5종·batch·light_mode가 포함된다", () => {
+  assert.equal(ALLOWED_COMMANDS.length, 18);
+  assert.ok((ALLOWED_COMMANDS as readonly string[]).includes("batch"));
+  assert.ok((ALLOWED_COMMANDS as readonly string[]).includes("light_mode"));
   assert.deepEqual(
     [...TORRENT_COMMANDS],
     ["torrent_add", "torrent_status", "torrent_pause", "torrent_resume", "torrent_remove"],
@@ -761,6 +776,158 @@ test("torrent_add → next → result → result/:id 왕복", async () => {
   assert.equal(read.cmd, "torrent_add");
   assert.deepEqual(read.data, data);
   assert.equal(cmdq.counts.list, 0, "토렌트 명령 경로에서도 list 0회");
+});
+
+// ---- v0.6.0 명령 — batch · light_mode -----------------------------------
+
+test("batch는 steps 배열을 받고 평평한 인자·args 객체를 모두 허용한다", async () => {
+  const { env, cmdq } = makeEnv();
+  const response = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: {
+      id: "b1",
+      cmd: "batch",
+      args: {
+        stopOnError: false,
+        timeoutMs: 20_000,
+        steps: [
+          { type: "open", url: "https://main.optic.or.kr/edu/" },
+          { type: "wait", ms: 3_000 },
+          { type: "click", args: { selector: "#play" } },
+          { type: "eval", args: { js: "1+1" } },
+          { type: "state" },
+          { cmd: "light_mode", enabled: true },
+        ],
+      },
+    },
+  });
+  assert.equal(response.status, 202);
+  const queued = queueOf(cmdq) as { cmd: string; args: { steps: unknown[] } }[];
+  assert.equal(queued[0].cmd, "batch");
+  assert.equal(queued[0].args.steps.length, 6);
+});
+
+test("batch는 stopOnError·timeoutMs를 기본값으로 받고 상한 초과 timeoutMs도 통과시킨다(앱이 클램프)", async () => {
+  const minimal = await call(envOf(), {
+    method: "POST",
+    path: "/cmd",
+    body: { cmd: "batch", args: { steps: [{ type: "state" }] } },
+  });
+  assert.equal(minimal.status, 202);
+
+  const clamped = await call(envOf(), {
+    method: "POST",
+    path: "/cmd",
+    body: { cmd: "batch", args: { timeoutMs: 99_000, steps: [{ type: "state" }] } },
+  });
+  assert.equal(clamped.status, 202);
+  assert.equal(MAX_BATCH_TIMEOUT_MS, 30_000);
+});
+
+test("batch 스텝 종류는 중첩 batch와 토렌트를 제외한다", () => {
+  assert.ok((BATCH_STEP_COMMANDS as readonly string[]).includes("wait"));
+  assert.ok(!(BATCH_STEP_COMMANDS as readonly string[]).includes("batch"));
+  assert.ok(!(BATCH_STEP_COMMANDS as readonly string[]).includes("torrent_add"));
+});
+
+test("batch의 잘못된 steps·옵션·스텝 인자는 400으로 거부한다", async () => {
+  const badCases: Record<string, unknown>[] = [
+    {}, // steps 없음
+    { steps: [] }, // 빈 배열
+    { steps: Array.from({ length: MAX_BATCH_STEPS + 1 }, () => ({ type: "state" })) },
+    { steps: "state" },
+    { steps: [null] },
+    { steps: [{ type: "batch", args: { steps: [{ type: "state" }] } }] },
+    { steps: [{ type: "torrent_status" }] },
+    { steps: [{ type: "reboot" }] },
+    { steps: [{ type: "wait" }] },
+    { steps: [{ type: "wait", ms: -1 }] },
+    { steps: [{ type: "wait", ms: 30_001 }] },
+    { steps: [{ type: "wait", args: { ms: "1000" } }] },
+    { steps: [{ type: "open", url: "http://insecure.example" }] },
+    { steps: [{ type: "click" }] },
+    { steps: [{ type: "click", args: { selector: "#a" } }], stopOnError: "yes" },
+    { steps: [{ type: "state" }], timeoutMs: 0 },
+    { steps: [{ type: "state" }], timeoutMs: "30s" },
+    { steps: [{ type: "state", args: "nope" }] },
+  ];
+  for (const args of badCases) {
+    const { env, cmdq } = makeEnv();
+    const response = await call(env, { method: "POST", path: "/cmd", body: { cmd: "batch", args } });
+    assert.equal(response.status, 400, `${JSON.stringify(args)}는 400이어야 한다`);
+    assert.equal(cmdq.entries.size, 0);
+  }
+});
+
+test("batch 스텝의 wait와 light_mode가 끝까지 통과한다", async () => {
+  const { env } = makeEnv();
+  const response = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: {
+      cmd: "batch",
+      args: {
+        steps: [
+          { type: "wait", ms: 0 },
+          { type: "wait", args: { ms: 30_000 } },
+          { type: "light_mode", enabled: false },
+          { type: "sleep", args: { standby: true } },
+        ],
+      },
+    },
+  });
+  assert.equal(response.status, 202);
+});
+
+test("light_mode는 enabled 불리언이 필수다", async () => {
+  assert.equal((await call(envOf(), { method: "POST", path: "/cmd", body: { cmd: "light_mode", args: { enabled: true } } })).status, 202);
+  assert.equal((await call(envOf(), { method: "POST", path: "/cmd", body: { cmd: "light_mode", args: { enabled: false } } })).status, 202);
+  assert.equal((await call(envOf(), { method: "POST", path: "/cmd", body: { cmd: "light_mode", args: {} } })).status, 400);
+  assert.equal((await call(envOf(), { method: "POST", path: "/cmd", body: { cmd: "light_mode", args: { enabled: "true" } } })).status, 400);
+});
+
+// ---- v0.6.0 KV 최적화 — 결과 캐시·해시 비교 -------------------------------
+
+test("결과 캐시 TTL은 2분 이상이다", () => {
+  assert.ok(RESULT_CACHE_TTL_SECONDS >= 120);
+});
+
+test("같은 내용 해시는 같고 다른 내용은 다르다", () => {
+  assert.equal(contentHash("{\"a\":1}"), contentHash("{\"a\":1}"));
+  assert.notEqual(contentHash("{\"a\":1}"), contentHash("{\"a\":2}"));
+});
+
+test("결과를 두 번 읽어도 KV get은 한 번 — 메모리 캐시", async () => {
+  const { env, results } = makeEnv();
+  await call(env, { method: "POST", path: "/result", body: { id: "cache1", cmd: "state", ok: true, data: { n: 1 } } });
+  results.resetCounts();
+  // 첫 조회는 saveResult가 채운 메모리 캐시에서 바로 나온다.
+  assert.equal((await call(env, { path: "/result/cache1" })).status, 200);
+  assert.equal((await call(env, { path: "/result/cache1" })).status, 200);
+  assert.equal(results.counts.get, 0, "저장 직후 조회는 KV get 0회");
+})
+
+test("KV에서 읽은 결과는 두 번째 조회 때 KV get을 다시 하지 않는다", async () => {
+  const { env, results } = makeEnv();
+  await results.put(resultKey("seeded1"), JSON.stringify({ id: "seeded1", cmd: "state", ok: true, data: { v: 1 }, error: null, at: 1 }), { expirationTtl: 600 });
+  results.resetCounts();
+  assert.equal((await call(env, { path: "/result/seeded1" })).status, 200);
+  assert.equal((await call(env, { path: "/result/seeded1" })).status, 200);
+  assert.equal(results.counts.get, 1, "첫 조회만 KV get 1회");
+});
+
+test("같은 결과를 다시 저장하면 해시 비교로 KV put을 건너뛴다", async () => {
+  const { env, results } = makeEnv();
+  const body = { id: "dup1", cmd: "state", ok: true, data: { value: 1 } };
+  await call(env, { method: "POST", path: "/result", body });
+  assert.equal(results.counts.put, 1);
+  await call(env, { method: "POST", path: "/result", body });
+  assert.equal(results.counts.put, 1, "같은 내용 재전송은 put 0회");
+
+  // 내용이 바뀌면 다시 쓴다.
+  await call(env, { method: "POST", path: "/result", body: { ...body, data: { value: 2 } } });
+  assert.equal(results.counts.put, 2);
 });
 
 // ---- 결과 ----------------------------------------------------------------

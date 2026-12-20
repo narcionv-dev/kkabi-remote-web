@@ -1,18 +1,19 @@
 # 까비 리모트 웹 중계 Worker
 
 공기계 안드로이드 앱과 원격(까비/원격 브라우저) 사이를 잇는 Cloudflare Worker입니다.
-앱이 **3초(활성) 또는 30초(저전력 대기)마다 `GET /next`로 폴링**해 명령을 가져가므로 기기 쪽 포트를 열 필요가 없습니다.
+앱이 **동적 폴링**(작업 중·마지막 명령 완료 뒤 30초 유예 창 0.75초 / 유휴 7초 / 저전력 대기 30초)으로 `GET /next`를 폴링해 명령을 가져가므로 기기 쪽 포트를 열 필요가 없습니다.
 
 ```
-[원격]  POST /cmd  ──▶  KV CMDQ (키 하나 `queue`, TTL 120초)  ◀── 3초 폴링  GET /next  [공기계 앱]
-[원격]  GET /result/:id  ◀──  KV RESULTS (TTL 600초)  ◀──  POST /result  [공기계 앱]
+[원격]  POST /cmd  ──▶  KV CMDQ (키 하나 `queue`, TTL 120초)  ◀── 동적 폴링  GET /next  [공기계 앱]
+[원격]  GET /result/:id  ◀──  메모리+Cache API(300초) → KV RESULTS (TTL 600초)  ◀──  POST /result  [공기계 앱]
 ```
 
 > **KV `list`는 쓰지 않습니다.** 무료 플랜에서 `list`는 1,000회/일, `get`은 100,000회/일입니다.
-> 3초 폴링은 하루 28,800회라 `list`로 큐를 훑으면 첫날 바로 한도가 차고, 한도를 넘으면
+> 고정 3초 폴링은 하루 28,800회라 `list`로 큐를 훑으면 첫날 바로 한도가 차고, 한도를 넘으면
 > `GET /next`가 500으로 막힙니다(2026-12-16 실제 장애). 그래서 큐는 **`queue` 키 하나에
 > `RelayCommand[]` JSON 배열**로 두고 `get`/`put`/`delete`만 씁니다. 비어 있는 큐의 폴링은
-> `get` 1회로 끝나고 쓰기·삭제는 0회입니다.
+> `get` 1회로 끝나고 쓰기·삭제는 0회입니다. v0.6.0부터는 결과 읽기를 메모리+Cache API에 300초
+> 캐시하고, 같은 내용의 결과는 해시 비교로 `put`을 건너 뜁니다(아래 “KV 연산 수”).
 
 ## API
 
@@ -26,7 +27,7 @@
 | `GET /result/:id` | — | `200 { id, cmd, ok, data, error, at }` · 없으면 `404` |
 | `GET /health` | — | `200 { ok, service, time }` (앱 설정 확인용) |
 
-### 명령 16종 (v0.4.0 11종 + v0.5.0 PR A 토렌트 5종)
+### 명령 18종 (v0.4.0 11종 + v0.5.0 토렌트 5종 + v0.6.0 `batch`·`light_mode`)
 
 | 명령 | 인자 | 앱이 하는 일 |
 | --- | --- | --- |
@@ -35,12 +36,14 @@
 | `type` | `selector`, `text`, `submit?`, `clear?` | 칸에 글자 입력(`input`·`change` 이벤트), `submit:true`면 Enter·폼 제출. 결과는 `{tag,length,submitted}`(입력값 미반환) |
 | `scroll` | `selector` 또는 `x`,`y`, `behavior?` | 요소를 화면 가운데로 또는 좌표로 문서 스크롤. 결과 `{x,y,height?}` |
 | `eval` | `js` | `evaluateJavascript` 실행 결과(직렬화 가능 값) |
-| `state` | — | `{ url, title, video: { currentTime, duration, paused, readyState }, serviceRunning, screenAwake, standby, activityVisible, mode, pollIntervalMillis }` |
+| `state` | — | `{ url, title, video: { currentTime, duration, paused, readyState }, serviceRunning, screenAwake, standby, activityVisible, mode, pollIntervalMillis, activeUntil, lightMode }` |
 | `screenshot` | — | WebView 캡처 → 최대 1080px → JPEG 품질 60 → base64. 민감 화면이면 거부 |
 | `sleep` | `standby?`(기본 `true`) | 화면 꺼짐 방지 OFF·밝기 원복. `standby`면 30초 폴링으로 내려가되 서비스는 계속(`wake` 수신 가능) |
-| `wake` | — | 화면 꺼짐 방지 ON + 3초 폴링 복귀 |
+| `wake` | — | 화면 꺼짐 방지 ON + 활성(동적 0.75~7초) 폴링 복귀 |
 | `standby` | — | 화면 설정 유지, 30초 폴링 |
-| `resume` | — | 화면 설정 유지, 3초 폴링 |
+| `resume` | — | 화면 설정 유지, 활성(동적 0.75~7초) 폴링 |
+| `batch` | `steps[]`(1~30), `stopOnError?`(기본 `true`), `timeoutMs?`(≤30,000) | 여러 스텝을 폰 안에서 순차 실행(스텝 `type`: `open`·`wait`·`click`·`type`·`scroll`·`eval`·`state`·`screenshot`·`sleep`·`wake`·`standby`·`resume`·`light_mode`). 스텝은 평평한 인자 또는 `args` 객체. 결과 `data`는 단일 JSON 배열 `[{ index, type, ok, durationMs, value, error }]` |
+| `light_mode` | `enabled`(true/false) | 경량 모드 — `blockNetworkImage` 토글·저장. 결과 `{ lightMode, blockNetworkImage }` |
 | `torrent_add` | `uri`(마그넷 또는 `https://….torrent`), `name?` | **(PR A: 계약만 — 실행은 PR B `v0.5.0`)** 마그넷 v1/v2·HTTPS `.torrent` URL 검증 후 큐에 저장 |
 | `torrent_status` | `id?` | **(PR A: 계약만)** 요약 + `tasks[]` 조회(파일 이름·마그넷·트래커·passkey 없음) |
 | `torrent_pause` | `id` | **(PR A: 계약만)** 작업 일시정지 |
@@ -49,6 +52,7 @@
 
 `open`의 `url`은 `https://`만 받습니다(앱도 같은 검사를 한 번 더 합니다).
 `type`의 `text`는 10,000자, `scroll` 좌표는 0~1,000,000 범위이고 `behavior`는 `instant`·`smooth`·`auto`만 받습니다.
+`batch`는 스텝 최대 30개, `stopOnError`는 불리언(기본 true), `timeoutMs`는 양수(앱이 30,000ms로 클램프), `wait.ms`는 0~30,000입니다. 중첩 `batch`와 토렌트 명령은 스텝으로 넣을 수 없습니다.
 토렌트 명령은 `uri`가 마그넷(`/^magnet:\?/i`, 4096자 이하, 공백·제어문자 불가, `xt=urn:btih:` 40 hex 또는 32 base32 또는 `xt=urn:btmh:1220` 64 hex 필수)이거나 HTTPS `.torrent` URL(2048자 이하, `https://`만, userinfo 불가, 경로가 `.torrent`로 끝남)이어야 합니다. 작업 `id`는 `^[a-f0-9]{12}$`, `deleteFiles`는 불리언만 받고 `name`은 제어문자 제거·trim 뒤 1~120자입니다.
 허용 목록에 없는 명령, 인자 누락·타입 오류는 `400`으로 거부하고 큐에 넣지 않습니다.
 
@@ -120,10 +124,16 @@ npm run typecheck # tsc --noEmit (src + test)
 ```
 
 테스트가 확인하는 것: 토큰 없음/오류/형식 오류 `401`, `RELAY_TOKEN` 미설정 시 전면 차단,
-명령 검증(허용 목록 16종·인자·https·`type`/`scroll`/전원 제어·토렌트 마그넷 v1/v2 및 HTTPS `.torrent` URL·id·`deleteFiles`),
+명령 검증(허용 목록 18종·인자·https·`type`/`scroll`/전원 제어·`batch` 스텝/상한·`light_mode`·토렌트 마그넷 v1/v2 및 HTTPS `.torrent` URL·id·`deleteFiles`),
 큐 상한 32건과 만료분 제외(`429`), TTL 120초, FIFO 순서(같은 `at`은 `id` 순), 한 번 꺼낸 명령 재배달 방지,
-만료·깨진 항목 정리, 결과 저장·조회·404, 메서드/경로 오류, 큰 본문 `413`,
+만료·깨진 항목 정리, 결과 저장·조회·404, 결과 메모리 캐시(두 번째 조회 KV get 0회)·중복 저장 해시 스킵, 메서드/경로 오류, 큰 본문 `413`,
 그리고 **KV `list` 호출 0회 / 빈 큐 폴링의 쓰기 0회**(메모리 KV에 `list`를 아예 두지 않아 호출되면 즉시 실패).
+
+## KV 연산 수 (무료 플랜: 읽기 100,000/일 · 쓰기 1,000/일 · 삭제 1,000/일 · `list` 1,000/일)
+
+- **`list` 0회** — 큐 단일 키 `get`, 상태·하트비트 저장 없음(`/health`는 무저장).
+- **읽기**: 유휴 7초 폴링 = 하루 12,343회(고정 3초 28,800회의 약 43%). 명령마다 30초 유예 창(0.75초 간격, 약 40회/명령)이 열립니다. 하루 100명령 ≈ 16,000회/일(한도의 16%). `GET /result/:id`는 메모리+Cache API 300초 캐시로 반복 조회 KV `get` 0회.
+- **쓰기**: 명령 1건당 큐 put 1(넣기) + put 1 또는 delete 1(꺼내기) + 결과 put 1 = 최대 3회. `batch` 4스텝 묶음 = 명령 1건 → **약 1/4**. 하루 100 batch(큐가 매번 비는 흐름) ≈ put 200 + delete 100. 같은 결과 재전송은 해시 비교로 put 0회.
 
 ## 중복 실행 방지에 대해 (정직한 한계)
 

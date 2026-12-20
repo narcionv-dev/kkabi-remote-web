@@ -16,14 +16,15 @@
 [까비 / 원격 브라우저]          [Cloudflare Worker 중계]            [공기계 Android 앱]
  명령 생성  ───────────────▶  POST /cmd   (Bearer 인증)  ──▶  KV 큐
  결과 확인  ◀───────────────  GET /result/:id  ◀──  앱: GET /next → 실행 → POST /result
-                                                         (3초 주기 폴링)
+                                                         (동적 폴링: 작업 중·유예 30초 0.75초 / 유휴 7초 / 대기 30초)
 ```
 
-- **인바운드 포트 개방 없음**: 앱이 3초마다 Worker에 폴링하고 명령을 가져가는 구조라 NAT·통신사 망 뒤에서도 그대로 동작합니다. Termux·터널 설치가 필요 없습니다.
+- **인바운드 포트 개방 없음**: 앱이 주기적으로 Worker에 폴링하고 명령을 가져가는 구조라 NAT·통신사 망 뒤에서도 그대로 동작합니다. Termux·터널 설치가 필요 없습니다.
+- **속도·KV 절약(v0.6.0)**: ① **`batch` 명령** — `open`·`wait`·`click`·`type`·`scroll`·`eval`·`state` 등 여러 스텝을 폰 안에서 순차 실행하고, 스텝별 결과(`index`·`type`·`ok`·`durationMs`·`value`·`error`)를 **단일 JSON 배열**로 `POST /result` 1회에 돌려줍니다. `stopOnError` 기본 `true`, 전체 타임아웃은 최대 30초(`30_000ms`)로 클램프합니다. ② **동적 폴링** — 명령 실행 중이거나 마지막 명령 완료 뒤 **30초 유예 창(`activeUntil`)** 안에는 0.75초, 유휴에는 7초, 저전력 대기(`sleep`·`standby`)에는 30초 간격으로 확인합니다. ③ **경량 모드** — `blockNetworkImage`(`light_mode` 명령·설정 체크박스, 기본 OFF)로 이미지 로딩을 막고, 캡차·이미지 요소 때문에 탐지/클릭이 실패하면 **자동으로 이미지 로딩을 되살리고 페이지를 다시 읽거나 그 스텝을 한 번 재시도**합니다(`[Muse]` 제안 폴백). `KEEP_SCREEN_ON`은 창 플래그와 WebView 양쪽에 걸고, 해제·종료 시 밝기를 `BRIGHTNESS_OVERRIDE_NONE`(-1f)으로 정확히 원복합니다. ④ **Worker KV 최적화** — `KV.list` 0회(단일 키 `queue` get), 결과 읽기는 메모리+Cache API에 300초 캐시, 같은 결과 재전송은 해시 비교로 `put` 생략 — 아래 “KV 연산 수” 참고.
 - **Foreground Service(`dataSync|mediaPlayback`) + `PARTIAL_WAKE_LOCK`**: 화면이 꺼지거나 다른 앱이 앞에 있어도 재생과 폴링이 끊기지 않습니다. 영상이 **재생 중일 때만 `mediaPlayback`** 타입으로 올리고, 일시정지·종료되면 `dataSync`로 내립니다(Android 15의 `dataSync` 하루 6시간 제한을 피하면서, 놀 때는 재생 서비스로 선언하지 않음). 재생 중에도 시스템이 `onTimeout`을 부르면 스스로 정리해 멈추고, 다시 시작하면 마지막 주소로 복구합니다.
 - **백그라운드 실행 유지(v0.4.0)**: `WebView`는 Activity가 아니라 **서비스가 소유한 호스트**(applicationContext 기반)가 들고 있습니다. 화면이 사라지면(`onStop`/`onDestroy`) WebView를 파기하지 않고 서비스 호스트로 옮기기만 하며(`park`), `onPause()`·`pauseTimers()`는 어디에서도 부르지 않고 `onResume()`·`resumeTimers()`로 JS 타이머·네트워크·재생을 계속 돌립니다. `WebView.destroy()`는 **서비스가 끝날 때(`cleanup`/`onDestroy`) 한 번**뿐입니다.
 - **화면 꺼짐 방지(v0.3.0)**: 서비스가 실행 중이고 앱 화면이 앞에 있을 때 `FLAG_KEEP_SCREEN_ON`으로 자동 슬립을 막고, 필요하면 **최저 밝기**(0.01)로 낮춰 번인·발열·배터리를 줄입니다. 두 토글은 기본 ON이고 설정은 화면 회전·재시작 뒤에도 유지됩니다. 중지하거나 앱을 벗어나면 플래그를 지우고 밝기를 `BRIGHTNESS_OVERRIDE_NONE`(-1f)으로 되돌려 기기 기본 절전·밝기를 덮어쓰지 않습니다.
-- **원격 전원 제어(v0.4.0)**: `sleep`은 화면 꺼짐 방지를 놓고 밝기를 원복한 뒤 **저전력 대기(30초 폴링)** 로 내려갑니다. 서비스는 계속 살아 있어 외부에서 `wake`를 받을 수 있고, **완전 정지는 상주 알림의 `중지`뿐**입니다(둘을 섞지 않습니다). `wake`는 꺼짐 방지를 다시 잡고 활성(3초) 폴링으로 돌아오며, `standby`/`resume`은 화면 설정을 건드리지 않고 폴링 주기만 바꿉니다. 화면 설정·모드는 저장되어 앱이 재시작돼도 유지됩니다.
+- **원격 전원 제어(v0.4.0)**: `sleep`은 화면 꺼짐 방지를 놓고 밝기를 원복한 뒤 **저전력 대기(30초 폴링)** 로 내려갑니다. 서비스는 계속 살아 있어 외부에서 `wake`를 받을 수 있고, **완전 정지는 상주 알림의 `중지`뿐**입니다(둘을 섞지 않습니다). `wake`는 꺼짐 방지를 다시 잡고 활성(동적 0.75~7초) 폴링으로 돌아오며, `standby`/`resume`은 화면 설정을 건드리지 않고 폴링 주기만 바꿉니다. 화면 설정·모드는 저장되어 앱이 재시작돼도 유지됩니다.
 - **웹 자동화 보강(v0.4.0)**: `type`(CSS selector + 글자 입력, native value setter로 React/Vue까지 인식, `input`·`change` 이벤트, 선택적 Enter·폼 submit)과 `scroll`(selector 또는 좌표)을 추가했습니다. 입력한 글자는 결과로 돌려주지 않고 **길이만** 반환합니다(비밀번호 칸 보호). 쿠키는 페이지 로드·입력·클릭 뒤 `CookieManager.flush()`로 디스크에만 기록하고 값은 읽거나 남기지 않습니다. 팝업(`window.open`·`target="_blank"`)은 사람이 닫아 줄 수 없으므로 https로 확인한 주소만 **현재 창에서** 엽니다.
 - **WebView**: 데스크톱/모바일 UA 전환, 미디어 자동재생 허용, 쿠키·세션 유지(로그인 1회), 파일 접근 차단.
 - **설정 화면**: 앱 안에서 자기 **릴레이 URL**(`https://…`)과 **Bearer 토큰**을 입력·교체합니다. 특정 도메인·토큰을 코드에 넣지 않아 누구의 Worker든 자기 것으로 쓸 수 있습니다. 토큰은 Android Keystore 기반 `EncryptedSharedPreferences`에만 저장하고, 화면·알림에는 `설정됨 / 미설정`만 표시합니다(원문 미노출).
@@ -40,12 +41,14 @@
 | `type` | `selector`, `text`, `submit?`, `clear?` | 칸에 글자 입력(native setter + `input`·`change`), `submit:true`면 Enter·폼 제출. 결과는 `{tag,length,submitted}` — 입력값은 반환하지 않음 |
 | `scroll` | `selector` 또는 `x`,`y`, `behavior?` | 요소를 화면 가운데로(`scrollIntoView`) 또는 좌표로 문서 스크롤. 결과 `{x,y}` |
 | `eval` | `js` | 페이지에서 JS 실행, 직렬화 가능한 결과 반환 |
-| `state` | — | 현재 URL·title·`<video>` 상태 + **기기 상태** `serviceRunning`·`screenAwake`·`standby`·`activityVisible`(·`mode`, `pollIntervalMillis`) + `torrent` 요약(`active`·`total`·`progress`·`downloadRateBps`·`uploadRateBps`·`error`) — 파일 이름·마그넷·트래커는 없음 |
+| `state` | — | 현재 URL·title·`<video>` 상태 + **기기 상태** `serviceRunning`·`screenAwake`·`standby`·`activityVisible`·`mode`·`pollIntervalMillis`(동적 현재 간격)·`activeUntil`(유예 창 종료 epoch ms)·`lightMode` + `torrent` 요약(`active`·`total`·`progress`·`downloadRateBps`·`uploadRateBps`·`error`) — 파일 이름·마그넷·트래커는 없음 |
 | `screenshot` | — | WebView 영역 픽셀 캡처(`PixelCopy`, 안 되면 `Canvas` draw) → 최대 1080px → JPEG 품질 60 → base64 |
 | `sleep` | `standby?`(기본 `true`) | 화면 꺼짐 방지 OFF + 밝기 원복(`BRIGHTNESS_OVERRIDE_NONE`). `standby:true`면 저전력 대기(30초 폴링)로 내려가되 **서비스는 계속** |
-| `wake` | — | 화면 꺼짐 방지 ON + 활성(3초) 폴링 복귀 |
+| `wake` | — | 화면 꺼짐 방지 ON + 활성(동적 0.75~7초) 폴링 복귀 |
 | `standby` | — | 화면 설정은 그대로, 저전력 대기(30초 폴링) |
-| `resume` | — | 화면 설정은 그대로, 활성(3초 폴링) |
+| `resume` | — | 화면 설정은 그대로, 활성(동적 0.75~7초 폴링) |
+| `batch` | `steps[]`(1~30개), `stopOnError?`(기본 `true`), `timeoutMs?`(최대 30,000ms로 클램프) | 여러 스텝을 폰 안에서 순차 실행. 스텝은 `{ "type": "open", "url": "https://…" }` 또는 `{ "type": "click", "args": { "selector": "#a" } }` 모양(평평한 인자·`args` 둘 다 허용). 스텝 종류: `open`·`wait`(`ms` 0~30,000)·`click`·`type`·`scroll`·`eval`·`state`·`screenshot`·`sleep`·`wake`·`standby`·`resume`·`light_mode`(중첩 `batch`·토렌트 제외). 결과 `data`는 **단일 JSON 배열** `[{ index, type, ok, durationMs, value, error }, …]`이고 `index`는 0부터 |
+| `light_mode` | `enabled`(true/false) | 경량 모드 토글 — `blockNetworkImage`(이미지 로딩 차단)를 켜고 끄며 설정에 저장. 결과 `{ lightMode, blockNetworkImage }` |
 | `torrent_add` | `uri`(마그넷 또는 `https://….torrent`), `name?` | 마그넷 v1(hex 40/base32 32)·v2(`urn:btmh:1220`+64 hex) 또는 HTTPS `.torrent` URL(리다이렉트 최대 3회·https만·2MB 상한). 동시 3개·전체 10개·총 8GB·여유 1GB·Wi‑Fi 전용 기본 확인 후 추가. 결과 `{ id, duplicate, state, name?, queued }` |
 | `torrent_status` | `id?` | 요약(`active`·`paused`·`completed`·`error`·`total`·`progress`·`downloadRateBps`·`uploadRateBps`·`wifiOnly`·`wifiConnected`·`freeSpaceBytes`·`storageLimitBytes`·`storage`) + `tasks[]`(`id`·`name`(정제된 표시 이름)·`state`·`progress`·속도·바이트·`paused`·`error`). **마그넷 원본·트래커·passkey 없음**, `id`를 주면 `tasks[]`가 그 작업만 담음 |
 | `torrent_pause` | `id` | 일시정지(리줌 데이터 저장). 마지막 활성이면 토렌트 WakeLock 해제. 결과 `{ id, state:"paused", ...요약 }` |
@@ -56,13 +59,20 @@
 명령은 **1회 실행**(id 재사용·재실행 방지), TTL 만료(명령 120초·결과 600초) 시 폐기합니다.
 대기 명령은 **최대 32건**이며, 가득 차면 `POST /cmd`가 `429 명령 큐가 가득 찼습니다`로 거부합니다(만료분은 자리에서 제외).
 토렌트 명령의 `uri`는 마그넷 4096자·URL 2048자 이하, 공백·제어문자 불가, URL은 `https://`만·userinfo 불가·경로가 `.torrent`로 끝나야 하고, 작업 `id`는 `^[a-f0-9]{12}$`, `deleteFiles`는 불리언만 받습니다.
-앱은 활성 모드에서 3초, 저전력 대기에서 30초 주기로 `GET /next`를 폴링하고, 실패하면 3→6→12…최대 60초까지 물러섰다가 성공하면 원래 주기로 돌아옵니다.
+앱은 **동적 폴링**을 씁니다: 명령 실행 중 또는 마지막 명령 완료 뒤 30초 유예 창(`activeUntil`) 동안은 0.75초, 유휴에는 7초, 저전력 대기(`sleep`·`standby`)에는 30초입니다. 실패하면 3→6→12…최대 60초까지 물러섰다가 성공하면 원래 동적 규칙으로 돌아옵니다.
+
+### KV 연산 수 (무료 플랜 기준: 읽기 100,000/일 · 쓰기 1,000/일 · 삭제 1,000/일 · `list` 1,000/일)
+
+- **`KV.list` 0회** — 큐는 단일 키 `queue`의 배열 하나이고 `/next`는 `get`만 합니다(2026-12-16 `list` 한도 장애 이후 유지).
+- **읽기(`get`)**: 고정 3초 폴링 시 활성 하루 28,800회 → 유휴 7초면 하루 **12,343회**로 약 57% 감소. 명령을 보낼 때마다 30초 유예 창이 열려 그동안은 0.75초 간격(약 40회/명령)이지만, 연달아 보내는 짧은 작업은 한 창 안에 들어갑니다. 예: 하루 100명령이면 유휴 12,343 + 유예 추가 약 3,600 ≈ **16,000회/일**(한도의 16%). 결과 `GET /result/:id`는 메모리+Cache API에 300초 캐시되어 반복 조회는 KV `get` 0회입니다.
+- **쓰기(`put`)**: 명령 1건당 `POST /cmd`(큐 put) + `/next`(남은 큐 put 또는 마지막이면 delete) + `POST /result`(결과 put)로 최대 2~3회입니다. `batch`로 4스텝을 한 명령에 묶으면 명령·결과가 1건으로 줄어 **쓰기도 약 1/4**입니다. 예: 하루 100 batch(큐가 매번 비워지는 흐름) ≈ enqueue put 100 + 결과 put 100 + pop delete 100 → **put 200회/일**(한도의 20%, delete 100회). 같은 결과를 다시 받으면 해시 비교로 `put`을 건너뜁니다. 하트비트·상태 갱신은 KV에 쓰지 않으며 `/health`는 저장소를 읽지 않습니다.
+- 참고: 유예 창·간격 상수는 `app/src/main/java/com/kkabi/remoteweb/state/DynamicPollPolicy.kt`(0.75초/7초/30초/30초)와 `worker/src/store.ts`(`RESULT_CACHE_TTL_SECONDS=300`)에 있습니다.
 
 ### `sleep`과 완전 정지는 다릅니다
 
 | 상태 | 폴링 | WebView·락 | 외부 `wake` 수신 |
 | --- | --- | --- | --- |
-| 활성(`ACTIVE`) | 3초 | 유지 | 가능 |
+| 활성(`ACTIVE`) | 동적 — 작업 중·유예 창 30초 0.75초 / 유휴 7초 | 유지 | 가능 |
 | 슬립·저전력 대기(`sleep`/`standby`) | 30초 | 유지 | **가능** |
 | 완전 정지(알림 `중지`) | 없음 | `destroy()`·`release()` | 불가(다시 시작해야 함) |
 

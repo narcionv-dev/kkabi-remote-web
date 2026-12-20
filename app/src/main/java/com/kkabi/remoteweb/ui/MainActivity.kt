@@ -77,6 +77,9 @@ class MainActivity : AppCompatActivity() {
     /** 원격 `sleep`·`wake`가 저장값을 바꿀 때 체크박스를 리스너 없이 맞추기 위한 것. */
     private var syncingToggles = false
 
+    /** 경량 모드 체크박스를 리스너 없이 맞추기 위한 것(commands·자동 해제 폴백 포함). */
+    private var syncingLightMode = false
+
     /** 사용자가 직접 접고 편 선택(`null`이면 아직 고르지 않음 — [PanelPlan]이 상황으로 정한다). */
     private var settingsCollapsedChoice: Boolean? = null
     private var detailsCollapsedChoice: Boolean? = null
@@ -155,6 +158,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         dismissRelayDialog()
+        // 창이 사라지기 전에 화면 켜 둠·밝기 override를 기기 기본값(-1f)으로 정확히 돌린다.
+        releaseScreenAwake()
         // 여기서 destroy()하면 안 된다 — 서비스가 살아 있으면 재생이 끊긴다. 서비스 cleanup이 파기한다.
         RemoteWebContainer.park()
         super.onDestroy()
@@ -201,6 +206,7 @@ class MainActivity : AppCompatActivity() {
         syncPlaceholder(snapshot, liveUrl)
         syncPanels(snapshot)
         syncScreenToggles(snapshot)
+        syncLightModeToggle(snapshot)
         syncWebHost(snapshot)
         applyScreenAwake(snapshot)
     }
@@ -282,6 +288,14 @@ class MainActivity : AppCompatActivity() {
         syncingToggles = false
     }
 
+    /** `light_mode` 명령·자동 해제 폴백이 바꾼 경량 모드를 체크박스에 반영한다. */
+    private fun syncLightModeToggle(snapshot: RemoteSnapshot) {
+        if (binding.lightModeCheck.isChecked == snapshot.lightMode) return
+        syncingLightMode = true
+        binding.lightModeCheck.isChecked = snapshot.lightMode
+        syncingLightMode = false
+    }
+
     // ---- 패널 접기/펼치기 ----------------------------------------------------
 
     private fun toggleSettingsPanel() {
@@ -316,6 +330,12 @@ class MainActivity : AppCompatActivity() {
         binding.torrentWifiOnlyCheck.setOnCheckedChangeListener { _, checked ->
             TorrentSettingsStore.saveWifiOnly(this, checked)
         }
+        // 경량 모드(이미지 로딩 차단) — 기본 OFF. 캡차·이미지 실패가 감지되면 자동으로 해제된다.
+        binding.lightModeCheck.isChecked = RemoteSettings.loadLightMode(this)
+        binding.lightModeCheck.setOnCheckedChangeListener { _, checked ->
+            if (syncingLightMode) return@setOnCheckedChangeListener
+            RemoteWebContainer.applyLightMode(checked)
+        }
     }
 
     /** 토글을 저장소에 남겨 화면 회전·재생성·앱 재시작 뒤에도 유지되게 하고, 지금 창에 바로 반영한다. */
@@ -347,6 +367,21 @@ class MainActivity : AppCompatActivity() {
             attrs.screenBrightness = target
             window.attributes = attrs
         }
+        // 창 플래그와 함께 WebView 자체에도 keepScreenOn을 걸어 둔다(보강).
+        RemoteWebContainer.setKeepScreenOn(screenActive && plan.keepScreenOn)
+    }
+
+    /** 화면이 사라질 때 플래그를 지우고 밝기를 기기 기본값(`BRIGHTNESS_OVERRIDE_NONE`=-1f)으로 원복한다. */
+    private fun releaseScreenAwake() {
+        runCatching {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            val attrs = window.attributes
+            if (attrs.screenBrightness != ScreenAwakePolicy.BRIGHTNESS_OVERRIDE_NONE) {
+                attrs.screenBrightness = ScreenAwakePolicy.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = attrs
+            }
+        }
+        RemoteWebContainer.setKeepScreenOn(false)
     }
 
     // ---- 동작 -------------------------------------------------------------

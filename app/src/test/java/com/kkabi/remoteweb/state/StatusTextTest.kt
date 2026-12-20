@@ -43,7 +43,7 @@ class StatusTextTest {
     @Test
     fun `모드 줄은 폴링 간격과 화면 꺼짐 방지 상태를 보여준다`() {
         assertEquals(
-            "모드: 활성(3초 폴링) · 화면 꺼짐 방지 ON",
+            "모드: 활성(0.75~7초 폴링) · 화면 꺼짐 방지 ON",
             StatusText.modeLine(RemoteSnapshot()),
         )
         assertEquals(

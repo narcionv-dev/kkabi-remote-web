@@ -52,7 +52,7 @@ object StatusText {
     }
 
     /**
-     * 화면의 모드 줄. 예: `모드: 활성(3초 폴링) · 화면 꺼짐 방지 ON`
+     * 화면의 모드 줄. 예: `모드: 활성(0.75~7초 폴링) · 화면 꺼짐 방지 ON`
      * `sleep`·`standby`는 서비스를 끄지 않으므로, 완전 정지는 알림의 "중지"뿐임을 덧붙인다.
      */
     fun modeLine(snapshot: RemoteSnapshot): String {
@@ -62,13 +62,13 @@ object StatusText {
     }
 
     /**
-     * 상태 배지 옆 한 줄. 예: `릴레이 연결됨 · 화면 유지 · 활성(3초)`
+     * 상태 배지 옆 한 줄. 예: `릴레이 연결됨 · 화면 유지 · 활성(0.75~7초)`
      * 좁은 화면에서 두 줄까지 접히므로 항목은 세 개까지만 둔다.
      */
     fun stateChips(snapshot: RemoteSnapshot): String = listOf(
         if (snapshot.relayConfigured) "릴레이 연결됨" else "릴레이 미설정",
         if (snapshot.screenAwake) "화면 유지" else "화면 꺼짐 방지 OFF",
-        if (snapshot.standby) "절전(30초)" else "활성(3초)",
+        snapshot.mode.chipLabel,
     ).joinToString(" · ")
 
     /**
@@ -110,7 +110,7 @@ object StatusText {
     fun pollLine(snapshot: RemoteSnapshot, zone: ZoneId = ZoneId.systemDefault()): String {
         val report = snapshot.poll
             ?: return if (snapshot.relayUrl.isNotBlank() && snapshot.relayConfigured) {
-                "폴링: 아직 기록 없음(시작하면 3초마다 확인)"
+                "폴링: 아직 기록 없음(시작하면 작업 중 0.75초·유휴 7초 확인)"
             } else {
                 "폴링: 릴레이 미설정"
             }

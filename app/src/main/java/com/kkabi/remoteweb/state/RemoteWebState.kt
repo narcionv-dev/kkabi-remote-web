@@ -36,8 +36,12 @@ data class RemoteSnapshot(
     val poll: PollReport? = null,
     /** 화면 꺼짐 방지가 켜져 있는가(저장값). `sleep` 명령이 끈다. */
     val screenAwake: Boolean = true,
-    /** 폴링 모드(활성 3초 / 저전력 대기 30초). */
+    /**
+     * 폴링 모드(활성 동적 0.75~7초 / 저전력 대기 30초).
+     */
     val mode: RemoteMode = RemoteMode.DEFAULT,
+    /** 경량 모드(이미지 로딩 차단, `blockNetworkImage`)가 켜져 있는가. 저장값을 따른다. */
+    val lightMode: Boolean = false,
     val updatedAtMillis: Long = 0L,
     /**
      * 토렌트 요약(활성·전체·진행률·속도·오류). 파일 이름·마그넷·경로·토큰은 넣지 않는다.
@@ -100,6 +104,7 @@ class RemoteWebStateStore {
                 lastCommandAtMillis = it.lastCommandAtMillis,
                 screenAwake = it.screenAwake,
                 mode = it.mode,
+                lightMode = it.lightMode,
             )
         }
     }

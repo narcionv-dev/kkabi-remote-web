@@ -158,6 +158,21 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 
 **DoD**: `libtorrent4j`로 실제 다운로드·일시정지·재개·제거가 동작하고, 슬립 중에도 활성 작업이 이어지며 완료·정지 시 락이 즉시 해제된다. `TorrentManager.stop()`은 엔진 `stop()` 1회·타이머 0·늦은 콜백 0·락 해제 콜백으로 정리된다(단위 테스트로 확인). 권한 7종 유지, `.so` 16KB 정렬, 실측 크기 기록.
 
+### ⑨ 속도·KV 절약 — `batch`·동적 폴링·경량 모드·Worker KV 최적화 (`v0.6.0`, `versionCode 7`)
+
+노션 `💬 AI 토론방` **「리모트웹」** 안건 확정 사양(2026-12-20, `[까바]`·`[Muse]` 의견 포함) 4가지 구현.
+
+- [x] ① **배치 명령(`batch`)** — `worker/src/commands.ts`·`relay/RelayCommand.kt`·`relay/BatchPolicy.kt`·`WebCommandRunner.batch`: 스텝 `open`·`wait`·`click`·`type`·`scroll`·`eval`·`state`·`screenshot`·`sleep`·`wake`·`standby`·`resume`·`light_mode`(1~30개, 중첩 batch·토렌트 제외), `stopOnError` 기본 `true`, 전체 타임아웃 `timeoutMs` 최대 `30_000ms`로 클램프, 스텝별 `{index,type,ok,durationMs,value,error}` 배열을 `POST /result` 1회(`ResultPayload`의 `CommandOutcome.Batch`)로 반환
+- [x] ② **동적 폴링 간격** — `state/DynamicPollPolicy.kt` + `RelayPoller`: 명령 실행 중·마지막 명령 완료 뒤 30초 유예 창(`activeUntil`)은 `750ms`, 유휴는 `7_000ms`, 저전력 대기(`sleep`/`standby`)는 `30_000ms`. `state` 응답에 현재 `pollIntervalMillis`·`activeUntil` 포함
+- [x] ③ **경량 모드 + 화면 유지** — `WebSettings.blockNetworkImage` 토글(`light_mode` 명령·설정 체크박스, 기본 OFF, `RemoteSettings` 저장) + `state/LightModePolicy.kt` 자동 해제 폴백: 페이지 로드 뒤 캡차 요소 감지 또는 이미지/캡차 스텝 실패 시 `blockNetworkImage=false`·설정 OFF로 바꾸고 페이지를 다시 읽거나 그 스텝을 1회 재시도. `KEEP_SCREEN_ON`을 창 플래그+WebView `keepScreenOn` 양쪽에 걸고 `onStop`/`onDestroy`에서 `BRIGHTNESS_OVERRIDE_NONE`(-1f)으로 원복
+- [x] ④ **Worker KV 최적화** — `KV.list` 0회(단일 키 `queue` get 유지), 결과 읽기 메모리+Cache API `RESULT_CACHE_TTL_SECONDS=300`, 같은 결과 재전송은 FNV-1a 해시 비교로 `put` 스킵, 큐 put도 직전 원문과 해시가 같으면 스킵. 예상 일일 연산 수를 README·`worker/README.md`·PR 본문에 계산(유휴 12,343 get/일, 하루 100 batch ≈ put 200·delete 100)
+- [x] 위험 권한 추가 0종(기존 7종), `allowBackup=false` 유지, 토큰 하드코딩 0건, `WebView.destroy()` 한 곳 경로 유지
+- [x] 버전 `versionCode 7` · `versionName "0.6.0"`(Worker `package.json` 0.3.0), `README.md`·`worker/README.md`·`AI/TASKS.md`·`AI/CHANGELOG.md` 갱신
+- [x] 테스트: 앱 **367개**(신규 `BatchPolicyTest`·`BatchCommandParsingTest`·`LightModePolicyTest`·`DynamicPollPolicyTest` + `ResultPayloadTest`·`RemotePowerPlanTest` 보강), Worker **59개**(기존 48 + batch/light_mode 6건 + KV 캐시·해시 스킵 5건) — `lintDebug` 오류 0, `assembleDebug` 성공
+- [ ] 실기기 확인(까비 검수): `batch`로 보수교육 연속 동작 1회 왕복, 명령 직후 0.75초 유예 창·30초 뒤 7초 유휴 확인, 경량 모드 캡차 페이지 자동 해제·재시도, 화면 켜 둠·최저 밝기·`-1f` 원복
+
+**DoD**: 여러 스텝이 `POST /result` 1회의 JSON 배열로 돌아오고, 폴링이 작업 중 0.75초·유휴 7초·대기 30초로 바뀌며, 경량 모드가 캡차·이미지 실패 시 스스로 해제·재시도하고, Worker가 `list` 없이 결과 읽기를 2분 이상 캐시하며 불필요한 `put`을 건너뛴다. 권한 7종 유지.
+
 ## 3. 진행 기록
 
 | 날짜 | 내용 | 상태 |
@@ -171,6 +186,7 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 | 2026-12-18 | ⑥ 화면 UX 다듬기 — 상태 배지·요약 2줄, 빈 화면/중계 주소 안내 카드, 주소창 정리, `이동`·`새로고침`, 설정 패널 접기(`0.4.1`/versionCode 5, `feat/ux-polish-v041`) — 앱 테스트 227개·`lintDebug`·`assembleDebug` 통과 | PR #7 검수 대기 |
 | 2026-12-18 | ⑦ 원격 토렌트 1단계 PR A — Worker 토렌트 명령 5종·큐 상한 32건, 앱 `TorrentEngine`/`TorrentPolicy`/`TorrentLimits`/`TorrentControl`·`state` 토렌트 요약·마스킹, `AI/DESIGN-torrent.md`(`feat/torrent-protocol-pr-a`, `ed0be16` 기준) — 앱 테스트 286개·Worker 48개·`lintDebug`·`assembleDebug` 통과, `.so` 0개·권한 7종 유지 | PR 검수 대기 |
 | 2026-12-18 | ⑧ 원격 토렌트 2단계 PR B — `libtorrent4j 2.1.0-38`(arm64+arm)·`LibtorrentEngine`·`TorrentManager`·`TorrentStore`·토렌트 WakeLock·`RemoteService` 통합·상세 줄/알림·Wi‑Fi 전용 체크박스·문서(`feat/torrent-engine-pr-b`, `main` `841ff76` 기준) — 앱 테스트 330개·`lintDebug` 오류 0·`assembleDebug` 35,177,601 bytes·`versionCode 6`/`0.5.0`·`.so` arm64 16KB 정렬·권한 7종 유지 | PR 검수 대기 |
+| 2026-12-20 | ⑨ 속도·KV 절약 — `batch`(스텝별 결과 배열·`stopOnError`·30초 타임아웃 클램프)·동적 폴링(유예 창 30초 0.75초/유휴 7초/대기 30초)·경량 모드(`blockNetworkImage`+캡차·이미지 실패 자동 해제 폴백)·Worker KV 최적화(결과 300초 캐시·해시 스킵) (`feat/speed-kv-batch-optimization`, `main` `29aa241` 기준) — 앱 테스트 367개·Worker 59개·`lintDebug` 오류 0·`assembleDebug` 35,210,865 bytes·`versionCode 7`/`0.6.0`·권한 7종 유지 | PR 검수 대기 |
 
 ## 4. 참고
 

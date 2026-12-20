@@ -127,7 +127,7 @@ class PollReportTextTest {
     fun `화면 폴링 줄은 설정 여부에 따라 안내가 다르다`() {
         assertEquals("폴링: 릴레이 미설정", StatusText.pollLine(RemoteSnapshot(), utc))
         assertEquals(
-            "폴링: 아직 기록 없음(시작하면 3초마다 확인)",
+            "폴링: 아직 기록 없음(시작하면 작업 중 0.75초·유휴 7초 확인)",
             StatusText.pollLine(
                 RemoteSnapshot(relayUrl = "https://relay.example.workers.dev", relayConfigured = true),
                 utc,

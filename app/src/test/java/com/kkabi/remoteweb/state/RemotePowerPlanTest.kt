@@ -79,4 +79,20 @@ class RemotePowerPlanTest {
             data.keys,
         )
     }
+
+    @Test
+    fun `동적 폴링 간격·유예 창·경량 모드는 전달했을 때만 싣는다`() {
+        val data = RemotePowerPlan.statusData(
+            serviceRunning = true,
+            screenAwake = true,
+            mode = RemoteMode.ACTIVE,
+            activityVisible = true,
+            pollIntervalMillis = 750L,
+            activeUntilMillis = 123_456L,
+            lightMode = true,
+        )
+        assertEquals(750L, data["pollIntervalMillis"])
+        assertEquals(123_456L, data["activeUntil"])
+        assertEquals(true, data["lightMode"])
+    }
 }

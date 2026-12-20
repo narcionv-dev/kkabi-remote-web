@@ -10,6 +10,7 @@ import kotlin.contracts.contract
  *
  * 웹 조작: `open`·`click`·`type`·`scroll`·`eval`·`state`·`screenshot`
  * 기기 제어(v0.4.0): `sleep`·`wake`·`standby`·`resume`
+ * 속도·KV 절약(v0.6.0): `batch`(여러 스텝 묶음 실행)·`light_mode`(이미지 로딩 차단)
  * 원격 토렌트(v0.5.0 PR A — 계약·검증, 실행은 PR B): `torrent_add`·`torrent_status`·
  * `torrent_pause`·`torrent_resume`·`torrent_remove`
  */
@@ -25,6 +26,8 @@ enum class CommandName(val wire: String) {
     WAKE("wake"),
     STANDBY("standby"),
     RESUME("resume"),
+    BATCH("batch"),
+    LIGHT_MODE("light_mode"),
     TORRENT_ADD("torrent_add"),
     TORRENT_STATUS("torrent_status"),
     TORRENT_PAUSE("torrent_pause"),
@@ -45,6 +48,8 @@ enum class CommandName(val wire: String) {
             WAKE -> "깨우기"
             STANDBY -> "저전력 대기"
             RESUME -> "활성 복귀"
+            BATCH -> "배치 실행"
+            LIGHT_MODE -> "경량 모드"
             TORRENT_ADD -> "토렌트 추가"
             TORRENT_STATUS -> "토렌트 상태"
             TORRENT_PAUSE -> "토렌트 일시정지"
@@ -88,6 +93,12 @@ data class RelayCommand(
 
     /** `sleep`의 대기 전환 여부(기본 true — 저전력 폴링으로 내려가도 `wake`는 받는다). */
     val standby: Boolean get() = args.bool("standby") ?: true
+
+    /** `light_mode`의 켤지 여부. 검증에서 불리언 필수로 확인한다. */
+    val lightModeEnabled: Boolean get() = args.bool("enabled") ?: false
+
+    /** `batch`의 오류 시 중단 여부(기본 true). */
+    val batchStopOnError: Boolean get() = args.bool("stopOnError") ?: BatchPolicy.DEFAULT_STOP_ON_ERROR
 
     /** `torrent_add`의 원본 URI(마그넷 또는 HTTPS `.torrent` URL). 로그·저장에 절대 남기지 않는다. */
     val torrentUri: String? get() = args.str("uri")
@@ -230,6 +241,16 @@ object CommandParser {
         }
         CommandName.STATE, CommandName.SCREENSHOT -> null
         CommandName.SLEEP, CommandName.WAKE, CommandName.STANDBY, CommandName.RESUME -> null
+        CommandName.BATCH -> when (val parsed = BatchPolicy.parse(command)) {
+            is BatchParse.Ok -> null
+            is BatchParse.Invalid -> parsed.reason
+        }
+        CommandName.LIGHT_MODE ->
+            if (command.args["enabled"] !is Boolean) {
+                "light_mode의 enabled는 true/false여야 합니다"
+            } else {
+                null
+            }
         CommandName.TORRENT_ADD -> validateTorrentAdd(command)
         CommandName.TORRENT_STATUS -> {
             if (command.args.containsKey("id") && !TorrentPolicy.isValidId(command.args["id"] as? String)) {
