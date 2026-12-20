@@ -27,8 +27,10 @@ class PollBackoffTest {
     }
 
     @Test
-    fun `정상 주기는 3초다`() {
-        assertEquals(3_000L, RelayPoller.POLL_INTERVAL_MILLIS)
+    fun `실패 백오프는 3초에서 시작해 최대 60초를 넘지 않는다`() {
+        assertEquals(3_000L, PollBackoff.BASE_MILLIS)
+        assertEquals(7_000L, RelayPoller.IDLE_INTERVAL_MILLIS)
+        assertEquals(750L, RelayPoller.ACTIVE_INTERVAL_MILLIS)
         assertTrue(PollBackoff.MAX_MILLIS <= 5 * 60_000L)
     }
 }

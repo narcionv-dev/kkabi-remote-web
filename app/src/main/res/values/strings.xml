@@ -12,7 +12,7 @@
     <string name="torrent_wifi_only_label">Wi‑Fi에서만 토렌트 받기</string>
 
     <!-- 상단 요약(배지 · 폴링 · 마지막 명령) 기본 문구. 실제 값은 render에서 채운다. -->
-    <string name="label_chip_placeholder">릴레이 미설정 · 화면 유지 · 활성(3초)</string>
+    <string name="label_chip_placeholder">릴레이 미설정 · 화면 유지 · 활성(0.75~7초)</string>
     <string name="label_poll_summary_placeholder">폴링 · 아직 기록 없음</string>
     <string name="label_command_summary_placeholder">마지막 명령 · 없음</string>
 
@@ -23,6 +23,8 @@
     <!-- 화면 꺼짐 방지·최저 밝기 토글(기본 ON, 설정은 회전·재시작 뒤에도 유지) -->
     <string name="screen_keep_on_label">화면 꺼짐 방지</string>
     <string name="screen_dim_label">최저 밝기로 켜 두기</string>
+    <!-- 경량 모드(이미지 로딩 차단, 캡차·이미지 실패 시 자동 해제 폴백) -->
+    <string name="light_mode_label">경량 모드(이미지 로딩 차단)</string>
 
     <string name="label_url_prefix">URL: %1$s</string>
     <string name="label_title_prefix">제목: %1$s</string>

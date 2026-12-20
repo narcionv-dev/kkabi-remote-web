@@ -37,6 +37,7 @@ import com.kkabi.remoteweb.relay.WebCommandRunner
 import com.kkabi.remoteweb.state.FgsMode
 import com.kkabi.remoteweb.state.FgsTypePlan
 import com.kkabi.remoteweb.state.ActivityVisibility
+import com.kkabi.remoteweb.state.DynamicPollPolicy
 import com.kkabi.remoteweb.state.NotificationThrottle
 import com.kkabi.remoteweb.state.PlaybackProbe
 import com.kkabi.remoteweb.state.PlaybackStatus
@@ -73,7 +74,7 @@ import java.io.File
  *
  * - `foregroundServiceType="dataSync|mediaPlayback"` + `PARTIAL_WAKE_LOCK`(+ 가능하면 `WifiLock`)
  * - 알림에 현재 URL과 재생 상태/시간 표시, 알림의 "중지"로 정리
- * - 중계가 설정돼 있으면 [RelayPoller]가 3초 주기로 명령을 가져와 실행한다
+ * - 중계가 설정돼 있으면 [RelayPoller]가 동적으로 명령을 가져와 실행한다(작업 중·유예 창 30초 0.75초, 유휴 7초, 대기 30초)
  * - 정리는 [ServiceLifecycle]이 한 번만 허용하고, 실제 정리([cleanup])는 여기서 수행
  *
  * Android 15(API 35)부터 `dataSync` Foreground Service는 하루 6시간 제한이 있다.
@@ -141,7 +142,7 @@ class RemoteService : Service() {
     private var stateListener: ((RemoteSnapshot) -> Unit)? = null
     private var publishedUrl: String = ""
 
-    /** 지금 동작 모드(활성 3초 / 저전력 대기 30초). 저장값은 [RemoteModeStore]에 있다. */
+    /** 지금 동작 모드(활성 동적 0.75~7초 / 저전력 대기 30초). 저장값은 [RemoteModeStore]에 있다. */
     private var mode: RemoteMode = RemoteMode.DEFAULT
 
     /** 지금 선언된 Foreground Service 타입. 아직 `startForeground` 전이면 `null`. */
@@ -432,7 +433,7 @@ class RemoteService : Service() {
         if (!config.isConfigured) return null
         val token = SecretStoreFactory.get(this).getToken() ?: return null
         // 모드가 바뀌면(원격 standby·resume) 폴러를 다시 만들지 않고 다음 주기 간격만 바뀐다.
-        return RelayPollSettings(relayUrl = config.relayUrl, token = token, intervalMillis = mode.pollIntervalMillis)
+        return RelayPollSettings(relayUrl = config.relayUrl, token = token, mode = mode)
     }
 
     private fun publishRelayStatus(status: RelayStatus) {
@@ -469,7 +470,7 @@ class RemoteService : Service() {
         return currentStatus()
     }
 
-    /** `wake`: 화면 꺼짐 방지를 다시 잡고 활성(3초) 폴링으로 돌아온다. */
+    /** `wake`: 화면 꺼짐 방지를 다시 잡고 활성(동적 폴링)으로 돌아온다. */
     private fun applyWake(): Map<String, Any?> {
         val next = RemotePowerPlan.onWake(ScreenAwakeStore.load(this))
         ScreenAwakeStore.save(this, next)
@@ -479,7 +480,7 @@ class RemoteService : Service() {
             it.copy(
                 screenAwake = next.keepScreenOn,
                 mode = mode,
-                lastCommand = "원격 깨우기: 화면 꺼짐 방지 ON · 활성(3초 폴링)",
+                lastCommand = "원격 깨우기: 화면 꺼짐 방지 ON · 활성(0.75~7초 폴링)",
             )
         }
         ensureWakeLock()
@@ -506,19 +507,31 @@ class RemoteService : Service() {
         poller?.poke()
     }
 
-    /** 서비스·화면·모드의 지금 상태. `state` 응답의 `serviceRunning`·`screenAwake`·`standby`·`activityVisible`(+`torrent`). */
-    private fun currentStatus(): Map<String, Any?> = RemotePowerPlan.statusData(
-        serviceRunning = lifecycle.phase != ServicePhase.IDLE && lifecycle.phase != ServicePhase.STOPPING,
-        screenAwake = ScreenAwakeStore.load(this).keepScreenOn,
-        mode = mode,
-        activityVisible = ActivityVisibility.visible,
-        torrent = torrentManager?.summary(),
-    )
+    /** 서비스·화면·모드의 지금 상태. `state` 응답의 `serviceRunning`·`screenAwake`·`standby`·`activityVisible`(+`torrent`·`pollIntervalMillis`·`activeUntil`·`lightMode`). */
+    private fun currentStatus(): Map<String, Any?> {
+        val activePoller = poller
+        val pollInterval = activePoller?.currentIntervalMillis(mode)
+            ?: DynamicPollPolicy.intervalMillis(System.currentTimeMillis(), 0L, false, mode.standby)
+        return RemotePowerPlan.statusData(
+            serviceRunning = lifecycle.phase != ServicePhase.IDLE && lifecycle.phase != ServicePhase.STOPPING,
+            screenAwake = ScreenAwakeStore.load(this).keepScreenOn,
+            mode = mode,
+            activityVisible = ActivityVisibility.visible,
+            torrent = torrentManager?.summary(),
+            pollIntervalMillis = pollInterval,
+            activeUntilMillis = activePoller?.activeUntilMillis() ?: 0L,
+            lightMode = RemoteWebContainer.isLightModeEffective,
+        )
+    }
 
     /** 저장값을 앱 상태(화면 표시)에 반영한다. 토큰·URL은 건드리지 않는다. */
     private fun publishPowerState() {
         RemoteWebState.store.update {
-            it.copy(screenAwake = ScreenAwakeStore.load(this).keepScreenOn, mode = mode)
+            it.copy(
+                screenAwake = ScreenAwakeStore.load(this).keepScreenOn,
+                mode = mode,
+                lightMode = RemoteWebContainer.isLightModeEffective,
+            )
         }
     }
 

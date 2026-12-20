@@ -79,12 +79,18 @@ class RemoteWebStateStoreTest {
     fun `reset은 표시 상태를 지우고 UA 설정은 남긴다`() {
         val store = RemoteWebStateStore()
         store.update {
-            it.copy(phase = ServicePhase.RUNNING, url = "https://a.test/", uaMode = UserAgentMode.MOBILE)
+            it.copy(
+                phase = ServicePhase.RUNNING,
+                url = "https://a.test/",
+                uaMode = UserAgentMode.MOBILE,
+                lightMode = true,
+            )
         }
         store.reset()
         val snapshot = store.snapshot()
         assertEquals(ServicePhase.IDLE, snapshot.phase)
         assertEquals("", snapshot.url)
         assertEquals(UserAgentMode.MOBILE, snapshot.uaMode)
+        assertEquals(true, snapshot.lightMode)
     }
 }

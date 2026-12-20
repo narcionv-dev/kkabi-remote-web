@@ -32,6 +32,13 @@ export interface Env {
 export const DEFAULT_COMMAND_TTL_SECONDS = 120;
 export const DEFAULT_RESULT_TTL_SECONDS = 600;
 /**
+ * 결과 읽기 캐시 유지 시간(초) — 2분 이상 캐시 한다.
+ * 결과는 한 번 저장되면 바뀌지 않으므로(명령 id당 1건) 읽기 경로는 메모리 → Cache API → KV 순으로 본다.
+ * 같은 결과를 여러 번 조회해도 KV get은 첫 1회만 나간다.
+ */
+export const RESULT_CACHE_TTL_SECONDS = 300;
+const MAX_MEMORY_RESULTS = 128;
+/**
  * 대기 명령 상한(v0.5.0 PR A).
  *
  * 앱이 30초 대기(저전력) 중일 때도 큐가 무한정 불어나 KV 값·비용이 커지지 않게 막는다.
@@ -69,7 +76,17 @@ export function resultKey(id: string): string {
 type QueueLoad =
   | { state: "empty" }
   | { state: "broken" }
-  | { state: "ok"; items: RelayCommand[] };
+  | { state: "ok"; items: RelayCommand[]; raw: string };
+
+/** 짧은 문자열 해시(FNV-1a, 결정적). 같은 내용이면 KV put을 건너뛰는 비교에만 쓴다. */
+export function contentHash(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
 
 /** 배열 안의 값 하나를 검증해 명령으로 정규화한다. 깨진 값은 null. */
 function normalizeCommand(value: unknown): RelayCommand | null {
@@ -110,7 +127,7 @@ async function loadQueue(env: Env): Promise<QueueLoad> {
     const command = normalizeCommand(entry);
     if (command !== null) items.push(command);
   }
-  return { state: "ok", items };
+  return { state: "ok", items, raw };
 }
 
 function isExpired(command: RelayCommand, ttl: number, now: number): boolean {
@@ -141,8 +158,18 @@ export async function enqueueCommand(env: Env, command: RelayCommand): Promise<E
   items.push(command);
   items.sort(byAge);
 
-  await env.CMDQ.put(QUEUE_KEY, JSON.stringify(items), { expirationTtl: kvTtlSeconds(env) });
+  await writeQueueIfChanged(env, items, loaded.state === "ok" ? loaded.raw : null);
   return { ok: true };
+}
+
+/**
+ * 큐 배열을 KV에 쓴다. 직전 원문과 해시가 같으면 put을 건너뛴다(불필요한 write 0회).
+ * 직전 원문을 모르면(새 키·깨진 값) 그냥 쓴다.
+ */
+async function writeQueueIfChanged(env: Env, items: RelayCommand[], previousRaw: string | null): Promise<void> {
+  const body = JSON.stringify(items);
+  if (previousRaw !== null && contentHash(body) === contentHash(previousRaw)) return;
+  await env.CMDQ.put(QUEUE_KEY, body, { expirationTtl: kvTtlSeconds(env) });
 }
 
 /**
@@ -174,23 +201,155 @@ export async function takeNextCommand(env: Env): Promise<RelayCommand | null> {
   if (rest.length === 0) {
     await env.CMDQ.delete(QUEUE_KEY);
   } else {
-    await env.CMDQ.put(QUEUE_KEY, JSON.stringify(rest), { expirationTtl: kvTtlSeconds(env) });
+    await writeQueueIfChanged(env, rest, loaded.raw);
   }
   return next;
 }
 
-export async function saveResult(env: Env, result: RelayResult): Promise<void> {
-  await env.RESULTS.put(resultKey(result.id), JSON.stringify(result), {
-    expirationTtl: resultTtlSeconds(env),
-  });
+// ---- 결과 캐시(메모리 + Cache API) ----------------------------------------
+
+interface ResultCacheEntry {
+  value: string;
+  hash: string;
+  expiresAt: number;
 }
 
-export async function readResult(env: Env, id: string): Promise<RelayResult | null> {
-  const raw = await env.RESULTS.get(resultKey(id));
-  if (raw === null) return null;
+/** KV 네임스페이스 바인딩별 메모리 캐시(테스트의 새 env와 섞이지 않게 WeakMap). */
+const resultCaches = new WeakMap<object, Map<string, ResultCacheEntry>>();
+
+function resultCacheFor(env: Env): Map<string, ResultCacheEntry> {
+  const key = env.RESULTS as unknown as object;
+  let cache = resultCaches.get(key);
+  if (!cache) {
+    cache = new Map<string, ResultCacheEntry>();
+    resultCaches.set(key, cache);
+  }
+  return cache;
+}
+
+function pruneResultCache(cache: Map<string, ResultCacheEntry>, now: number): void {
+  if (cache.size <= MAX_MEMORY_RESULTS) return;
+  for (const [id, entry] of cache) {
+    if (entry.expiresAt <= now) cache.delete(id);
+  }
+  while (cache.size > MAX_MEMORY_RESULTS) {
+    const oldest = cache.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+type EdgeCache = {
+  match(request: Request): Promise<Response | undefined>;
+  put(request: Request, response: Response): Promise<void>;
+};
+
+function edgeCache(): EdgeCache | null {
+  try {
+    const holder = globalThis as unknown as { caches?: { default?: EdgeCache } };
+    return holder.caches?.default ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function resultCacheRequest(id: string): Request {
+  // 인증 토큰·원본 URL을 캐시 키에 넣지 않는다. result id만 쓴다.
+  return new Request(`https://kkabi-remote-web-cache.invalid/result/${encodeURIComponent(id)}`);
+}
+
+function parseStoredResult(raw: string): RelayResult | null {
   try {
     return JSON.parse(raw) as RelayResult;
   } catch {
     return null;
   }
+}
+
+export async function saveResult(env: Env, result: RelayResult): Promise<void> {
+  const body = JSON.stringify(result);
+  const hash = contentHash(body);
+  const ttl = resultTtlSeconds(env);
+  const now = Date.now();
+  const cache = resultCacheFor(env);
+
+  // 같은 결과를 다시 받은 경우(중복 전송) 해시가 같으면 KV put을 건너뛴다.
+  const cached = cache.get(result.id);
+  if (cached && cached.hash === hash && cached.expiresAt > now) return;
+
+  await env.RESULTS.put(resultKey(result.id), body, { expirationTtl: ttl });
+  const cacheTtl = Math.min(RESULT_CACHE_TTL_SECONDS, ttl);
+  cache.set(result.id, { value: body, hash, expiresAt: now + cacheTtl * 1000 });
+  pruneResultCache(cache, now);
+
+  const edge = edgeCache();
+  if (edge) {
+    try {
+      await edge.put(
+        resultCacheRequest(result.id),
+        new Response(body, {
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": `public, max-age=${cacheTtl}`,
+          },
+        }),
+      );
+    } catch {
+      // Cache API가 없는 런타임(테스트 등)에서는 메모리 캐시만 쓴다.
+    }
+  }
+}
+
+export async function readResult(env: Env, id: string): Promise<RelayResult | null> {
+  const now = Date.now();
+  const cache = resultCacheFor(env);
+  const cached = cache.get(id);
+  if (cached) {
+    if (cached.expiresAt > now) return parseStoredResult(cached.value);
+    cache.delete(id);
+  }
+
+  const edge = edgeCache();
+  const request = resultCacheRequest(id);
+  if (edge) {
+    try {
+      const hit = await edge.match(request);
+      if (hit) {
+        const body = await hit.text();
+        const parsed = parseStoredResult(body);
+        if (parsed !== null) {
+          const cacheTtl = Math.min(RESULT_CACHE_TTL_SECONDS, resultTtlSeconds(env));
+          cache.set(id, { value: body, hash: contentHash(body), expiresAt: now + cacheTtl * 1000 });
+          pruneResultCache(cache, now);
+          return parsed;
+        }
+      }
+    } catch {
+      // 캐시 조회 실패는 KV 조회로 넘어간다.
+    }
+  }
+
+  const raw = await env.RESULTS.get(resultKey(id));
+  if (raw === null) return null;
+  const parsed = parseStoredResult(raw);
+  if (parsed === null) return null;
+  const cacheTtl = Math.min(RESULT_CACHE_TTL_SECONDS, resultTtlSeconds(env));
+  cache.set(id, { value: raw, hash: contentHash(raw), expiresAt: now + cacheTtl * 1000 });
+  pruneResultCache(cache, now);
+  if (edge) {
+    try {
+      await edge.put(
+        request,
+        new Response(raw, {
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": `public, max-age=${cacheTtl}`,
+          },
+        }),
+      );
+    } catch {
+      // 무시 — 다음 조회는 KV에서 읽는다.
+    }
+  }
+  return parsed;
 }

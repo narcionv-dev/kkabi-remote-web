@@ -58,7 +58,7 @@ object PollReportText {
     fun clock(millis: Long, zone: ZoneId = ZoneId.systemDefault()): String =
         CLOCK.format(Instant.ofEpochMilli(millis).atZone(zone))
 
-    /** 화면 상태 카드의 폴링 줄. 예: `폴링: 정상 대기 · 최근 13:12:33 · 3초 뒤 확인` */
+    /** 화면 상태 카드의 폴링 줄. 예: `폴링: 정상 대기 · 최근 13:12:33 · 7초 뒤 확인` */
     fun line(report: PollReport, zone: ZoneId = ZoneId.systemDefault()): String {
         val prefix = "폴링: "
         return when (report.phase) {

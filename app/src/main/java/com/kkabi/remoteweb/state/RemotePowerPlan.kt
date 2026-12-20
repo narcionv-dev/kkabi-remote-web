@@ -39,6 +39,9 @@ object RemotePowerPlan {
         mode: RemoteMode,
         activityVisible: Boolean,
         torrent: TorrentSummary? = null,
+        pollIntervalMillis: Long? = null,
+        activeUntilMillis: Long? = null,
+        lightMode: Boolean? = null,
     ): Map<String, Any?> {
         val data = linkedMapOf<String, Any?>(
             "serviceRunning" to serviceRunning,
@@ -46,8 +49,11 @@ object RemotePowerPlan {
             "standby" to mode.standby,
             "activityVisible" to activityVisible,
             "mode" to mode.wire,
-            "pollIntervalMillis" to mode.pollIntervalMillis,
+            "pollIntervalMillis" to (pollIntervalMillis ?: mode.pollIntervalMillis),
         )
+        // 동적 폴링 유예 창·경량 모드 상태는 서비스가 알려 줄 때만 싣는다(기존 호출부·테스트의 키 집합 유지).
+        if (activeUntilMillis != null) data["activeUntil"] = activeUntilMillis
+        if (lightMode != null) data["lightMode"] = lightMode
         // 토렌트 요약은 전달됐을 때만 싣는다(기존 호출부·테스트의 키 집합 유지).
         // 엔진이 없는 경우의 0 요약은 StateProbe.merge가 채운다.
         if (torrent != null) data["torrent"] = torrent.toStateMap()

@@ -28,7 +28,7 @@ object WebHostPlan {
      * 화면이 상태를 그릴 때([com.kkabi.remoteweb.ui.MainActivity] `render`).
      *
      * 서비스가 실행 중(`phase` STARTING·RUNNING)이고 WebView가 살아 있고 화면이 앞에 있을 때만
-     * 화면 자리에 붙인다. 이미 붙어 있으면 [WebHostAction.LEAVE] — 상태 갱신은 폴링 주기(3초)와
+     * 화면 자리에 붙인다. 이미 붙어 있으면 [WebHostAction.LEAVE] — 상태 갱신은 폴링 주기(0.75~7초)와
      * 명령마다 여러 번 오므로 여기서 매번 옮기면 화면이 흔들린다.
      *
      * `screenActive == false`(뒤로 간 화면에 늦게 도착한 상태 갱신)이면 붙이지 않는다 —

@@ -13,7 +13,7 @@ class StatusTextUiTest {
     @Test
     fun `상태 칩은 릴레이·화면·모드를 한 줄로 보여 준다`() {
         assertEquals(
-            "릴레이 연결됨 · 화면 유지 · 활성(3초)",
+            "릴레이 연결됨 · 화면 유지 · 활성(0.75~7초)",
             StatusText.stateChips(RemoteSnapshot(relayConfigured = true)),
         )
         assertEquals(

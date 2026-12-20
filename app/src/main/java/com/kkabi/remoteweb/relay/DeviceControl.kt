@@ -18,7 +18,7 @@ interface DeviceControl {
     /** 화면 설정은 그대로 두고 저전력 대기(30초 폴링)로 내린다. */
     fun standby(): Map<String, Any?>
 
-    /** 화면 설정은 그대로 두고 활성(3초 폴링)으로 돌아온다. */
+    /** 화면 설정은 그대로 두고 활성(동적 0.75~7초 폴링)으로 돌아온다. */
     fun resume(): Map<String, Any?>
 
     /** `state` 응답에 싣는 기기 상태(`serviceRunning`·`screenAwake`·`standby`·`activityVisible`). */

@@ -2,6 +2,73 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-20 · 속도·KV 절약 최적화 (`0.6.0` / `versionCode 7`) · `feat/speed-kv-batch-optimization`
+
+**범위**: 노션 `💬 AI 토론방` **「리모트웹」** 안건 확정 사양(2026-12-20, `[까바]`·`[Muse]` 의견 포함) 네 가지 —
+① 배치 명령(`batch`) ② 동적 폴링 간격 ③ 경량 모드 + 화면 유지 ④ Worker KV `put/list` 최적화.
+`main` `29aa241` 기준이며, 위험 권한 추가 0종(7종 유지), `allowBackup=false`·토큰 비저장·`WebView.destroy()` 한 곳 경로는 그대로다.
+
+### A. 배치 명령 `batch` / `eval` 묶음 실행
+
+- `worker/src/commands.ts`: `ALLOWED_COMMANDS` 18종(`batch`·`light_mode` 추가), `BATCH_STEP_COMMANDS`(open·wait·click·type·scroll·eval·state·screenshot·sleep·wake·standby·resume·light_mode — 중첩 batch·토렌트 제외), `MAX_BATCH_STEPS=30`, `MAX_BATCH_TIMEOUT_MS=30_000`, `validateBatchArgs`/`validateBatchStep`(steps 1~30, `stopOnError` 불리언, `timeoutMs` 양수, `wait.ms` 0~30,000, 평평한 인자·`args` 객체 둘 다 수용, 스텝별 인자 재검증)
+- `app/.../relay/RelayCommand.kt`: `CommandName.BATCH("batch")`·`LIGHT_MODE("light_mode")` + `CommandParser.validate`(Worker와 같은 규칙 이중 검증)
+- `app/.../relay/BatchPolicy.kt`(신규, 순수 Kotlin): 요청 파싱, `stopOnError` 기본 `true`, `timeoutMs` 기본·상한 `30_000ms` 클램프, 스텝 결과 `{ index(0부터), type, ok, durationMs, value, error }`, 전체 결과 조립(첫 실패 스텝 요약)
+- `app/.../relay/WebCommandRunner.kt`: `batch` 순차 실행기 — 전체 타임아웃 타이머(30초 상한), `stopOnError`면 첫 실패에서 중단, `wait` 스텝(남은 예산으로 클램프), 스텝별 소요 시간 기록, 결과를 **한 번의 콜백**으로 반환 → `POST /result` 1회
+- `app/.../relay/CommandOutcome.kt`·`ResultPayload`: `CommandOutcome.Batch` — `data`가 스텝 결과의 **단일 JSON 배열**, `ok`는 모든 실행 스텝 성공 여부, `error`는 첫 실패 요약
+- Worker 결과 검증(`parseResultInput`)은 `data` 배열을 그대로 허용한다(기존 계약 변경 없음)
+
+### B. 동적 폴링 간격(30초 유예 창 `activeUntil`)
+
+- `app/.../state/DynamicPollPolicy.kt`(신규): 작업 실행 중·마지막 명령 완료 뒤 30초 유예 창은 **750ms**, 유휴(활성)는 **7,000ms**, 저전력 대기(`sleep`·`standby`)는 **30,000ms**, 하한 500ms. `activeUntil(completedAt)=completedAt+30_000`, `intervalMillis(now, activeUntil, executing, standby)`
+- `relay/RelayPoller.kt`: `RelayPollSettings(relayUrl, token, mode)`로 변경. 명령 완료 시 `activeUntil`을 지금+30초로 연장하고 다음 간격을 동적 계산(결과 전송 직후 750ms, 대기 모드면 30초). 시작 직후에도 30초 유예 창을 연다. `executing`·`standby`·`activeUntil`는 volatile로 노출
+- `service/RemoteService.kt`: `state` 응답에 현재 `pollIntervalMillis`(동적)·`activeUntil`(epoch ms)·`lightMode` 추가(`RemotePowerPlan.statusData` 선택 인자 — 기존 호출부 키 집합 유지)
+- `state/RemoteMode.kt`·`StatusText.kt`·`strings.xml`: 표기를 `활성(0.75~7초 폴링)`·`활성(0.75~7초)`로 정리(대기 30초는 그대로)
+- 실패 시 지수 백오프(3→6→12…60초)는 그대로 유지
+
+### C. 경량 모드(`blockNetworkImage`) + 화면 유지
+
+- `state/LightModePolicy.kt`(신규): 페이지 프로브 스크립트(캡차 요소·로딩 실패 이미지 참고값), 이미지/캡차 selector·실패 사유 판단, 프로브 파싱
+- `web/RemoteWebContainer.kt`: `applyLightMode(enabled)`(settings `blockNetworkImage`, `RemoteSettings` 저장, `RemoteSnapshot.lightMode` 갱신), `fallbackFromLightMode(reason)`(설정 OFF로 되돌리고 상태 문구 기록), `isLightModeEffective`
+  - 페이지 로드 뒤 경량 모드면 프로브 실행 → 캡차 요소 감지 시 자동 해제 + 페이지 1회 다시 읽기(재로딩 후 완료 이벤트를 보내 `open`·batch `open` 스텝이 재시도된 페이지를 기다림)
+  - `click`·`type`·`scroll`(단일·batch 스텝 모두) 실패가 이미지/캡차 때문으로 보이면 자동 해제 + 페이지 재로딩 뒤 그 스텝을 **1회만** 재시도(`failOrRetryLight`)
+- `web/RemoteSettings.kt`·`MainActivity`·`activity_main.xml`: 설정 체크박스 `경량 모드(이미지 로딩 차단)`(기본 OFF), `light_mode` 명령·자동 해제와 체크박스 동기화
+- 화면 유지 보강: `applyScreenAwake`가 창 `FLAG_KEEP_SCREEN_ON`과 함께 WebView `keepScreenOn`을 설정하고, `onStop`·`onDestroy`(`releaseScreenAwake`)에서 플래그를 지우고 `screenBrightness`를 `BRIGHTNESS_OVERRIDE_NONE`(-1f)으로 정확히 원복. 최저 밝기 0.01f 유지
+
+### D. Worker KV `put/list` 최적화
+
+- `worker/src/store.ts`
+  - `KV.list`: 0회(이미 단일 키 `queue` get 구조 — 유지). `writeQueueIfChanged`: 직전 원문과 FNV-1a 해시가 같으면 `put` 생략
+  - 결과 읽기 캐시: KV 네임스페이스별 메모리 캐시(WeakMap, 최대 128건) → Cache API(`caches.default`, `Cache-Control: max-age=300`) → KV 순. `RESULT_CACHE_TTL_SECONDS=300`(2분 이상)
+  - `saveResult`: 같은 내용 재전송은 해시 비교로 KV `put` 0회. 결과가 바뀐 경우만 put
+  - 하트비트·상태 저장 경로 없음(`/health`는 무저장). Worker `package.json` 0.3.0
+- 예상 일일 연산 수(무료 한도 읽기 100,000·쓰기 1,000·삭제 1,000·list 1,000): 유휴 7초 폴링 12,343 get/일(고정 3초 28,800의 약 43%), 하루 100명령 ≈ 16,000 get/일(16%). 하루 100 batch(큐가 매번 빔) ≈ enqueue put 100 + 결과 put 100 + pop delete 100 → put 200/일(20%), delete 100/일. `batch`로 4스텝을 묶으면 명령·결과 쓰기 약 1/4. 아래 README·`worker/README.md`에 동일 내용 기재
+
+### E. 버전·문서
+
+- `app/build.gradle.kts`: `versionCode = 7`, `versionName = "0.6.0"`; `worker/package.json` `0.3.0`
+- `README.md`(v0.6.0 기능·명령 표 `batch`/`light_mode`·동적 폴링·KV 연산 수), `worker/README.md`, `AI/TASKS.md` ⑨ 마일스톤·진행 기록, 이 파일
+
+### 검증 결과
+
+| 항목 | 결과 |
+| --- | --- |
+| `./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug` | **BUILD SUCCESSFUL** |
+| 앱 단위 테스트 | 통과 — **367개**, 실패 0 (신규 `BatchPolicyTest`·`BatchCommandParsingTest`·`LightModePolicyTest`·`DynamicPollPolicyTest`, 보강 `ResultPayloadTest`·`RemotePowerPlanTest` 등) |
+| `lintDebug` | 통과 — 오류 0 (경고 8: 기존 스타일 경고) |
+| `assembleDebug` | 성공 — `app-debug.apk` **35,210,865 bytes**(0.5.0 35,177,601B 대비 +33,264B), `versionCode 7` / `versionName 0.6.0`, SHA-256 `28a31fe823c757e4d27a4b49f034a11b256af7524c9253f9fdc7586ea0033ac9` |
+| APK 권한(`aapt2 dump permissions`) | 기존 7종 그대로(`INTERNET`·`ACCESS_NETWORK_STATE`·`FOREGROUND_SERVICE`·`FOREGROUND_SERVICE_DATA_SYNC`·`FOREGROUND_SERVICE_MEDIA_PLAYBACK`·`POST_NOTIFICATIONS`·`WAKE_LOCK`) + androidx 자동 `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`. 추가 0종, 위험 권한 0건 |
+| Worker `npm run typecheck` | 통과 — `tsc --noEmit`(src·test) |
+| Worker `npm test` (Node 22.24) | 통과 — **59개** (기존 48 + 신규 11: batch/light_mode 6 · KV 최적화 5) |
+| 보안·누수 규칙 | 위험 권한 0·`allowBackup=false` 유지·토큰 하드코딩 0·`WebView.destroy()` 경로 유지. untracked `hs_err_pid41.log`/`replay_pid41.log`·`.github/`는 커밋하지 않음 |
+
+### 남은 점검 (병합 후 / 실기기 까비 검수)
+
+- 이 환경에는 실기기·에뮬레이터가 없어 `WebView` 실제 동작(경량 모드 이미지 차단·캡차 자동 해제 재시도, batch 실행 시간, KEEP_SCREEN_ON·밝기 -1f 원복)은 빌드·단위 테스트·정적 검사로만 확인했다
+- 실기기: `batch`(open→wait→click→eval 등) 결과 JSON 배열 1회 왕복, 명령 완료 후 0.75초 유예 창과 30초 뒤 유휴 7초 전환, `sleep`/`wake` 30초↔동적 복귀, 캡차 페이지 자동 해제·재시도, 화면 켜 둠·최저 밝기·원복
+- Worker 재배포 후 실서버에서 `batch`·`light_mode` 왕복과 KV 사용량 확인(까비·주민균 님 측)
+- PR 단계 규칙대로 APK는 사람에게 전달하지 않는다
+
+
 ## 2026-12-18 · 원격 토렌트 2단계 PR B (엔진·서비스 통합, `0.5.0` / `versionCode 6`) · `feat/torrent-engine-pr-b`
 
 **범위**: `AI/DESIGN-torrent.md`(2026-12-18 까비 검수 확정 §14)의 **PR B**다. `main` `841ff76`에서 분기했고,

@@ -304,6 +304,14 @@
         </LinearLayout>
 
         <CheckBox
+            android:id="@+id/lightModeCheck"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/light_mode_label"
+            android:textColor="@color/text_primary"
+            android:textSize="12sp" />
+
+        <CheckBox
             android:id="@+id/torrentWifiOnlyCheck"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
