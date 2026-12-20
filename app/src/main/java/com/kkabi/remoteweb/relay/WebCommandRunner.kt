@@ -194,11 +194,8 @@ class WebCommandRunner(
 
             if (step.isWait) {
                 val remaining = (budget - elapsed).coerceAtLeast(0L)
+                // ms 0은 Worker 계약상 정상 값(0~30,000)이다 — 0이면 곧바로 성공으로 다음 스텝으로 간다.
                 val waitMs = step.waitMs.coerceAtMost(remaining)
-                if (waitMs <= 0L) {
-                    completeStep(step, false, null, BatchPolicy.timeoutError(budget))
-                    return
-                }
                 val waiter = Runnable {
                     if (!finished) completeStep(step, true, mapOf("waitedMs" to waitMs), null)
                 }

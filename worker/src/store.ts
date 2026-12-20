@@ -88,6 +88,23 @@ export function contentHash(text: string): string {
   return hash.toString(16).padStart(8, "0");
 }
 
+/**
+ * 결과 내용 해시 — 서버 시각(`at`)은 `POST /result`마다 새로 찍히므로 비교에서 뺀다.
+ * 그래서 같은 명령 id의 결과를 같은 내용으로 다시 받았을 때(중복 전송)만 해시가 같아진다.
+ * (`at`을 넣으면 재전송도 매번 다른 해시가 돼 put 스킵이 동작하지 않는다.)
+ */
+export function resultContentHash(result: RelayResult): string {
+  return contentHash(
+    JSON.stringify({
+      id: result.id,
+      cmd: result.cmd ?? null,
+      ok: result.ok,
+      data: result.data ?? null,
+      error: result.error ?? null,
+    }),
+  );
+}
+
 /** 배열 안의 값 하나를 검증해 명령으로 정규화한다. 깨진 값은 null. */
 function normalizeCommand(value: unknown): RelayCommand | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
@@ -168,7 +185,8 @@ export async function enqueueCommand(env: Env, command: RelayCommand): Promise<E
  */
 async function writeQueueIfChanged(env: Env, items: RelayCommand[], previousRaw: string | null): Promise<void> {
   const body = JSON.stringify(items);
-  if (previousRaw !== null && contentHash(body) === contentHash(previousRaw)) return;
+  // 원문을 그대로 비교한다 — 32비트 해시 충돌이면 바뀐 큐를 안 쓰게 돼 같은 명령이 재배달될 수 있다.
+  if (previousRaw !== null && body === previousRaw) return;
   await env.CMDQ.put(QUEUE_KEY, body, { expirationTtl: kvTtlSeconds(env) });
 }
 
@@ -268,7 +286,7 @@ function parseStoredResult(raw: string): RelayResult | null {
 
 export async function saveResult(env: Env, result: RelayResult): Promise<void> {
   const body = JSON.stringify(result);
-  const hash = contentHash(body);
+  const hash = resultContentHash(result);
   const ttl = resultTtlSeconds(env);
   const now = Date.now();
   const cache = resultCacheFor(env);
@@ -319,7 +337,7 @@ export async function readResult(env: Env, id: string): Promise<RelayResult | nu
         const parsed = parseStoredResult(body);
         if (parsed !== null) {
           const cacheTtl = Math.min(RESULT_CACHE_TTL_SECONDS, resultTtlSeconds(env));
-          cache.set(id, { value: body, hash: contentHash(body), expiresAt: now + cacheTtl * 1000 });
+          cache.set(id, { value: body, hash: resultContentHash(parsed), expiresAt: now + cacheTtl * 1000 });
           pruneResultCache(cache, now);
           return parsed;
         }
@@ -334,7 +352,7 @@ export async function readResult(env: Env, id: string): Promise<RelayResult | nu
   const parsed = parseStoredResult(raw);
   if (parsed === null) return null;
   const cacheTtl = Math.min(RESULT_CACHE_TTL_SECONDS, resultTtlSeconds(env));
-  cache.set(id, { value: raw, hash: contentHash(raw), expiresAt: now + cacheTtl * 1000 });
+  cache.set(id, { value: raw, hash: resultContentHash(parsed), expiresAt: now + cacheTtl * 1000 });
   pruneResultCache(cache, now);
   if (edge) {
     try {

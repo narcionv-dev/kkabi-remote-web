@@ -27,6 +27,7 @@ import {
   RESULT_CACHE_TTL_SECONDS,
   contentHash,
   resultKey,
+  saveResult,
 } from "../src/store.ts";
 
 const TOKEN = "test-token-0123456789abcdef";
@@ -928,6 +929,16 @@ test("같은 결과를 다시 저장하면 해시 비교로 KV put을 건너뛴�
   // 내용이 바뀌면 다시 쓴다.
   await call(env, { method: "POST", path: "/result", body: { ...body, data: { value: 2 } } });
   assert.equal(results.counts.put, 2);
+});
+
+test("같은 내용의 결과는 서버 시각(at)이 달라도 KV put을 건너뛴다", async () => {
+  const { env, results } = makeEnv();
+  const base = { id: "dup_at", cmd: "state" as const, ok: true, data: { value: 1 }, error: null };
+  await saveResult(env, { ...base, at: 1_000 });
+  await saveResult(env, { ...base, at: 2_000 });
+  assert.equal(results.counts.put, 1, "at만 다른 같은 내용은 put 0회");
+  await saveResult(env, { ...base, data: { value: 2 }, at: 3_000 });
+  assert.equal(results.counts.put, 2, "내용이 바뀌면 다시 쓴다");
 });
 
 // ---- 결과 ----------------------------------------------------------------

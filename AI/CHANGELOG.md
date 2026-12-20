@@ -48,6 +48,12 @@
 - `app/build.gradle.kts`: `versionCode = 7`, `versionName = "0.6.0"`; `worker/package.json` `0.3.0`
 - `README.md`(v0.6.0 기능·명령 표 `batch`/`light_mode`·동적 폴링·KV 연산 수), `worker/README.md`, `AI/TASKS.md` ⑨ 마일스톤·진행 기록, 이 파일
 
+### F. 검수 보완 (까비 — PR #10 병합 `2142aa5` 뒤 후속 커밋)
+
+- `worker/src/store.ts` `resultContentHash`: 결과 중복 판정 해시에서 서버가 요청마다 새로 찍는 `at`을 제외 — 종전에는 같은 내용을 다시 보내도 `at`이 달라 해시가 달라져 `saveResult`의 KV `put` 스킵이 실전에서 거의 걸리지 않았고 테스트도 간헐 실패했다. 회귀 테스트 1건 추가(`at`만 다른 같은 내용 → put 0회, 내용 변경 → put).
+- `worker/src/store.ts` `writeQueueIfChanged`: 32비트 FNV-1a 해시 대신 원문 문자열 정확 비교(해시 충돌 시 바뀐 큐를 쓰지 않아 같은 명령이 재배달될 수 있던 이론적 경로 제거).
+- `app/.../relay/WebCommandRunner.kt` `batch`: `wait` 스텝 `ms:0`이 Worker 계약(0~30,000)과 달리 "전체 시간 초과" 실패로 처리되던 경계 버그 수정(0이면 바로 성공).
+
 ### 검증 결과
 
 | 항목 | 결과 |
