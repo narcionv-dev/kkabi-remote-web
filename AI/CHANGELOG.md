@@ -73,6 +73,18 @@
 - 10회 open/close `dumpsys meminfo` 실측 추세
 - Worker PR B #11 배포 후 `/status`·`/next` 힌트·`/result` 타임라인 왕복
 
+## 2026-12-22 · v0.7.0 PR B (Worker · 릴레이) — `/status` 관측·`commandId` 만료/타임라인·`kvEstimate`
+
+**범위**: Worker 코드만(`worker/`). Android 코드·앱 버전은 건드리지 않았다(까바 측 PR A와 병렬).
+방향은 **안 A(기존 KV 유지, 최소 변경)** — DO+SQLite(안 B)는 후속 검토로 남긴다.
+
+- `worker/src/index.ts`: `GET /status` 라우트(기존 `timingSafeEqual` Bearer 인증), `/next`·`/result` 관측 기록과 선택 상태 필드 수용, `/next` 응답에 `pickedUpAt` 덧붙임, `GET /result/:id` 404에 `Retry-After: 1`·`hint`와 성공 응답 `x-result-source` 헤더
+- `worker/src/store.ts`: 아이솔레이트 메모리 전용 관측 런타임(`lastPollAt`·`mode`·`lastCommandAt`·`lastCommandFinishedAt`·`lastErrorAt`·`queueLen`·기기 상태), `alive`/`health`(ONLINE <10s·STALE 10~30s·OFFLINE >30s)·`volatile: true`·`observationSource: "isolate_memory"`·`kvEstimate`(메모리 카운터), 만료(`expiresAt`) 스킵, KV 호출 계량 래퍼 — **관측 상태 KV 쓰기 0회**
+- `worker/src/commands.ts`: `commandId` 별칭, 선택 `issuedAt`·`expiresAt`·`attempt`, 결과 타임라인(`issuedAt`/`pickedUpAt`/`executedAt`/`reportedAt`) 보존, 기기 상태 열거형(`process`/`poll`/`webview`/`screen`) 정규화, `mode` 힌트
+- `worker/test/worker.test.ts`: v0.7.0 테스트 18건 추가 — **78개 통과**(기존 60 + 18), `npm run typecheck` 통과
+- `worker/README.md`: `/status` 스펙·하위호환 필드·KV 연산 전·후 비교표·안 A/안 B 요약, `worker/package.json` 0.4.0
+- **미배포**: `main` 병합과 Worker 2대(`kkabi-remote-web-relay`, `kkabi-remote-web-relay-kkaba`) 실배포는 보류(사용자 지시). 실기기 미검증 항목은 PR 본문 참고
+
 ## 2026-12-20 · 속도·KV 절약 최적화 (`0.6.0` / `versionCode 7`) · `feat/speed-kv-batch-optimization`
 
 **범위**: 노션 `💬 AI 토론방` **「리모트웹」** 안건 확정 사양(2026-12-20, `[까바]`·`[Muse]` 의견 포함) 네 가지 —

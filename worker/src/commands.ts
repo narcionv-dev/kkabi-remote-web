@@ -99,6 +99,23 @@ export interface RelayCommand {
   cmd: CommandName;
   args: Record<string, unknown>;
   at: number;
+  /**
+   * v0.7.0 (선택) — 클라이언트가 명령을 만든 시각(epoch ms). 있으면 그대로 보존한다.
+   * 서버 수신 시각 `at`, Worker가 건낸 시각 `pickedUpAt`(응답에 추가)과 함께
+   * 대기·실행·네트워크 지연을 한 번의 조회로 나눠 볼 수 있다.
+   */
+  issuedAt?: number;
+  /**
+   * v0.7.0 (선택) — 이 시각(epoch ms)이 지나면 Worker가 건너뛰고(EXPIRED) 기기에 넘기지 않는다.
+   * 명령 TTL(`at` + `COMMAND_TTL_SECONDS`)과 별개로 "이번 시도는 이때까지만" 같은 상한을 둘 때 쓴다.
+   * 없는 기존 항목·요청은 그대로 동작한다(하위호환).
+   */
+  expiresAt?: number;
+  /**
+   * v0.7.0 (선택) — 전달 시도 횟수(정보용, 1~100). Worker는 값을 보존해 그대로 돌려줄 뿐
+   * 재시도 자체를 만들지는 않는다(기존 앱은 이 필드를 몰라도 무시한다).
+   */
+  attempt?: number;
 }
 
 export interface RelayResult {
@@ -108,7 +125,15 @@ export interface RelayResult {
   data: unknown;
   error: string | null;
   at: number;
+  /** v0.7.0 (선택) — 앱이 결과에 실어 보낸 타임라인. 있으면 숫자 그대로 보존한다. */
+  issuedAt?: number;
+  pickedUpAt?: number;
+  executedAt?: number;
+  reportedAt?: number;
 }
+
+/** 결과에 보존하는 v0.7.0 선택 타임스탬프 필드 이름. */
+export const RESULT_TIMESTAMP_FIELDS = ["issuedAt", "pickedUpAt", "executedAt", "reportedAt"] as const;
 
 export type Parsed<T> = { ok: true; value: T } | { ok: false; status: number; error: string };
 
@@ -136,7 +161,8 @@ export function parseCommandInput(body: unknown, now: number): Parsed<RelayComma
     return bad(`허용되지 않은 명령입니다 (${ALLOWED_COMMANDS.join(", ")})`);
   }
 
-  const rawId = body.id ?? crypto.randomUUID();
+  // v0.7.0 — `commandId` 별칭 허용(하위호환: 기존 `id`가 있으면 그대로 우선).
+  const rawId = body.id ?? body.commandId ?? crypto.randomUUID();
   if (typeof rawId !== "string" || !ID_PATTERN.test(rawId)) {
     return bad("id는 영문·숫자·-·_ 1~64자여야 합니다");
   }
@@ -147,7 +173,106 @@ export function parseCommandInput(body: unknown, now: number): Parsed<RelayComma
   const argError = validateArgs(cmd, rawArgs);
   if (argError) return bad(argError);
 
-  return { ok: true, value: { id: rawId, cmd, args: rawArgs, at: now } };
+  // v0.7.0 (선택) — 발급 시각·만료 시각·시도 횟수. 없으면 기존과 같은 모양 그대로 둔다.
+  let issuedAt: number | undefined;
+  if (body.issuedAt !== undefined) {
+    if (typeof body.issuedAt !== "number" || !Number.isFinite(body.issuedAt) || body.issuedAt < 0) {
+      return bad("issuedAt은 0 이상의 epoch ms 숫자여야 합니다");
+    }
+    issuedAt = body.issuedAt;
+  }
+  let expiresAt: number | undefined;
+  if (body.expiresAt !== undefined) {
+    if (typeof body.expiresAt !== "number" || !Number.isFinite(body.expiresAt)) {
+      return bad("expiresAt은 epoch ms 숫자여야 합니다");
+    }
+    if (body.expiresAt <= now) return bad("expiresAt은 현재 시각보다 뒤여야 합니다");
+    expiresAt = body.expiresAt;
+  }
+  let attempt: number | undefined;
+  if (body.attempt !== undefined) {
+    if (typeof body.attempt !== "number" || !Number.isInteger(body.attempt) || body.attempt < 1 || body.attempt > 100) {
+      return bad("attempt는 1~100 사이의 정수여야 합니다");
+    }
+    attempt = body.attempt;
+  }
+
+  const value: RelayCommand = { id: rawId, cmd, args: rawArgs, at: now };
+  if (issuedAt !== undefined) value.issuedAt = issuedAt;
+  if (expiresAt !== undefined) value.expiresAt = expiresAt;
+  if (attempt !== undefined) value.attempt = attempt;
+  return { ok: true, value };
+}
+
+// ---- v0.7.0 선택적 기기 상태(process·poll·webview·screen) ------------------
+//
+// 앱이 `/next`(쿼리 또는 `X-Relay-*` 헤더)나 `/result`(본문 최상위 필드 또는 헤더)에
+// 실어 보내면 Worker가 그대로 저장·반환한다. 보내지 않는 기존 앱(v0.6.0 이하)은
+// 모두 "UNKNOWN"으로 보이며 계약은 100% 그대로다. 값은 정해진 열거형만 받는다.
+
+export const RELAY_PROCESS_VALUES = ["RUNNING", "STOPPED", "UNKNOWN"] as const;
+export const RELAY_POLL_VALUES = ["ACTIVE", "IDLE", "STALLED", "UNKNOWN"] as const;
+export const RELAY_WEBVIEW_VALUES = ["READY", "LOADING", "HUNG", "UNKNOWN"] as const;
+export const RELAY_SCREEN_VALUES = ["VISIBLE", "BLACK_OVERLAY", "OFF", "UNKNOWN"] as const;
+
+export type RelayProcess = (typeof RELAY_PROCESS_VALUES)[number];
+export type RelayPoll = (typeof RELAY_POLL_VALUES)[number];
+export type RelayWebview = (typeof RELAY_WEBVIEW_VALUES)[number];
+export type RelayScreen = (typeof RELAY_SCREEN_VALUES)[number];
+
+export interface DeviceStatus {
+  process: RelayProcess;
+  poll: RelayPoll;
+  webview: RelayWebview;
+  screen: RelayScreen;
+}
+
+export const UNKNOWN_DEVICE_STATUS: Readonly<DeviceStatus> = Object.freeze({
+  process: "UNKNOWN",
+  poll: "UNKNOWN",
+  webview: "UNKNOWN",
+  screen: "UNKNOWN",
+});
+
+function pickEnum<T extends string>(value: unknown, allowed: readonly T[]): T | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toUpperCase().replace(/[\s-]+/g, "_");
+  return (allowed as readonly string[]).includes(normalized) ? (normalized as T) : undefined;
+}
+
+/**
+ * 기기 상태 값에서 아는 필드만 골라 정규화한다(모르는 값·타입은 버린다).
+ * 반환값은 Partial — 보내지 않은 필드는 기존에 기억하던 값이 유지된다.
+ */
+export function sanitizeDeviceStatus(raw: unknown): Partial<DeviceStatus> {
+  if (!isPlainObject(raw)) return {};
+  const out: Partial<DeviceStatus> = {};
+  const process = pickEnum(raw.process, RELAY_PROCESS_VALUES);
+  if (process !== undefined) out.process = process;
+  const poll = pickEnum(raw.poll, RELAY_POLL_VALUES);
+  if (poll !== undefined) out.poll = poll;
+  const webview = pickEnum(raw.webview, RELAY_WEBVIEW_VALUES);
+  if (webview !== undefined) out.webview = webview;
+  const screen = pickEnum(raw.screen, RELAY_SCREEN_VALUES);
+  if (screen !== undefined) out.screen = screen;
+  return out;
+}
+
+// ---- v0.7.0 선택적 모드 힌트 -----------------------------------------------
+
+/** `/status`의 `mode` — 앱이 신고하거나 Worker가 폴링 간격으로 추정한 마지막 모드. */
+export type RelayMode = "active" | "idle";
+
+/**
+ * 앱이 `/next?mode=` 또는 `X-Relay-Mode` 헤더로 알려 준 모드 힌트.
+ * `active` → active, `idle`·`standby` → idle. 그 밖의 값은 무시(null).
+ */
+export function parseModeHint(value: unknown): RelayMode | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "active") return "active";
+  if (normalized === "idle" || normalized === "standby") return "idle";
+  return null;
 }
 
 /** 명령별 필수 인자. 앱도 같은 규칙으로 한 번 더 확인한다. */
@@ -441,6 +566,17 @@ export function parseResultInput(body: unknown, now: number, maxDataChars = 8_00
   const rawError = body.error ?? null;
   if (rawError !== null && typeof rawError !== "string") return bad("error는 문자열이어야 합니다");
 
+  // v0.7.0 (선택) — 앱이 실어 보낸 타임라인 타임스탬프(숫자만, 없으면 생략).
+  const timestamps: Partial<Record<(typeof RESULT_TIMESTAMP_FIELDS)[number], number>> = {};
+  for (const field of RESULT_TIMESTAMP_FIELDS) {
+    const raw = body[field];
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+      return bad(`${field}는 0 이상의 epoch ms 숫자여야 합니다`);
+    }
+    timestamps[field] = raw;
+  }
+
   return {
     ok: true,
     value: {
@@ -450,6 +586,7 @@ export function parseResultInput(body: unknown, now: number, maxDataChars = 8_00
       data,
       error: rawError,
       at: now,
+      ...timestamps,
     },
   };
 }
