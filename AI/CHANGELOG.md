@@ -2,6 +2,77 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-22 · v0.7.0 PR A — 무인 생존성·좌표 탭·최저 밝기/`BLACK_OVERLAY` (`0.7.0` / `versionCode 8`) · `feat/v070-android-brightness-oled-tap`
+
+**범위**: 2026-12-22 `v0.7.0 최종 P0 실행 명세`(까비·주민균 님 피클 회신) — `app/` Android 전담, `worker/` 변경 0줄(PR B #11 `32d77c2` 계약에 맞춤).
+`main` `9f03901` 기준. 위험 권한 추가 0종(7종 유지), `allowBackup=false`·토큰 비저장·`WebView.destroy()` 한 곳 경로 유지.
+
+### A. P0-5 최저 밝기·슬립 버그 진단과 수정 + OLED `BLACK_OVERLAY`
+
+- **원인 진단(실기기 피드백 "일단 최저밝기랑 슬립모두안됨")**
+  1. **최저 밝기**: `MainActivity.saveScreenAwake`는 `ScreenAwakeStore`·로컬 `screenSettings`만 바꾸고 상태 스냅샷(`RemoteSnapshot.screenAwake`)은 그대로 두었다. 1초마다 오는 폴링 틱의 `render` → `syncScreenToggles`가 `snapshot.screenAwake`를 기준으로 `screenSettings.keepScreenOn`을 덮어 `saveScreenAwake` 값으로 되돌렸다. 특히 앞서 원격 `sleep`을 받아 `screenAwake=false`가 저장·스냅샷에 남아 있으면 사용자가 "화면 꺼짐 방지"를 다시 켜도 1초 뒤 되돌아가 `ScreenAwakePolicy.plan`이 `keep=false`가 되고, `brightnessOverride`는 `-1f`라 최저 밝기가 켜지지 않았다. (또 `applyScreenAwake`가 `onStart`/`render`에만 있어 `onResume`·창 초점 회복 뒤 OEM이 밝기 override를 초기화하면 다시 잡지 않았다.)
+  2. **슬립**: `sleep`은 `FLAG_KEEP_SCREEN_ON`만 해제하고 밝기를 `-1f`로 돌렸다. 공기계가 충전 중(`Stay awake`)이거나 화면 꺼짐 시간이 길면 화면이 그대로 켜져 **체감상 아무 일도 일어나지 않았다**. 또 화면을 정말 끄면 Activity가 멈춰 `document.visibilityState=hidden`이 되고, 그 상태에서 목록 로딩·시험 답안 POST가 막히는 12-17 보수교육 정지가 재발한다.
+- **수정**
+  - `state/ScreenAwake.kt`: `ScreenAwakeSettings.blackOverlay`(기본 OFF), `ScreenAwakePlan.blackOverlay`. 밝기 상수 `DIM_BRIGHTNESS=0.01f`·안전 하한 `DIM_BRIGHTNESS_SAFE_MIN=0.004f`·`OVERLAY_BRIGHTNESS=0.004f`·`clampDim()` — **`0.0f`(`BRIGHTNESS_OVERRIDE_OFF`)는 기기·OS에 따라 꺼짐/무시로 처리될 수 있어 쓰지 않는다**. `plan()`: `blackOverlay`면 화면을 켜 둔 채(`keepScreenOn=true`, `visibilityState=visible`) `0.004f`로 덮는다.
+  - `state/RemotePowerPlan.kt`: `onSleep`=`keepScreenOn=false, blackOverlay=true`; `onWake`=`keepScreenOn=true, blackOverlay=false`; `onOled(enabled)`. `statusData` 선택 인자 `blackOverlay`·`dimScreen`·`brightnessApplied`·`commandAck`·`watchdog`·`secretBackend`.
+  - `web/ScreenAwakeStore.kt`: `black_overlay` 저장값.
+  - `ui/MainActivity.kt`: ① `saveScreenAwake`가 스냅샷까지 즉시 맞춤 ② `syncScreenToggles`는 스냅샷 값이 **바뀔 때만** 체크박스에 반영 ③ `onResume`·`onWindowFocusChanged(true)`에서 `applyScreenAwake` 재적용 ④ `onStop`·`onDestroy`에서 `-1f` 원복 ⑤ `BLACK_OVERLAY`: Activity `android.R.id.content` 최상위에 `#000000` 뷰(탭/롱프레스로 해제 → `RemotePowerPlan.onWake` + `RemoteService.wake`), 켜면 edge-to-edge+시스템 바 숨김, 끄면 원복 ⑥ 적용값·`keepScreenOn`·`dimScreen`·`blackOverlay`를 로그(`MainActivity`)와 `RemoteSnapshot.brightnessApplied`로 기록 ⑦ `secretBackend=="memory"` 경고 줄(`secretWarning`).
+  - `service/RemoteService.kt`: `DeviceControl.oled()`, `applySleep/applyWake/applyOled`, `ACTION_WAKE`(로컬 탭 해제 → 원격 `wake`와 같은 경로).
+- 결과: `sleep`·`oled`·체크박스가 즉시 어두운 검정 덮개로 바뀌고 `visibilityState`는 `visible` 유지, 탭/롱프레스/`wake`로 즉시 복귀. 권한 추가 없음(`SYSTEM_ALERT_WINDOW`·`WRITE_SETTINGS` 미사용).
+
+### B. P0-1 WebView 생존성 & Watchdog
+
+- `web/RemoteWebContainer.kt`: `onRenderProcessGone`에서 `true` 반환(앱이 직접 파괴·재생성해 프로세스 강제 종료 방지) → `recreateForRecovery("renderProcessGone")`; `onJsAlert`/`onJsConfirm`/`onJsPrompt` 자동 `cancel()` + 종류만 `Log.i`(메시지·URL·입력값 없음); `recreateForRecovery()`(기존 `destroy()` 한 곳 경로로 파괴 → `obtain()` → 화면 자리 재부착 또는 park → 마지막 주소 재로딩, `AtomicBoolean` 재진입 가드), `reloadForRecovery()`, `setPageFinishedObserver`/`setRenderProcessGoneObserver`.
+- `state/WebViewWatchdog.kt`(신규, 순수 Kotlin): 15s ping(응답 5s 제한) → 무응답이면 `HUNG` 기록 + `RELOAD` 1회 → `RECOVERY_TIMEOUT`(20s) 경과 시 `RECREATE` 1회 → 다시 실패 시 `HUNG`+cooldown(60s) 뒤 재시도(무한 대기·무한 재생성 금지). `onPingOk`(ping 응답·page finished)로 `HUNG → RECOVERED` 기록(`hungCount`·`recoveredCount`·`lastHungAt`·`lastRecoveredAt`).
+- `service/RemoteService.kt`: 전용 `HandlerThread("webview-watchdog", 1s tick)` — 메인/WebView와 분리. `cleanup`/`onDestroy`에서 `quitSafely`+`reset`+관찰자 해제.
+
+### C. P0-2 `state()` 타임아웃 fallback
+
+- `relay/WebCommandRunner.kt state()`: 10초 타임아웃을 전용 데몬 스레드가 재고, 타임아웃이면 `once.fail` 대신 `StateProbe.merge(null, view.url, view.title, device, viewport=ViewportCache.snapshot(), webview="HUNG", timedOut=true)`를 성공으로 돌려준다. 늦게 온 JS 콜백은 무시(OnceCallback).
+- `relay/StateProbe.kt`: `merge()`에 `viewport`(`ViewportInfo`)·`webview`·`timedOut` 선택 인자. `state`에는 `viewport`·`screen`·`dpr`·`scrollX`·`scrollY`를 **항상 기본으로** 싣는다(기존 키 그대로). JS `SCRIPT`가 `viewport`·`dpr`·`scrollX/Y`·`visualViewport`를 추가 반환.
+
+### D. P0-3 `commandId` ACK 상태머신 & 타임스탬프 + Worker PR B #11 정합
+
+- `relay/CommandAck.kt`(신규): `AckState`(`QUEUED→RECEIVED→RUNNING→SUCCEEDED/FAILED/TIMEOUT/CANCELLED/EXPIRED` + `canTransitionTo`), `CommandAckRecord`(`issuedAt`·`pickedUpAt`·`executedAt`·`reportedAt`·`expiresAt`), `CommandAckTracker`(상한 200 LRU, `onReceived`가 같은 commandId 중복 실행 차단, `finishFromOutcome`이 TIMEOUT 구분, `expireStale`이 `expiresAt`/TTL 초과를 EXPIRED로 닫음).
+- `relay/RelayCommand.kt`: `/next` 응답 명령 객체의 선택 최상위 필드 `issuedAt`·`pickedUpAt`·`expiresAt`·`attempt` 파싱·검증, `CommandName.TAP_SELECTOR("tap_selector")`·`OLED("oled")`, `click.coordinateSpace` 검증.
+- `relay/RelayPoller.kt`: 폴러 스레드 안전 타임아웃(`MAX_COMMAND_EXECUTION_MILLIS=45s`) 추가 — 메인/WebView가 멈춰도 `TIMEOUT` 결과를 한 번 보내고 다음 폴링으로 계속. `onReceived/onRunning/finishFromOutcome`을 로컬로만 기록(전이마다 Worker 쓰기 0), `expiresAt`이 지난 명령은 실행하지 않고 `EXPIRED`로 실패 보고, `stop()` 시 미완료는 CANCELLED. `CommandOutcome.Failure.timedOut` 추가.
+- `relay/CommandOutcome.kt ResultPayload`: `POST /result` 본문 최상위에 타임라인 4필드(`issuedAt`·`pickedUpAt`·`executedAt`·`reportedAt`, 0 이상 숫자)와 선택 기기 상태(`process`·`poll`·`webview`·`screen`), `state`(참고용 — Worker는 모르는 필드를 버림)를 싣는다.
+- `relay/DeviceHints.kt`(신규) + `relay/RelayClient.kt`: `GET /next?process=…&poll=…&webview=…&screen=…&mode=…` 선택 힌트(정해진 열거형만, `UNKNOWN` 생략). `RelayPoller`가 `poll`(ACTIVE/IDLE/STALLED)·`mode`(active/standby)를 채우고 서비스가 `process`/`webview`/`screen`을 공급한다.
+
+### E. P0-4 실제 좌표 탭 통일 (`click` 확장 + `tap_selector` alias)
+
+- `geometry/Viewport.kt`(신규, 순수 Kotlin): `CoordinateSpace`(CSS/WEBVIEW/SCREEN), `Point2`, `ViewportInfo`(`toStateMetadata`, `mergedWithPage`), `CoordinateMapper`(`cssToWebView` — 보이는 뷰포트 폭 비율+인셋, 폴백 `dpr`→`pageScale*density`=`WebView.getScale()` 기반, `webViewToScreen`, `screenToWebView`, `cssToScreen`, `isInsideWebView`), `ViewportCache`(프로세스 단일 — `state` 메타데이터와 `tap_selector`가 공유, Activity·Window 참조 없음).
+- `relay/WebScripts.kt tapSelectorScript()`: `scrollIntoView({block:'center',inline:'center',behavior:'instant'})` → `getBoundingClientRect` → `elementFromPoint` 가린 검증 → 표준 reason `not_found`/`obscured_by`(coveredBy)/`in_iframe`/`offscreen`/`not_visible`.
+- `relay/WebCommandRunner.kt`: `tap_selector` 및 `click(selector)`가 `tapSelector()`를 공유. `clickByPoint()`는 `click(x, y, coordinateSpace)`로 확장(CSS/WEBVIEW/SCREEN → `CoordinateMapper`). `dispatchPointTap()` — `InputDevice.SOURCE_TOUCHSCREEN`, `ACTION_DOWN` → 50ms(`TAP_HOLD_MILLIS`) → `ACTION_UP`, WebView가 교체되면 `ACTION_CANCEL`, `finally`에서 `MotionEvent.recycle()`. `BLACK_OVERLAY` 중에도 WebView는 `VISIBLE`이라 직접 `dispatchTouchEvent()`로 전달. `updateViewportMetrics()`가 `DisplayMetrics`·`view.scale`·`rootWindowInsets`·WebView 크기로 캐시 갱신.
+- `relay/WebCommandRunner.kt`: 명령 타임아웃(`withTimeout`)을 메인 핸들러에서 **전용 데몬 스레드(`cmd-timeout`)** 로 옮김(메인이 멈춰도 타임아웃 확정). `batch` 스텝은 `OnceCallback(onMain=true)`로 메인 스레드 결과 유지.
+- `relay/BatchPolicy.kt`: `STEP_COMMANDS`에 `tap_selector`·`oled` 추가.
+
+### F. 기타
+
+- `relay/RelaySettings.kt`: `publish()`가 `RemoteSnapshot.secretBackend`(`encrypted`/`memory`/`unknown`)를 기록.
+- `app/build.gradle.kts`: `versionCode = 8`, `versionName = "0.7.0"`.
+- `README.md`·`AI/TASKS.md` ⑩·이 파일. `worker/` 변경 0줄.
+
+### 검증 결과 (검증된 항목)
+
+| 항목 | 결과 |
+| --- | --- |
+| `./gradlew testDebugUnitTest` (Gradle 8.9 / JDK 17 오프라인) | 통과 — **412개**(기준 367 + 신규 45: 새 테스트 파일 27 — `ViewportTest` 12·`CommandAckTest` 6·`DeviceHintsTest` 2·`WebViewWatchdogTest` 7, 기존 테스트 파일 보강 18 — `ScreenAwakePolicyTest`·`RemotePowerPlanTest`·`StateProbeMergeTest`·`CommandParserTest`·`WebScriptsTest`·`ResultPayloadTest`·`BatchPolicyTest`·`TorrentCommandParserTest`) |
+| `./gradlew lintDebug` | 통과 — 오류 0(경고 5) |
+| `./gradlew compileDebugKotlin` | 통과 |
+| 권한·버전 정적 확인 | `AndroidManifest.xml` 변경 0줄(권한 7종 유지), `versionCode 8`/`versionName 0.7.0`, `worker/` diff 0줄 |
+| RAM 누수 정적 점검 | watchdog `HandlerThread` `quitSafely`+관찰자 해제(`cleanup`/`onDestroy`), `MotionEvent`/`Bitmap` `finally` recycle, `CommandAckTracker` 상한 200+`clear()`, `WebView.destroy()` 한 곳 경로 유지, Activity 참조를 전역에 저장하지 않음, `BLACK_OVERLAY` 뷰는 Activity 콘텐츠 자식(`onDestroy`에서 참조 null) |
+
+### 실기기 미검증 항목
+
+- 최저 밝기 `0.01f`의 실제 화면 밝기 체감·`onResume`/초점 회복 뒤 재적용, `onStop`/`onDestroy` `-1f` 원복(자동 밝기·OEM 절전 동작 차이 포함)
+- `sleep`/`wake`/`oled` 실기기 체감, `BLACK_OVERLAY` 검은 덮개·탭/롱프레스 해제·edge-to-edge 복귀, 덮개 중 `visibilityState=visible` 유지와 POST 정상 동작
+- `tap_selector` 좌표 탭 정확도(개요 모드·`target=_blank` 페이지), 가림/iframe/offscreen 표준 reason 실제 반환
+- `state` 타임아웃 fallback(`webview="HUNG"`, `timedOut=true`) 실기기 재현
+- watchdog `HUNG→RECOVERED` 실전 복구, `onRenderProcessGone` 재생성, JS 대화상자 자동 닫기
+- 10회 open/close `dumpsys meminfo` 실측 추세
+- Worker PR B #11 배포 후 `/status`·`/next` 힌트·`/result` 타임라인 왕복
+
 ## 2026-12-20 · 속도·KV 절약 최적화 (`0.6.0` / `versionCode 7`) · `feat/speed-kv-batch-optimization`
 
 **범위**: 노션 `💬 AI 토론방` **「리모트웹」** 안건 확정 사양(2026-12-20, `[까바]`·`[Muse]` 의견 포함) 네 가지 —

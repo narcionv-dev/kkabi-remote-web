@@ -92,6 +92,30 @@ class ScreenAwakePolicyTest {
     }
 
     @Test
+    fun `최저 밝기 값은 0_004f~0_01f 안전 범위로 가둔다 - 0f를 쓰지 않는다`() {
+        assertEquals(0.004f, ScreenAwakePolicy.clampDim(0f), 0f)
+        assertEquals(0.004f, ScreenAwakePolicy.clampDim(-1f), 0f)
+        assertEquals(0.004f, ScreenAwakePolicy.clampDim(0.001f), 0f)
+        assertEquals(0.01f, ScreenAwakePolicy.clampDim(0.5f), 0f)
+        assertEquals(0.007f, ScreenAwakePolicy.clampDim(0.007f), 0f)
+        assertEquals(ScreenAwakePolicy.DIM_BRIGHTNESS, ScreenAwakePolicy.clampDim(Float.NaN), 0f)
+        assertTrue(ScreenAwakePolicy.OVERLAY_BRIGHTNESS >= 0.004f)
+        assertTrue(ScreenAwakePolicy.OVERLAY_BRIGHTNESS <= 0.01f)
+    }
+
+    @Test
+    fun `BLACK_OVERLAY는 화면을 켜 둔 채 밝기만 낮추고 덮개를 보여야 한다고 알린다`() {
+        val plan = ScreenAwakePolicy.plan(
+            ScreenAwakeSettings(keepScreenOn = false, dimScreen = false, blackOverlay = true),
+            active = true,
+            running = true,
+        )
+        assertTrue(plan.keepScreenOn)
+        assertTrue(plan.blackOverlay)
+        assertEquals(ScreenAwakePolicy.OVERLAY_BRIGHTNESS, ScreenAwakePolicy.brightnessOverride(plan), 0f)
+    }
+
+    @Test
     fun `같은 설정으로 다시 계산해도 결과가 같다`() {
         // 1초마다 상태를 다시 그려도 플래그·밝기를 새로 만들지 않도록 값이 안정적이어야 한다.
         val settings = ScreenAwakeSettings()

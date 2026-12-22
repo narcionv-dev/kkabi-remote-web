@@ -23,6 +23,11 @@
     <!-- 화면 꺼짐 방지·최저 밝기 토글(기본 ON, 설정은 회전·재시작 뒤에도 유지) -->
     <string name="screen_keep_on_label">화면 꺼짐 방지</string>
     <string name="screen_dim_label">최저 밝기로 켜 두기</string>
+    <!-- OLED BLACK_OVERLAY(검정 덮개) — 기본 OFF, sleep·oled 명령·화면 토글로 켜고 탭/롱프레스·wake로 해제 -->
+    <string name="screen_black_overlay_label">블랙 오버레이(OLED 슬립)</string>
+    <string name="black_overlay_desc">블랙 오버레이 — 탭하거나 길게 눌러 깨우기</string>
+    <!-- 토큰 저장소가 메모리 폴백일 때 경고 -->
+    <string name="secret_backend_memory_warning">⚠ 토큰이 메모리에만 저장됩니다(암호화 저장소 사용 불가) — 앱을 끄면 다시 입력해야 합니다</string>
     <!-- 경량 모드(이미지 로딩 차단, 캡차·이미지 실패 시 자동 해제 폴백) -->
     <string name="light_mode_label">경량 모드(이미지 로딩 차단)</string>
 

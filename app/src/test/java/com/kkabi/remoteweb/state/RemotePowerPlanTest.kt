@@ -9,30 +9,67 @@ import org.junit.Test
 class RemotePowerPlanTest {
 
     @Test
-    fun `sleep은 화면 꺼짐 방지만 끄고 밝기 설정 값은 보존한다`() {
+    fun `sleep은 화면 꺼짐 방지를 끄고 BLACK_OVERLAY를 켜며 밝기 설정 값은 보존한다`() {
         val before = ScreenAwakeSettings(keepScreenOn = true, dimScreen = true)
         val after = RemotePowerPlan.onSleep(before)
         assertFalse(after.keepScreenOn)
         assertTrue(after.dimScreen)
+        assertTrue(after.blackOverlay)
     }
 
     @Test
-    fun `sleep 뒤 밝기는 기기 기본값으로 원복된다`() {
+    fun `sleep 뒤에는 BLACK_OVERLAY로 덮되 화면은 켜 둔다 - visibilityState visible 유지`() {
         val after = RemotePowerPlan.onSleep(ScreenAwakeSettings())
-        // 화면이 앞에 있고 서비스가 돌아도 꺼짐 방지가 꺼졌으므로 밝기를 잡지 않는다.
+        // BLACK_OVERLAY는 화면을 끄지 않고 덮는다 — Activity가 살아 있어야 visibilityState=visible다.
         val plan = ScreenAwakePolicy.plan(after, active = true, running = true)
+        assertTrue(plan.keepScreenOn)
+        assertTrue(plan.blackOverlay)
+        assertEquals(ScreenAwakePolicy.OVERLAY_BRIGHTNESS, ScreenAwakePolicy.brightnessOverride(plan), 0f)
+        assertTrue(ScreenAwakePolicy.brightnessOverride(plan) in ScreenAwakePolicy.DIM_BRIGHTNESS_SAFE_MIN..ScreenAwakePolicy.DIM_BRIGHTNESS)
+    }
+
+    @Test
+    fun `sleep 뒤 앱을 벗어나면 밝기를 -1f로 원복하고 덮개를 내린다`() {
+        val after = RemotePowerPlan.onSleep(ScreenAwakeSettings())
+        val plan = ScreenAwakePolicy.plan(after, active = false, running = true)
         assertFalse(plan.keepScreenOn)
-        assertEquals(-1f, ScreenAwakePolicy.brightnessOverride(plan), 0f)
+        assertFalse(plan.blackOverlay)
         assertEquals(ScreenAwakePolicy.BRIGHTNESS_OVERRIDE_NONE, ScreenAwakePolicy.brightnessOverride(plan), 0f)
     }
 
     @Test
-    fun `wake는 화면 꺼짐 방지를 다시 잡는다`() {
-        val after = RemotePowerPlan.onWake(ScreenAwakeSettings(keepScreenOn = false))
+    fun `wake는 BLACK_OVERLAY를 끄고 화면 꺼짐 방지를 다시 잡는다`() {
+        val after = RemotePowerPlan.onWake(ScreenAwakeSettings(keepScreenOn = false, blackOverlay = true))
+        assertFalse(after.blackOverlay)
         assertTrue(after.keepScreenOn)
         val plan = ScreenAwakePolicy.plan(after, active = true, running = true)
         assertTrue(plan.keepScreenOn)
+        assertFalse(plan.blackOverlay)
         assertEquals(ScreenAwakePolicy.DIM_BRIGHTNESS, ScreenAwakePolicy.brightnessOverride(plan), 0f)
+    }
+
+    @Test
+    fun `oled 명령은 BLACK_OVERLAY만 켜고 끄며 폴링 모드 설정은 건드리지 않는다`() {
+        val base = ScreenAwakeSettings(keepScreenOn = true, dimScreen = true, blackOverlay = false)
+        val on = RemotePowerPlan.onOled(base, enabled = true)
+        assertTrue(on.blackOverlay)
+        assertTrue(on.keepScreenOn)
+        assertTrue(on.dimScreen)
+        val off = RemotePowerPlan.onOled(on, enabled = false)
+        assertFalse(off.blackOverlay)
+        assertEquals(base, off)
+    }
+
+    @Test
+    fun `BLACK_OVERLAY는 서비스가 멈춰도 화면이 앞에 있으면 덮인다`() {
+        val plan = ScreenAwakePolicy.plan(
+            ScreenAwakeSettings(keepScreenOn = false, blackOverlay = true),
+            active = true,
+            running = false,
+        )
+        assertTrue(plan.keepScreenOn)
+        assertTrue(plan.blackOverlay)
+        assertEquals(ScreenAwakePolicy.OVERLAY_BRIGHTNESS, ScreenAwakePolicy.brightnessOverride(plan), 0f)
     }
 
     @Test
@@ -94,5 +131,27 @@ class RemotePowerPlanTest {
         assertEquals(750L, data["pollIntervalMillis"])
         assertEquals(123_456L, data["activeUntil"])
         assertEquals(true, data["lightMode"])
+    }
+
+    @Test
+    fun `v0_7_0 상태는 BLACK_OVERLAY·밝기 적용값·명령 ACK·watchdog·토큰 백엔드를 선택인자로 싣는다`() {
+        val data = RemotePowerPlan.statusData(
+            serviceRunning = true,
+            screenAwake = false,
+            mode = RemoteMode.STANDBY,
+            activityVisible = true,
+            blackOverlay = true,
+            dimScreen = true,
+            brightnessApplied = 0.004f,
+            commandAck = mapOf("commandId" to "c1", "state" to "SUCCEEDED"),
+            watchdog = mapOf("phase" to "OK"),
+            secretBackend = "memory",
+        )
+        assertEquals(true, data["blackOverlay"])
+        assertEquals(true, data["dimScreen"])
+        assertEquals(0.004f, data["brightnessApplied"])
+        assertEquals("c1", (data["commandAck"] as Map<*, *>)["commandId"])
+        assertEquals("OK", (data["watchdog"] as Map<*, *>)["phase"])
+        assertEquals("memory", data["secretBackend"])
     }
 }

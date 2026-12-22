@@ -36,6 +36,14 @@ data class RemoteSnapshot(
     val poll: PollReport? = null,
     /** 화면 꺼짐 방지가 켜져 있는가(저장값). `sleep` 명령이 끈다. */
     val screenAwake: Boolean = true,
+    /** 최저 밝기 토글 설정값(저장값). */
+    val dimScreen: Boolean = true,
+    /** OLED BLACK_OVERLAY(검정 덮개)가 켜져 있는가 — `sleep`·`oled` 명령·화면 토글이 바꾼다. */
+    val blackOverlay: Boolean = false,
+    /** Activity 창에 마지막으로 적용한 `screenBrightness` 값 — 원복됐으면 `-1f`. */
+    val brightnessApplied: Float = -1f,
+    /** 토큰 저장소 백엔드(`encrypted`/`memory`). `memory`면 토큰이 앱 종료와 함께 사라진다. */
+    val secretBackend: String = "",
     /**
      * 폴링 모드(활성 동적 0.75~7초 / 저전력 대기 30초).
      */
@@ -103,6 +111,10 @@ class RemoteWebStateStore {
                 lastCommand = it.lastCommand,
                 lastCommandAtMillis = it.lastCommandAtMillis,
                 screenAwake = it.screenAwake,
+                dimScreen = it.dimScreen,
+                blackOverlay = it.blackOverlay,
+                brightnessApplied = it.brightnessApplied,
+                secretBackend = it.secretBackend,
                 mode = it.mode,
                 lightMode = it.lightMode,
             )

@@ -64,8 +64,8 @@ object BatchPolicy {
 
     /** 한 배치에 넣을 수 있는 스텝 종류 — 중첩 `batch`와 토렌트 명령은 제외한다. */
     val STEP_COMMANDS: List<String> = listOf(
-        "open", "wait", "click", "type", "scroll", "eval", "state", "screenshot",
-        "sleep", "wake", "standby", "resume", "light_mode",
+        "open", "wait", "click", "tap_selector", "type", "scroll", "eval", "state", "screenshot",
+        "sleep", "wake", "standby", "resume", "oled", "light_mode",
     )
 
     fun parse(command: RelayCommand): BatchParse {
