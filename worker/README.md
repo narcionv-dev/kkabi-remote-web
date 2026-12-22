@@ -14,6 +14,11 @@
 > `RelayCommand[]` JSON 배열**로 두고 `get`/`put`/`delete`만 씁니다. 비어 있는 큐의 폴링은
 > `get` 1회로 끝나고 쓰기·삭제는 0회입니다. v0.6.0부터는 결과 읽기를 메모리+Cache API에 300초
 > 캐시하고, 같은 내용의 결과는 해시 비교로 `put`을 건너 뜁니다(아래 “KV 연산 수”).
+>
+> **v0.7.0 — `/status` 관측 상태는 KV에 쓰지 않습니다.** `lastPollAt`·`queueLen`·모드·heartbeat·
+> ACK 같은 생사 관측은 아이솔레이트 메모리에만 두고(`volatile: true`, `observationSource: "isolate_memory"`)
+> `/next`·`/status`는 KV `put`·`delete`·`list` 0회입니다. 자세한 이유와 계산은 아래
+> “`GET /status`”와 “KV 연산 수”를 보세요.
 
 ## API
 
@@ -21,11 +26,70 @@
 
 | 메서드·경로 | 본문 / 쿼리 | 응답 |
 | --- | --- | --- |
-| `POST /cmd` | `{ "cmd": "open", "args": { "url": "https://…" }, "id": "선택" }` | `202 { ok, id, cmd, at }` |
-| `GET /next` | — | `200 { command: { id, cmd, args, at } }` · 대기 없음이면 `204` |
-| `POST /result` | `{ "id": "…", "cmd": "open", "ok": true, "data": {…}, "error": null }` | `201 { ok, id, at }` |
-| `GET /result/:id` | — | `200 { id, cmd, ok, data, error, at }` · 없으면 `404` |
+| `POST /cmd` | `{ "cmd": "open", "args": { "url": "https://…" }, "id"?: "…", "commandId"?: "…", "issuedAt"?: ms, "expiresAt"?: ms, "attempt"?: 1~100 }` | `202 { ok, id, cmd, at }` |
+| `GET /next` | 선택: `?process=&poll=&webview=&screen=&mode=` 또는 `X-Relay-*` 헤더 | `200 { command: { id, cmd, args, at, issuedAt?, expiresAt?, attempt?, pickedUpAt } }` · 대기 없음이면 `204` |
+| `POST /result` | `{ "id": "…", "cmd": "open", "ok": true, "data": {…}, "error": null, "issuedAt"?: ms, "pickedUpAt"?: ms, "executedAt"?: ms, "reportedAt"?: ms, "process"?: "…", "poll"?: "…", "webview"?: "…", "screen"?: "…" }` | `201 { ok, id, at }` |
+| `GET /result/:id` | — | `200 { id, cmd, ok, data, error, at, issuedAt?, pickedUpAt?, executedAt?, reportedAt? }` + `x-result-source: memory\|edge\|kv` · 없으면 `404` + `Retry-After: 1`·`hint` |
+| `GET /status` | — | `200 { ok, volatile: true, observationSource: "isolate_memory", observed, alive, health, lastPollAt, lastCommandAt, lastCommandFinishedAt, lastErrorAt, mode, queueLen, process, poll, webview, screen, ageMs, time, kvEstimate }` |
 | `GET /health` | — | `200 { ok, service, time }` (앱 설정 확인용) |
+
+### `GET /status` (v0.7.0) — “Worker가 마지막으로 관측한 상태”
+
+`state` 명령(WebView 응답을 기다림)과 달리 **WebView를 조회하지 않고, 명령 큐를 기다리지도 않습니다.**
+Bearer 토큰은 다른 경로와 같은 `timingSafeEqual` 인증을 거칩니다(틀리면 `401`). 예:
+
+```json
+{
+  "ok": true,
+  "service": "kkabi-remote-web-relay",
+  "time": 1734830000000,
+  "volatile": true,
+  "observationSource": "isolate_memory",
+  "observed": true,
+  "alive": true,
+  "health": "ONLINE",
+  "lastPollAt": 1734829992000,
+  "lastCommandAt": 1734829990000,
+  "lastCommandFinishedAt": 1734829998000,
+  "lastErrorAt": null,
+  "mode": "idle",
+  "queueLen": 0,
+  "process": "RUNNING",
+  "poll": "IDLE",
+  "webview": "READY",
+  "screen": "VISIBLE",
+  "ageMs": 8000,
+  "kvEstimate": { "get": 120, "put": 32, "delete": 8, "list": 0, "since": 1734825600000 }
+}
+```
+
+| 필드 | 뜻 |
+| --- | --- |
+| `volatile` / `observationSource` | 항상 `true` / `"isolate_memory"` — 이 값은 아이솔레이트 메모리 관측이라 휘발성이며 절대 보장이 아니다 |
+| `observed` | 이 아이솔레이트가 `/next`·`/result`를 한 번이라도 관측했는가 (재시작 직후 `false`, `lastPollAt: null`) |
+| `alive` | `health !== "OFFLINE"` 즉 마지막 폴링이 30초 이내 (실제 생존 보장 아님) |
+| `health` | `lastPollAt` 기준: `<10초` `ONLINE` · `10~30초` `STALE` · `>30초` `OFFLINE` (`null`이면 `OFFLINE`) |
+| `lastPollAt` | 마지막 `GET /next` 폴링 시각(Worker 시계 epoch ms) |
+| `lastCommandAt` | 마지막으로 기기에 명령을 건넨(`/next` 200) 시각 = 응답 `command.pickedUpAt` |
+| `lastCommandFinishedAt` | 마지막 `POST /result` 수신 시각 |
+| `lastErrorAt` | 마지막 실패 결과(`ok:false`) 수신 시각 |
+| `mode` | 마지막 관측 모드 `active` / `idle` / `null` — 앱 힌트(`?mode=`) > 명령 수신 > 폴링 간격(0.2~2.5초면 active) 순 |
+| `queueLen` | 실행 가능한(만료되지 않은) 대기 명령 수 — 메모리가 비었을 때만 `queue` 키를 읽기 전용 1회 get |
+| `process` | `RUNNING` / `STOPPED` / `UNKNOWN` (앱이 보내지 않으면 `UNKNOWN`) |
+| `poll` | `ACTIVE` / `IDLE` / `STALLED` / `UNKNOWN` |
+| `webview` | `READY` / `LOADING` / `HUNG` / `UNKNOWN` |
+| `screen` | `VISIBLE` / `BLACK_OVERLAY` / `OFF` / `UNKNOWN` |
+| `ageMs` | `now - lastPollAt` (없으면 `null`) |
+| `kvEstimate` | 이 아이솔레이트가 시작(`since`) 뒤 시도한 KV 호출 수(`get`/`put`/`delete`/`list`) — 메모리 기반 추정이라 KV에 저장하지 않음. 여러 아이솔레이트 합산 일일 총량이 아니다 |
+
+- **KV 쓰기 0회**: 관측 상태(`lastPollAt`·`queueLen`·모드·heartbeat·ACK)는 어떤 경로에서도 KV에 쓰지 않습니다.
+  `/next`는 `queue` get 1회뿐이고, `/status`는 메모리에 있으면 get 0회·아니면 `queue` read-only get 1회뿐입니다.
+- **휘발성**: 아이솔레이트가 교체·재시작되면 메모리가 비어 `observed:false`·`OFFLINE`으로 보일 수 있습니다.
+  실제로는 다른 아이솔레이트가 폴링 중일 수 있으니 `health`가 `OFFLINE`이어도 곧 앱이 살아 있다고 단정하지 말고,
+  필요하면 명령으로 확인하세요. 정확한 화면·WebView 상태는 `state` 명령입니다.
+- **기기 상태 선택 필드**: 앱(v0.7.0+)이 `/next` 쿼리(`?process=RUNNING&poll=ACTIVE&webview=READY&screen=VISIBLE`)나
+  `X-Relay-Process`·`X-Relay-Poll`·`X-Relay-Webview`·`X-Relay-Screen` 헤더, 또는 `/result` 본문 최상위 필드로 보내면
+  정해진 열거형 값만 받아 기억합니다. 모르는 값·잘못된 타입은 무시하므로 보내지 않는 기존 앱(v0.6.0 이하)은 `UNKNOWN`입니다.
 
 ### 명령 18종 (v0.4.0 11종 + v0.5.0 토렌트 5종 + v0.6.0 `batch`·`light_mode`)
 
@@ -53,6 +117,11 @@
 `open`의 `url`은 `https://`만 받습니다(앱도 같은 검사를 한 번 더 합니다).
 `type`의 `text`는 10,000자, `scroll` 좌표는 0~1,000,000 범위이고 `behavior`는 `instant`·`smooth`·`auto`만 받습니다.
 `batch`는 스텝 최대 30개, `stopOnError`는 불리언(기본 true), `timeoutMs`는 양수(앱이 30,000ms로 클램프), `wait.ms`는 0~30,000입니다. 중첩 `batch`와 토렌트 명령은 스텝으로 넣을 수 없습니다.
+v0.7.0 추가(모두 선택, 하위호환): `POST /cmd`의 `id` 대신 `commandId` 별칭, `issuedAt`(≥0 epoch ms·발급 시각),
+`expiresAt`(지금보다 뒤 epoch ms — 지나면 기기에 넘기지 않고 `EXPIRED`로 건너뛰며 큐에서 정리), `attempt`(1~100 정수).
+큐 응답에는 Worker가 건넨 시각 `pickedUpAt`이 더해지고, 결과에는 앱이 보낸 `issuedAt`/`pickedUpAt`/`executedAt`/`reportedAt`
+숫자를 그대로 보존해 `GET /result/:id`로 돌려줍니다(대기·실행·네트워크 지연을 한 번에 구분). `GET /result/:id` 404에는
+`Retry-After: 1`과 `hint`(KV 최종일관성으로 잠시 안 보일 수 있으니 잠시 뒤 재조회)가 붙고, 성공 응답에는 `x-result-source`가 붙습니다.
 토렌트 명령은 `uri`가 마그넷(`/^magnet:\?/i`, 4096자 이하, 공백·제어문자 불가, `xt=urn:btih:` 40 hex 또는 32 base32 또는 `xt=urn:btmh:1220` 64 hex 필수)이거나 HTTPS `.torrent` URL(2048자 이하, `https://`만, userinfo 불가, 경로가 `.torrent`로 끝남)이어야 합니다. 작업 `id`는 `^[a-f0-9]{12}$`, `deleteFiles`는 불리언만 받고 `name`은 제어문자 제거·trim 뒤 1~120자입니다.
 허용 목록에 없는 명령, 인자 누락·타입 오류는 `400`으로 거부하고 큐에 넣지 않습니다.
 
@@ -128,12 +197,38 @@ npm run typecheck # tsc --noEmit (src + test)
 큐 상한 32건과 만료분 제외(`429`), TTL 120초, FIFO 순서(같은 `at`은 `id` 순), 한 번 꺼낸 명령 재배달 방지,
 만료·깨진 항목 정리, 결과 저장·조회·404, 결과 메모리 캐시(두 번째 조회 KV get 0회)·중복 저장 해시 스킵, 메서드/경로 오류, 큰 본문 `413`,
 그리고 **KV `list` 호출 0회 / 빈 큐 폴링의 쓰기 0회**(메모리 KV에 `list`를 아예 두지 않아 호출되면 즉시 실패).
+v0.7.0 테스트 추가: `GET /status` 인증·메서드·관측 전 기본값·`health` 경계(`ONLINE`/`STALE`/`OFFLINE`)·
+`mode` 추정과 `?mode=` 힌트·`lastCommandAt`/`lastCommandFinishedAt`/`lastErrorAt`·`queueLen`(만료 항목 제외) ·
+기기 상태 열거형 통과/무시·`kvEstimate` 상대 증가·**폴링 1시간+모드 전이에도 KV put 0회**·
+`commandId`·`issuedAt`·`expiresAt`·`attempt` 검증/만료 `EXPIRED` 스킵/`pickedUpAt`·결과 타임스탬프 보존·
+404의 `Retry-After`·`hint` 및 `x-result-source`·**`batch` 명령 1건·결과 1회 put(중복 전송 put 0회)** — **78개**.
 
 ## KV 연산 수 (무료 플랜: 읽기 100,000/일 · 쓰기 1,000/일 · 삭제 1,000/일 · `list` 1,000/일)
 
-- **`list` 0회** — 큐 단일 키 `get`, 상태·하트비트 저장 없음(`/health`는 무저장).
+- **`list` 0회** — 큐 단일 키 `get`, 상태·하트비트 저장 없음(`/health`·`/status`는 KV 무저장).
 - **읽기**: 유휴 7초 폴링 = 하루 12,343회(고정 3초 28,800회의 약 43%). 명령마다 30초 유예 창(0.75초 간격, 약 40회/명령)이 열립니다. 하루 100명령 ≈ 16,000회/일(한도의 16%). `GET /result/:id`는 메모리+Cache API 300초 캐시로 반복 조회 KV `get` 0회.
 - **쓰기**: 명령 1건당 큐 put 1(넣기) + put 1 또는 delete 1(꺼내기) + 결과 put 1 = 최대 3회. `batch` 4스텝 묶음 = 명령 1건 → **약 1/4**. 하루 100 batch(큐가 매번 비는 흐름) ≈ put 200 + delete 100. 같은 결과 재전송은 해시 비교로 put 0회.
+
+### v0.7.0 전·후 비교 — `/status`가 KV 사용량을 늘리지 않는다
+
+| 경로 | v0.6.0 | v0.7.0 |
+| --- | --- | --- |
+| `GET /next` (폴링 1회) | `queue` get 1 (빈 큐면 끝) | 동일 — 관측은 메모리만, get/put/delete **추가 0** |
+| `GET /status` | 없음 | 메모리 관측 있으면 **get 0·put 0** / 메모리 빈 아이솔레이트면 `queue` read-only get 1·put 0 |
+| 관측 상태 저장(heartbeat 등) | 없음 | **0회** — `lastPollAt`·`queueLen`·모드·ACK를 KV에 쓰지 않음 |
+| `POST /cmd` | get 1 + put 1 | 동일 |
+| `GET /next` (명령 꺼냄) | put 1 또는 delete 1 | 동일 |
+| `POST /result` | put 1 (같은 내용 재전송 put 0) | 동일 — `batch` 스텝 수와 무관한 1회 |
+| `batch` 4스텝 흐름 | put 1(명령) + delete 1 + put 1(결과) | 동일 — 결과는 스텝 배열 1개로 put 1회, 중복 전송 0회 |
+| 무료 put 한도 대비(하루 100 batch) | put 200 + delete 100 | 동일(추가 put 0) |
+
+- **왜 상태를 KV에 안 쓰나**: `/next`는 유휴 7초만 해도 12,343회/일이라 매 폴링 쓰기는 물론 60초 스로틀만 해도
+  86,400/60 = **1,440 put/일**로 무료 한도(1,000)를 넘습니다. 그래서 `lastPollAt`·`queueLen`·heartbeat·ACK는
+  아이솔레이트 메모리에만 두고, 응답에 `volatile: true`·`observationSource: "isolate_memory"`로 휘발성임을 밝힙니다.
+- **안 A(현재) vs 안 B(SQLite Durable Objects)**: 안 A는 기존 KV·API·배포를 그대로 두고 Worker 메모리로 관측을 처리해
+  변경이 최소이며 KV put 추가 0·비용 0입니다(단, 아이솔레이트 교체 시 `observed:false`로 비어 보임).
+  안 B는 DO+SQLite로 관측·큐 상태를 영속화해 `/status`가 아이솔레이트와 무관하게 일관되지만, 새 바인딩·마이그레이션·
+  요금·한도·배포 절차를 따로 검증해야 하므로 이 PR 범위에서는 안 A를 택하고 후속 과제로 남깁니다.
 
 ## 중복 실행 방지에 대해 (정직한 한계)
 

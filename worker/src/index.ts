@@ -1,21 +1,32 @@
 /**
  * 까비 리모트 웹 중계 Worker.
  *
- *   POST /cmd        명령 넣기            { cmd, args?, id? }  → { ok, id, at }
- *   GET  /next       대기 명령 1건 꺼내기 → { command } | 204
- *   POST /result     실행 결과 넣기        { id, cmd?, ok, data?, error?, at? } → { ok }
+ *   POST /cmd        명령 넣기            { cmd, args?, id?|commandId?, expiresAt?, attempt? } → { ok, id, at }
+ *   GET  /next       대기 명령 1건 꺼내기 → { command } | 204   (선택: ?process&poll&webview&screen&mode / X-Relay-* 헤더)
+ *   POST /result     실행 결과 넣기        { id, cmd?, ok, data?, error?, process?, poll?, webview?, screen? } → { ok }
  *   GET  /result/:id 실행 결과 읽기        → { id, cmd, ok, data, error, at }
+ *   GET  /status     마지막 관측 상태(v0.7.0) → { ok, alive, health, lastPollAt, lastCommandAt, lastCommandFinishedAt, lastErrorAt, mode, queueLen, process, poll, webview, screen, ageMs, source, kvEstimate }
  *   GET  /health     설정 확인(앱에서 연결 점검용) → { ok, service, time }
  *
  * 모든 경로가 `Authorization: Bearer <RELAY_TOKEN>`을 요구한다. 토큰이 틀리면 401.
- * 앱이 3초마다 /next를 폴링해 명령을 가져가므로 기기 쪽 인바운드 포트를 열 필요가 없다.
+ * 앱이 동적 폴링(작업 중 0.75초·유휴 7초·대기 30초)으로 /next를 폴링해 명령을 가져가므로
+ * 기기 쪽 인바운드 포트를 열 필요가 없다.
  */
 
 import { isAuthorized } from "./auth.ts";
-import { parseCommandInput, parseResultInput } from "./commands.ts";
+import {
+  parseCommandInput,
+  parseModeHint,
+  parseResultInput,
+  sanitizeDeviceStatus,
+  type DeviceStatus,
+} from "./commands.ts";
 import {
   enqueueCommand,
-  readResult,
+  readRelayStatus,
+  readResultWithSource,
+  recordPoll,
+  recordResult,
   saveResult,
   takeNextCommand,
   type Env,
@@ -40,6 +51,30 @@ function json(body: unknown, status = 200, extraHeaders: Record<string, string> 
 
 function fail(status: number, error: string, extraHeaders: Record<string, string> = {}): Response {
   return json({ ok: false, error }, status, extraHeaders);
+}
+
+/**
+ * v0.7.0 선택적 기기 상태(process·poll·webview·screen)와 mode 힌트를 요청에서 꺼낸다.
+ * 우선순위: 본문(또는 쿼리) > `X-Relay-*` 헤더. 없거나 모르는 값이면 버린다(하위호환).
+ */
+function optionalField(
+  source: Record<string, unknown> | null,
+  request: Request,
+  url: URL | null,
+  key: string,
+): unknown {
+  if (source !== null && source[key] !== undefined) return source[key];
+  if (url !== null && url.searchParams.has(key)) return url.searchParams.get(key);
+  return request.headers.get(`x-relay-${key}`);
+}
+
+function deviceStatusOf(request: Request, url: URL | null, source: Record<string, unknown> | null): Partial<DeviceStatus> {
+  return sanitizeDeviceStatus({
+    process: optionalField(source, request, url, "process"),
+    poll: optionalField(source, request, url, "poll"),
+    webview: optionalField(source, request, url, "webview"),
+    screen: optionalField(source, request, url, "screen"),
+  });
 }
 
 async function readJsonBody(request: Request): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
@@ -88,9 +123,17 @@ export default {
     if (path === "/next") {
       if (method !== "GET") return fail(405, "method_not_allowed", { allow: "GET" });
 
+      const now = Date.now();
       const command = await takeNextCommand(env);
+      // v0.7.0 — 생사 확인용 관측(메모리만; KV 쓰기 0회).
+      recordPoll(env, now, {
+        returnedCommand: command !== null,
+        modeHint: parseModeHint(optionalField(null, request, url, "mode")),
+        device: deviceStatusOf(request, url, null),
+      });
       if (command === null) return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
-      return json({ command });
+      // v0.7.0 — Worker가 기기에 건낸 시각(pickedUpAt)을 응답에 덧붙인다(기존 앱은 모르는 필드를 무시).
+      return json({ command: { ...command, pickedUpAt: now } });
     }
 
     // ---- POST /result : 실행 결과 넣기 -----------------------------------
@@ -100,10 +143,15 @@ export default {
       const body = await readJsonBody(request);
       if (!body.ok) return body.response;
 
-      const parsed = parseResultInput(body.value, Date.now());
+      const now = Date.now();
+      const parsed = parseResultInput(body.value, now);
       if (!parsed.ok) return fail(parsed.status, parsed.error);
 
       await saveResult(env, parsed.value);
+      const source = typeof body.value === "object" && body.value !== null && !Array.isArray(body.value)
+        ? (body.value as Record<string, unknown>)
+        : null;
+      recordResult(env, now, { ok: parsed.value.ok, device: deviceStatusOf(request, url, source) });
       return json({ ok: true, id: parsed.value.id, at: parsed.value.at }, 201);
     }
 
@@ -114,9 +162,26 @@ export default {
       const id = decodeURIComponent(path.slice("/result/".length));
       if (id.length === 0 || id.includes("/")) return fail(400, "id가 올바르지 않습니다");
 
-      const result = await readResult(env, id);
-      if (result === null) return fail(404, "not_found");
-      return json(result);
+      const outcome = await readResultWithSource(env, id);
+      if (outcome.result === null) {
+        // KV 최종일관성(¬최대 60초)으로 방금 쓴 결과가 잠시 안 보일 수 있다 → 재조회 안내 헤더·힌트.
+        return json(
+          {
+            ok: false,
+            error: "not_found",
+            hint: "결과가 아직 반영되지 않았을 수 있습니다. 잠시 뒤 다시 조회하세요.",
+          },
+          404,
+          { "retry-after": "1" },
+        );
+      }
+      return json(outcome.result, 200, outcome.source ? { "x-result-source": outcome.source } : {});
+    }
+
+    // ---- GET /status : 마지막 관측 상태(v0.7.0) --------------------------
+    if (path === "/status") {
+      if (method !== "GET") return fail(405, "method_not_allowed", { allow: "GET" });
+      return json(await readRelayStatus(env, Date.now()));
     }
 
     // ---- GET /health : 설정 확인 -----------------------------------------
