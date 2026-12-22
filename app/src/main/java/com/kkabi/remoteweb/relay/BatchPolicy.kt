@@ -43,6 +43,12 @@ data class BatchStep(
     val args: Map<String, Any?>,
     /** `wait` 스텝이면 기다릴 ms, 아니면 0. */
     val waitMs: Long = 0L,
+    /** v0.7.1 (선택) — 이 CSS selector가 문서에 이미 있으면(=이미 완료된 표시) 스텝을 건너뛴다. */
+    val skipIf: String? = null,
+    /** v0.7.1 (선택) — 일시 실패 시 다시 시도할 횟수(0~3, 기본 0). */
+    val retries: Int = 0,
+    /** v0.7.1 (선택) — 재시도 전 대기(ms, 0~5000, 기본 300). */
+    val retryDelayMs: Long = BatchPolicy.DEFAULT_STEP_RETRY_DELAY_MS,
 ) {
     val isWait: Boolean get() = type == BatchPolicy.STEP_WAIT
 }
@@ -51,6 +57,10 @@ data class BatchRequest(
     val steps: List<BatchStep>,
     val stopOnError: Boolean,
     val timeoutMs: Long,
+    /** v0.7.1 — 완료 검증을 통과한 뒤 자동으로 `oled:true`(BLACK_OVERLAY)를 켤지(기본 true). */
+    val autoOled: Boolean = BatchPolicy.DEFAULT_AUTO_OLED,
+    /** v0.7.1 — 실패 항목이 남은 `COMPLETED_WITH_ERRORS`에서도 자동 전환할지(기본 false). */
+    val autoOledOnErrors: Boolean = false,
 )
 
 object BatchPolicy {
@@ -61,6 +71,13 @@ object BatchPolicy {
     const val DEFAULT_TIMEOUT_MS = 30_000L
     const val DEFAULT_STOP_ON_ERROR = true
     const val STEP_WAIT = "wait"
+    /** v0.7.1 — 스텝 재시도 횟수 상한. */
+    const val MAX_STEP_RETRIES = 3
+    /** v0.7.1 — 재시도 대기 상한(ms). */
+    const val MAX_STEP_RETRY_DELAY_MS = 5_000L
+    const val DEFAULT_STEP_RETRY_DELAY_MS = 300L
+    /** v0.7.1 — batch 완료 뒤 자동 OLED 기본값(완료 검증을 통과했을 때만 실제로 켜진다). */
+    const val DEFAULT_AUTO_OLED = true
 
     /** 한 배치에 넣을 수 있는 스텝 종류 — 중첩 `batch`와 토렌트 명령은 제외한다. */
     val STEP_COMMANDS: List<String> = listOf(
@@ -102,13 +119,32 @@ object BatchPolicy {
             else -> return BatchParse.Invalid("batch의 timeoutMs는 양수여야 합니다")
         }
 
+        val autoOled = when (val raw = args["autoOled"]) {
+            null -> DEFAULT_AUTO_OLED
+            is Boolean -> raw
+            else -> return BatchParse.Invalid("batch의 autoOled는 true/false여야 합니다")
+        }
+        val autoOledOnErrors = when (val raw = args["autoOledOnErrors"]) {
+            null -> false
+            is Boolean -> raw
+            else -> return BatchParse.Invalid("batch의 autoOledOnErrors는 true/false여야 합니다")
+        }
+
         val steps = ArrayList<BatchStep>(rawSteps.size)
         for (index in rawSteps.indices) {
             val parsed = parseStep(rawSteps[index], index, command)
             if (parsed is StepParse.Invalid) return BatchParse.Invalid(parsed.reason)
             steps.add((parsed as StepParse.Ok).step)
         }
-        return BatchParse.Ok(BatchRequest(steps = steps, stopOnError = stopOnError, timeoutMs = timeoutMs))
+        return BatchParse.Ok(
+            BatchRequest(
+                steps = steps,
+                stopOnError = stopOnError,
+                timeoutMs = timeoutMs,
+                autoOled = autoOled,
+                autoOledOnErrors = autoOledOnErrors,
+            ),
+        )
     }
 
     private sealed class StepParse {
@@ -140,6 +176,39 @@ object BatchPolicy {
             for ((key, value) in nested) stepArgs[key.toString()] = value
         }
 
+        // v0.7.1 — 스텝 선택 옵션(skipIf·retries·retryDelayMs).
+        val skipIf = when (val raw = stepArgs["skipIf"]) {
+            null -> null
+            is String -> raw.trim().takeIf { it.isNotEmpty() }
+                ?: return StepParse.Invalid("$label 의 skipIf는 비어 있지 않은 selector 문자열이어야 합니다")
+            else -> return StepParse.Invalid("$label 의 skipIf는 비어 있지 않은 selector 문자열이어야 합니다")
+        }
+        if (skipIf != null && skipIf.length > 2_000) {
+            return StepParse.Invalid("$label 의 skipIf가 너무 깁니다")
+        }
+        val retries = when (val raw = stepArgs["retries"]) {
+            null -> 0
+            is Number -> {
+                val value = raw.toDouble()
+                if (value.isNaN() || value.isInfinite() || value != value.toLong().toDouble() || value < 0.0 || value > MAX_STEP_RETRIES.toDouble()) {
+                    return StepParse.Invalid("$label 의 retries는 0~$MAX_STEP_RETRIES 사이의 정수여야 합니다")
+                }
+                value.toInt()
+            }
+            else -> return StepParse.Invalid("$label 의 retries는 0~$MAX_STEP_RETRIES 사이의 정수여야 합니다")
+        }
+        val retryDelayMs = when (val raw = stepArgs["retryDelayMs"]) {
+            null -> DEFAULT_STEP_RETRY_DELAY_MS
+            is Number -> {
+                val value = raw.toDouble()
+                if (value.isNaN() || value.isInfinite() || value < 0.0 || value > MAX_STEP_RETRY_DELAY_MS.toDouble()) {
+                    return StepParse.Invalid("$label 의 retryDelayMs는 0~$MAX_STEP_RETRY_DELAY_MS 사이의 숫자여야 합니다")
+                }
+                value.toLong()
+            }
+            else -> return StepParse.Invalid("$label 의 retryDelayMs는 0~$MAX_STEP_RETRY_DELAY_MS 사이의 숫자여야 합니다")
+        }
+
         if (rawType == STEP_WAIT) {
             val msRaw = stepArgs["ms"]
             val ms = (msRaw as? Number)?.toDouble()
@@ -149,7 +218,16 @@ object BatchPolicy {
                 )
             }
             return StepParse.Ok(
-                BatchStep(index = index, type = STEP_WAIT, cmd = null, args = stepArgs, waitMs = ms.toLong()),
+                BatchStep(
+                    index = index,
+                    type = STEP_WAIT,
+                    cmd = null,
+                    args = stepArgs,
+                    waitMs = ms.toLong(),
+                    skipIf = skipIf,
+                    retries = retries,
+                    retryDelayMs = retryDelayMs,
+                ),
             )
         }
 
@@ -158,7 +236,17 @@ object BatchPolicy {
         val synthetic = RelayCommand(id = parent.id, cmd = cmd, args = stepArgs, at = parent.at)
         val invalid = CommandParser.validate(synthetic)
         if (invalid != null) return StepParse.Invalid("$label($rawType): $invalid")
-        return StepParse.Ok(BatchStep(index = index, type = rawType, cmd = cmd, args = stepArgs))
+        return StepParse.Ok(
+            BatchStep(
+                index = index,
+                type = rawType,
+                cmd = cmd,
+                args = stepArgs,
+                skipIf = skipIf,
+                retries = retries,
+                retryDelayMs = retryDelayMs,
+            ),
+        )
     }
 
     /** 스텝 결과 한 항목. 필드는 항상 모두 들어간다(성공이면 error=null, 실패면 value=null). */
@@ -197,4 +285,64 @@ object BatchPolicy {
 
     /** 전체 타임아웃으로 끊겼을 때 남는 실패 사유. */
     fun timeoutError(timeoutMs: Long): String = "배치 전체 시간 초과(${timeoutMs}ms)"
+
+    /**
+     * v0.7.1 — 완료 검증(P0). "마지막 tap이 성공했다"가 아니라 **모든 예정 스텝의 결과가 계산됐는지**를 본다.
+     * - 결과 개수가 예정 수와 같고, `index`가 0..expected-1을 빠짐·중복 없이 덮으며,
+     * - 각 항목에 불리언 `ok`와 오류 문자열(실패일 때 비어 있지 않음)이 있는가.
+     */
+    data class BatchVerification(val ok: Boolean, val reason: String?, val processed: Int)
+
+    fun verifyResults(results: List<Map<String, Any?>>, expectedCount: Int): BatchVerification {
+        if (results.size != expectedCount) {
+            return BatchVerification(
+                ok = false,
+                reason = "결과 개수 불일치(예정 ${expectedCount}, 기록 ${results.size})",
+                processed = results.size,
+            )
+        }
+        val seen = HashSet<Int>()
+        for (item in results) {
+            val index = (item["index"] as? Number)?.toInt()
+                ?: return BatchVerification(false, "결과 항목에 index가 없습니다", results.size)
+            if (index < 0 || index >= expectedCount) {
+                return BatchVerification(false, "결과 index 범위 초과($index)", results.size)
+            }
+            if (!seen.add(index)) return BatchVerification(false, "결과 index 중복($index)", results.size)
+            if (item["ok"] !is Boolean) return BatchVerification(false, "결과 ok가 불리언이 아닙니다($index)", results.size)
+            if (item["ok"] == false && (item["error"]?.toString().isNullOrBlank())) {
+                return BatchVerification(false, "실패 결과에 이유가 없습니다($index)", results.size)
+            }
+        }
+        return BatchVerification(ok = true, reason = null, processed = results.size)
+    }
+
+    /**
+     * v0.7.1 — 자동 `oled:true` 전환 조건(P0 §6).
+     * `COMPLETED`(또는 `autoOledOnErrors`가 켜진 `COMPLETED_WITH_ERRORS`) AND
+     * 예정 == 완료+실패+건너뜀 AND pendingCommands == 0 AND pendingRetries == 0 AND 최종 결과 검증 완료.
+     * `FAILED`·`PAUSED`·`RUNNING` 등에서는 절대 켜지 않는다.
+     */
+    fun shouldAutoOled(
+        status: BatchState,
+        expectedCount: Int,
+        completedCount: Int,
+        failedCount: Int,
+        skippedCount: Int,
+        pendingCommands: Int,
+        pendingRetries: Int,
+        verified: Boolean,
+        autoOled: Boolean,
+        autoOledOnErrors: Boolean = false,
+    ): Boolean {
+        if (!autoOled) return false
+        val statusAllows = status == BatchState.COMPLETED ||
+            (status == BatchState.COMPLETED_WITH_ERRORS && autoOledOnErrors)
+        if (!statusAllows) return false
+        if (!verified) return false
+        if (pendingCommands != 0 || pendingRetries != 0) return false
+        if (expectedCount != completedCount + failedCount + skippedCount) return false
+        if (expectedCount <= 0) return false
+        return true
+    }
 }

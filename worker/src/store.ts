@@ -142,6 +142,9 @@ export const STATUS_STALE_MS = 30_000;
 
 export type HealthState = "ONLINE" | "STALE" | "OFFLINE";
 export const OBSERVATION_SOURCE = "isolate_memory" as const;
+/** `/status`가 볼 수 있는 관측의 한계 안내(문서·소비자용). */
+export const OBSERVATION_NOTE =
+  "isolate_memory: Cloudflare edge/isolate 분산으로 /next 를 처리한 isolate 와 /status 를 조회한 isolate 가 다를 수 있어, 기기가 정상이어도 observed:false · health:OFFLINE · screen:UNKNOWN · 스테일 queueLen 으로 보일 수 있습니다(2026-12-22 실측: 기기 정상·queueLen 2 스테일). 이 응답은 관측 보장이 아니며 정확한 기기 상태는 state 명령으로 확인하세요.";
 
 export interface KvCounters {
   get: number;
@@ -263,6 +266,8 @@ export interface RelayStatusResponse {
   /** 이 응답이 아이솔레이트 메모리 관측이라 휘발성임을 명시. */
   volatile: true;
   observationSource: typeof OBSERVATION_SOURCE;
+  /** 휘발성 관측의 한계 안내(비밀값 없음). */
+  observationNote: string;
   /** 이 아이솔레이트가 폴링·명령·결과를 한 번이라도 관측했는가. */
   observed: boolean;
   alive: boolean;
@@ -313,6 +318,7 @@ export async function readRelayStatus(env: Env, now: number = Date.now()): Promi
     time: now,
     volatile: true,
     observationSource: OBSERVATION_SOURCE,
+    observationNote: OBSERVATION_NOTE,
     observed,
     alive: health !== "OFFLINE",
     health,
@@ -363,6 +369,8 @@ export function resultContentHash(result: RelayResult): string {
       pickedUpAt: result.pickedUpAt,
       executedAt: result.executedAt,
       reportedAt: result.reportedAt,
+      // v0.7.1 batch 요약도 내용의 일부. `duplicate`는 재전송 표시일 뿐 내용이 아니므로 뺀다.
+      batch: result.batch ?? null,
     }),
   );
 }
@@ -433,7 +441,7 @@ function byAge(a: RelayCommand, b: RelayCommand): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
-export type EnqueueResult = { ok: true } | { ok: false; reason: "queue_full" };
+export type EnqueueResult = { ok: true; duplicate?: true } | { ok: false; reason: "queue_full" };
 
 /**
  * 명령을 큐에 넣는다. 만료된 항목은 이때 함께 정리한다.
@@ -441,6 +449,9 @@ export type EnqueueResult = { ok: true } | { ok: false; reason: "queue_full" };
  *
  * 대기 명령이 [MAX_QUEUE_LENGTH]건 이상이면(만료분 제외) 넣지 않고 `queue_full`을 돌려준다.
  * 호출자(`index.ts`)가 429로 응답한다.
+ *
+ * v0.7.1 — 같은 `id`가 이미 대기 중이면 다시 넣지 않고 `{ ok: true, duplicate: true }`를 돌려준다
+ * (POST /cmd idempotency — 재시도 요청이 큐를 두 배로 불리지 않게 한다). 앱도 commandId로 한 번 더 막는다.
  */
 export async function enqueueCommand(env: Env, command: RelayCommand): Promise<EnqueueResult> {
   const ttl = commandTtlSeconds(env);
@@ -449,6 +460,10 @@ export async function enqueueCommand(env: Env, command: RelayCommand): Promise<E
 
   const loaded = await loadQueue(env);
   const items = loaded.state === "ok" ? loaded.items.filter((item) => !isExpired(item, ttl, now)) : [];
+  if (items.some((item) => item.id === command.id)) {
+    runtime.queueLen = items.length;
+    return { ok: true, duplicate: true };
+  }
   if (items.length >= MAX_QUEUE_LENGTH) {
     runtime.queueLen = items.length;
     return { ok: false, reason: "queue_full" };

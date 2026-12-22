@@ -14,7 +14,11 @@ sealed class RelayResponse {
 /** 한 번의 폴링으로 정해진 다음 동작. 순수 함수라 JVM 테스트로 그대로 검증한다. */
 sealed class PollStep {
     data class Run(val command: RelayCommand) : PollStep()
-    data class Skip(val reason: String) : PollStep()
+    /**
+     * 이미 처리한 id. v0.7.1 — [command]가 있으면 폴러가 `CommandAckTracker`의 기존 결과를
+     * **다시 실행하지 않고 재전송**(duplicate:true)한다.
+     */
+    data class Skip(val reason: String, val command: RelayCommand? = null) : PollStep()
     data object Idle : PollStep()
     data class Error(val reason: String, val retryable: Boolean) : PollStep()
 }
@@ -39,7 +43,7 @@ object PollPlanner {
                         if (recent.firstSight(parsed.command.id)) {
                             PollStep.Run(parsed.command)
                         } else {
-                            PollStep.Skip("이미 처리한 명령: ${parsed.command.id}")
+                            PollStep.Skip("이미 처리한 명령: ${parsed.command.id}", parsed.command)
                         }
                     }
                 }

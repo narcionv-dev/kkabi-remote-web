@@ -61,15 +61,20 @@ class RemotePowerPlanTest {
     }
 
     @Test
-    fun `BLACK_OVERLAY는 서비스가 멈춰도 화면이 앞에 있으면 덮인다`() {
+    fun `v0_7_1 BLACK_OVERLAY는 서비스가 멈추면 남지 않는다 (stale overlay 방지)`() {
+        // 예전에는 저장값 blackOverlay=true 만 보고 서비스 중지 뒤에도 덮어 검은 화면이 남았다.
         val plan = ScreenAwakePolicy.plan(
             ScreenAwakeSettings(keepScreenOn = false, blackOverlay = true),
             active = true,
             running = false,
         )
-        assertTrue(plan.keepScreenOn)
-        assertTrue(plan.blackOverlay)
-        assertEquals(ScreenAwakePolicy.OVERLAY_BRIGHTNESS, ScreenAwakePolicy.brightnessOverride(plan), 0f)
+        assertFalse(plan.keepScreenOn)
+        assertFalse(plan.blackOverlay)
+        assertEquals(ScreenAwakePolicy.BRIGHTNESS_OVERRIDE_NONE, ScreenAwakePolicy.brightnessOverride(plan), 0f)
+        assertEquals(
+            ScreenState.ACTIVE,
+            HealthPolicy.screenState(active = true, running = false, ScreenAwakeSettings(blackOverlay = true)),
+        )
     }
 
     @Test

@@ -190,6 +190,12 @@ class MainActivity : AppCompatActivity() {
         applyScreenAwake(RemoteWebState.store.snapshot())
     }
 
+    override fun onPause() {
+        super.onPause()
+        // v0.7.1 — 일시정지 시점에도 현재 상태를 다시 맞춘다(서비스가 멈췄으면 검정 덮개를 내린다).
+        applyScreenAwake(RemoteWebState.store.snapshot())
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         // 창 초점을 되찾으면 OEM이 초기화한 밝기 override를 다시 잡는다(P0-5).

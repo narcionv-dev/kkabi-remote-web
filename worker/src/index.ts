@@ -116,7 +116,16 @@ export default {
 
       const enqueued = await enqueueCommand(env, parsed.value);
       if (!enqueued.ok) return fail(429, "명령 큐가 가득 찼습니다(최대 32건) — 잠시 뒤 다시 시도하세요");
-      return json({ ok: true, id: parsed.value.id, cmd: parsed.value.cmd, at: parsed.value.at }, 202);
+      return json(
+        {
+          ok: true,
+          id: parsed.value.id,
+          cmd: parsed.value.cmd,
+          at: parsed.value.at,
+          ...(enqueued.duplicate === true ? { duplicate: true } : {}),
+        },
+        202,
+      );
     }
 
     // ---- GET /next : 대기 명령 1건 ---------------------------------------
@@ -152,7 +161,15 @@ export default {
         ? (body.value as Record<string, unknown>)
         : null;
       recordResult(env, now, { ok: parsed.value.ok, device: deviceStatusOf(request, url, source) });
-      return json({ ok: true, id: parsed.value.id, at: parsed.value.at }, 201);
+      return json(
+        {
+          ok: true,
+          id: parsed.value.id,
+          at: parsed.value.at,
+          ...(parsed.value.duplicate === true ? { duplicate: true } : {}),
+        },
+        201,
+      );
     }
 
     // ---- GET /result/:id : 실행 결과 읽기 --------------------------------
@@ -169,7 +186,7 @@ export default {
           {
             ok: false,
             error: "not_found",
-            hint: "결과가 아직 반영되지 않았을 수 있습니다. 잠시 뒤 다시 조회하세요.",
+            hint: "결과가 아직 반영되지 않았을 수 있습니다. KV 최종일관성 실측상 결과 반영에 45~105초 걸리므로 잠시 뒤 다시 조회하세요. 명령을 다시 보내야 하면 새 id가 아니라 같은 commandId로 보내세요(재실행 없이 기존 결과를 재전송합니다).",
           },
           404,
           { "retry-after": "1" },

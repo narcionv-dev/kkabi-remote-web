@@ -80,6 +80,10 @@ object ScreenAwakePolicy {
      */
     fun plan(settings: ScreenAwakeSettings, active: Boolean, running: Boolean): ScreenAwakePlan {
         if (!active) return ScreenAwakePlan(keepScreenOn = false, brightness = null, blackOverlay = false)
+        // v0.7.1 — 서비스가 멈춘 뒤에는 BLACK_OVERLAY(검정 덮개)를 절대 남기지 않는다.
+        // (예전에는 저장값 blackOverlay=true 만 보고 서비스 중지 뒤에도 Activity 를 검게 덮어
+        //  "Service stop → Activity 표시 → 검은 화면" stale overlay 가 생겼다.)
+        if (!running) return ScreenAwakePlan(keepScreenOn = false, brightness = null, blackOverlay = false)
         if (settings.blackOverlay) {
             // BLACK_OVERLAY: 화면이 꺼지면 visibilityState=hidden이 되어 POST가 막힌다 —
             // 화면을 켜 둔 채 밝기를 낮추고 최상위 검정 뷰로 덮는다.
@@ -89,7 +93,6 @@ object ScreenAwakePolicy {
                 blackOverlay = true,
             )
         }
-        if (!running) return ScreenAwakePlan(keepScreenOn = false, brightness = null, blackOverlay = false)
         val keep = settings.keepScreenOn
         return ScreenAwakePlan(
             keepScreenOn = keep,

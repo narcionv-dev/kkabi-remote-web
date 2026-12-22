@@ -13,6 +13,11 @@ sealed class CommandOutcome {
         val steps: List<Map<String, Any?>>,
         val ok: Boolean,
         val error: String? = null,
+        /**
+         * v0.7.1 — 완료 상태머신 요약(`batchId`·`status`·카운트·`startedAt`/`completedAt`·`oledRequested`).
+         * 있으면 `POST /result` 본문 최상위 선택 필드 `batch`로 실린다. 기존 `data`(스텝 배열)는 그대로다.
+         */
+        val summary: Map<String, Any?>? = null,
     ) : CommandOutcome()
 }
 
@@ -69,6 +74,10 @@ object ResultPayload {
             "error" to error,
             "at" to at,
         )
+        if (outcome is CommandOutcome.Batch && outcome.summary != null) {
+            // v0.7.1 — batch 완료 상태 스냅샷(선택 필드, 하위호환).
+            fields["batch"] = outcome.summary
+        }
         if (ack != null) {
             // Worker PR B #11 — 타임라인 4필드를 본문 최상위에 플랫으로 보낸다(0 이상 숫자).
             val issuedAt = ack.issuedAtMillis.takeIf { it > 0L }
@@ -95,6 +104,41 @@ object ResultPayload {
                 "error" to "결과가 너무 큽니다(${body.length}자) — 전송하지 않았습니다",
                 "at" to at,
                 "state" to (ack?.state?.wire ?: AckState.FAILED.wire),
+            ),
+        )
+    }
+
+    /**
+     * v0.7.1 — 같은 commandId가 다시 내려왔을 때 **다시 실행하지 않고** 기존 결과를 재전송할 본문.
+     * 기억해 둔 결과 본문이 있으면 `duplicate:true`만 더해 그대로 쓰고, 크기 초과 등으로 없으면
+     * `ok`·`error`·`state`만 담은 압축 본문을 만든다(결과 유실 방지, 비밀값 없음).
+     */
+    fun encodeDuplicate(record: CommandAckRecord, command: RelayCommand, at: Long): String {
+        val stored = record.resultJson
+        if (stored != null) {
+            val parsed = Json.parseOrNull(stored)
+            if (parsed is Map<*, *>) {
+                val copy = LinkedHashMap<String, Any?>()
+                for ((key, value) in parsed) copy[key.toString()] = value
+                copy["duplicate"] = true
+                val body = Json.stringify(copy)
+                if (body.length <= MAX_BODY_CHARS) return body
+            }
+        }
+        return Json.stringify(
+            linkedMapOf<String, Any?>(
+                "id" to command.id,
+                "cmd" to command.cmd.wire,
+                "ok" to (record.resultOk ?: (record.state == AckState.SUCCEEDED)),
+                "data" to null,
+                "error" to record.resultError,
+                "at" to at,
+                "state" to record.state.wire,
+                "issuedAt" to (record.issuedAtMillis.takeIf { it > 0L } ?: command.at).coerceAtLeast(0L),
+                "pickedUpAt" to record.pickedUpAtMillis.coerceAtLeast(0L),
+                "executedAt" to record.executedAtMillis.coerceAtLeast(0L),
+                "reportedAt" to record.reportedAtMillis.coerceAtLeast(0L),
+                "duplicate" to true,
             ),
         )
     }
