@@ -9,6 +9,7 @@
 export const ALLOWED_COMMANDS = [
   "open",
   "click",
+  "tap_selector",
   "type",
   "scroll",
   "eval",
@@ -18,6 +19,7 @@ export const ALLOWED_COMMANDS = [
   "wake",
   "standby",
   "resume",
+  "oled",
   "batch",
   "light_mode",
   "torrent_add",
@@ -30,7 +32,7 @@ export const ALLOWED_COMMANDS = [
 export type CommandName = (typeof ALLOWED_COMMANDS)[number];
 
 /** 웹 조작 명령. 브라우저 안에서만 동작한다. */
-export const WEB_COMMANDS: readonly CommandName[] = ["open", "click", "type", "scroll", "eval", "screenshot"];
+export const WEB_COMMANDS: readonly CommandName[] = ["open", "click", "tap_selector", "type", "scroll", "eval", "screenshot"];
 
 /**
  * 전원·폴링 제어 명령(v0.4.0).
@@ -38,7 +40,7 @@ export const WEB_COMMANDS: readonly CommandName[] = ["open", "click", "type", "s
  * `sleep`은 서비스를 끄지 않는다 — 화면 꺼짐 방지만 놓고 저빈도(30초) 폴링으로 들어가
  * 외부에서 `wake`를 계속 받을 수 있다. 완전 정지는 알림의 "중지"(ACTION_STOP)뿐이다.
  */
-export const POWER_COMMANDS: readonly CommandName[] = ["sleep", "wake", "standby", "resume"];
+export const POWER_COMMANDS: readonly CommandName[] = ["sleep", "wake", "standby", "resume", "oled"];
 
 /**
  * `batch` 한 번으로 묶어 보낼 수 있는 스텝 종류(v0.6.0).
@@ -50,6 +52,7 @@ export const BATCH_STEP_COMMANDS = [
   "open",
   "wait",
   "click",
+  "tap_selector",
   "type",
   "scroll",
   "eval",
@@ -59,6 +62,7 @@ export const BATCH_STEP_COMMANDS = [
   "wake",
   "standby",
   "resume",
+  "oled",
   "light_mode",
 ] as const;
 
@@ -458,6 +462,15 @@ export function validateArgs(cmd: CommandName, args: Record<string, unknown>): s
       if (hasSelector && typeof selector === "string" && selector.length > 2_000) return "selector가 너무 깁니다";
       return null;
     }
+    case "tap_selector": {
+      // v0.7.0 PR A 정합 — 앱 `tap_selector`와 같은 규칙: selector 필수, 선택 좌표는 범위만 확인한다.
+      const selector = args.selector;
+      if (!isNonEmptyString(selector)) return "tap_selector에는 selector 문자열이 필요합니다";
+      if (selector.length > 2_000) return "selector가 너무 깁니다";
+      if (args.x !== undefined && !isCoordinate(args.x)) return "tap_selector의 x는 0 이상의 숫자여야 합니다";
+      if (args.y !== undefined && !isCoordinate(args.y)) return "tap_selector의 y는 0 이상의 숫자여야 합니다";
+      return null;
+    }
     case "type": {
       const selector = args.selector;
       if (!isNonEmptyString(selector)) return "type에는 selector 문자열이 필요합니다";
@@ -498,6 +511,13 @@ export function validateArgs(cmd: CommandName, args: Record<string, unknown>): s
     }
     case "light_mode": {
       if (typeof args.enabled !== "boolean") return "light_mode의 enabled는 true/false여야 합니다";
+      return null;
+    }
+    case "oled": {
+      // v0.7.0 PR A 정합 — `enabled`는 선택(기본 true), 있으면 불리언만 받는다.
+      if (args.enabled !== undefined && typeof args.enabled !== "boolean") {
+        return "oled의 enabled는 true/false여야 합니다";
+      }
       return null;
     }
     case "batch": {

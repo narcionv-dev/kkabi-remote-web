@@ -557,10 +557,12 @@ function torrentCmd(cmd: string, args: Record<string, unknown> = {}, id = `tc-${
   return { method: "POST", path: "/cmd", body: { id, cmd, args } };
 }
 
-test("허용 명령은 18종이고 토렌트 5종·batch·light_mode가 포함된다", () => {
-  assert.equal(ALLOWED_COMMANDS.length, 18);
+test("허용 명령은 20종이고 토렌트 5종·batch·light_mode·tap_selector·oled가 포함된다", () => {
+  assert.equal(ALLOWED_COMMANDS.length, 20);
   assert.ok((ALLOWED_COMMANDS as readonly string[]).includes("batch"));
   assert.ok((ALLOWED_COMMANDS as readonly string[]).includes("light_mode"));
+  assert.ok((ALLOWED_COMMANDS as readonly string[]).includes("tap_selector"));
+  assert.ok((ALLOWED_COMMANDS as readonly string[]).includes("oled"));
   assert.deepEqual(
     [...TORRENT_COMMANDS],
     ["torrent_add", "torrent_status", "torrent_pause", "torrent_resume", "torrent_remove"],
@@ -843,6 +845,89 @@ test("batch 스텝 종류는 중첩 batch와 토렌트를 제외한다", () => {
   assert.ok((BATCH_STEP_COMMANDS as readonly string[]).includes("wait"));
   assert.ok(!(BATCH_STEP_COMMANDS as readonly string[]).includes("batch"));
   assert.ok(!(BATCH_STEP_COMMANDS as readonly string[]).includes("torrent_add"));
+});
+
+// ---- v0.7.0 PR A 정합 — 앱이 추가한 tap_selector·oled를 Worker가 받아 준다 ----------
+
+test("v0.7.0 — tap_selector·oled가 202로 큐에 들어가고 /next로 그대로 나온다", async () => {
+  const { env, cmdq } = makeEnv();
+  const cases: { cmd: string; args: Record<string, unknown> }[] = [
+    { cmd: "tap_selector", args: { selector: "#pay-button" } },
+    { cmd: "tap_selector", args: { selector: "a.next", x: 10, y: 20 } },
+    { cmd: "oled", args: {} },
+    { cmd: "oled", args: { enabled: false } },
+  ];
+  for (const [index, item] of cases.entries()) {
+    const response = await call(env, {
+      method: "POST",
+      path: "/cmd",
+      body: { id: `v070-${index}`, cmd: item.cmd, args: item.args },
+    });
+    assert.equal(response.status, 202, `${item.cmd}는 허용되어야 한다`);
+  }
+  const queued = queueOf(cmdq) as { id: string; cmd: string; args: Record<string, unknown> }[];
+  assert.deepEqual(
+    queued.map((item) => item.cmd).sort(),
+    ["oled", "oled", "tap_selector", "tap_selector"],
+  );
+  for (const item of queued) {
+    const next = await call(env, { method: "GET", path: "/next" });
+    assert.equal(next.status, 200);
+    const body = (await next.json()) as { command: { id: string; cmd: string } };
+    assert.equal(body.command.id, item.id);
+    assert.equal(body.command.cmd, item.cmd);
+    assert.ok(typeof (body.command as { pickedUpAt?: number }).pickedUpAt === "number");
+  }
+});
+
+test("v0.7.0 — tap_selector·oled의 잘못된 인자는 400으로 거부한다", async () => {
+  const badCases: { cmd: string; args: Record<string, unknown> }[] = [
+    { cmd: "tap_selector", args: {} },
+    { cmd: "tap_selector", args: { selector: "   " } },
+    { cmd: "tap_selector", args: { selector: "#" + "a".repeat(2_000) } },
+    { cmd: "tap_selector", args: { selector: "#a", x: -1 } },
+    { cmd: "tap_selector", args: { selector: "#a", y: "12" } },
+    { cmd: "oled", args: { enabled: "yes" } },
+    { cmd: "oled", args: { enabled: 1 } },
+  ];
+  for (const [index, item] of badCases.entries()) {
+    const { env } = makeEnv();
+    const response = await call(env, {
+      method: "POST",
+      path: "/cmd",
+      body: { id: `v070-bad-${index}`, cmd: item.cmd, args: item.args },
+    });
+    assert.equal(response.status, 400, `${item.cmd} ${JSON.stringify(item.args)} → ${response.status}`);
+  }
+});
+
+test("v0.7.0 — batch 스텝으로 tap_selector·oled를 받고 잘못된 스텝은 400이다", async () => {
+  assert.ok((BATCH_STEP_COMMANDS as readonly string[]).includes("tap_selector"));
+  assert.ok((BATCH_STEP_COMMANDS as readonly string[]).includes("oled"));
+  const { env } = makeEnv();
+  const ok = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: {
+      id: "v070-batch-ok",
+      cmd: "batch",
+      args: {
+        steps: [
+          { type: "tap_selector", selector: "#pay" },
+          { type: "oled", args: { enabled: true } },
+        ],
+      },
+    },
+  });
+  assert.equal(ok.status, 202);
+  for (const [index, step] of [{ type: "tap_selector" }, { type: "tap_selector", selector: "#a", x: -1 }, { type: "oled", enabled: "yes" }].entries()) {
+    const bad = await call(env, {
+      method: "POST",
+      path: "/cmd",
+      body: { id: `v070-batch-bad-${index}`, cmd: "batch", args: { steps: [step] } },
+    });
+    assert.equal(bad.status, 400, `step ${JSON.stringify(step)} → ${bad.status}`);
+  }
 });
 
 test("batch의 잘못된 steps·옵션·스텝 인자는 400으로 거부한다", async () => {
