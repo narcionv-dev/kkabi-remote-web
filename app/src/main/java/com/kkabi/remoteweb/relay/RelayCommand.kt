@@ -8,8 +8,9 @@ import kotlin.contracts.contract
 /**
  * 중계로 받는 명령. Worker의 허용 목록(`worker/src/commands.ts`)과 같아야 한다.
  *
- * 웹 조작: `open`·`click`·`type`·`scroll`·`eval`·`state`·`screenshot`
+ * 웹 조작: `open`·`click`·`tap_selector`·`type`·`scroll`·`eval`·`state`·`screenshot`
  * 기기 제어(v0.4.0): `sleep`·`wake`·`standby`·`resume`
+ * 기기 제어(v0.7.0): `oled`(OLED BLACK_OVERLAY 토글)
  * 속도·KV 절약(v0.6.0): `batch`(여러 스텝 묶음 실행)·`light_mode`(이미지 로딩 차단)
  * 원격 토렌트(v0.5.0 PR A — 계약·검증, 실행은 PR B): `torrent_add`·`torrent_status`·
  * `torrent_pause`·`torrent_resume`·`torrent_remove`
@@ -17,6 +18,7 @@ import kotlin.contracts.contract
 enum class CommandName(val wire: String) {
     OPEN("open"),
     CLICK("click"),
+    TAP_SELECTOR("tap_selector"),
     TYPE("type"),
     SCROLL("scroll"),
     EVAL("eval"),
@@ -26,6 +28,7 @@ enum class CommandName(val wire: String) {
     WAKE("wake"),
     STANDBY("standby"),
     RESUME("resume"),
+    OLED("oled"),
     BATCH("batch"),
     LIGHT_MODE("light_mode"),
     TORRENT_ADD("torrent_add"),
@@ -39,15 +42,17 @@ enum class CommandName(val wire: String) {
         get() = when (this) {
             OPEN -> "페이지 열기"
             CLICK -> "클릭"
+            TAP_SELECTOR -> "요소 탭"
             TYPE -> "글자 입력"
             SCROLL -> "스크롤"
             EVAL -> "스크립트 실행"
             STATE -> "상태 확인"
             SCREENSHOT -> "화면 캡처"
-            SLEEP -> "화면 끄기(슬립)"
+            SLEEP -> "화면 덮기(슬립)"
             WAKE -> "깨우기"
             STANDBY -> "저전력 대기"
             RESUME -> "활성 복귀"
+            OLED -> "BLACK_OVERLAY"
             BATCH -> "배치 실행"
             LIGHT_MODE -> "경량 모드"
             TORRENT_ADD -> "토렌트 추가"
@@ -59,7 +64,7 @@ enum class CommandName(val wire: String) {
 
     /** 화면·WebView가 필요 없는 명령인가(서비스 상태만 바꾸는 전원 제어). */
     val isDeviceCommand: Boolean
-        get() = this == SLEEP || this == WAKE || this == STANDBY || this == RESUME
+        get() = this == SLEEP || this == WAKE || this == STANDBY || this == RESUME || this == OLED
 
     /** [TorrentControl]로 넘기는 원격 토렌트 명령인가. */
     val isTorrentCommand: Boolean
@@ -80,6 +85,12 @@ data class RelayCommand(
     val cmd: CommandName,
     val args: Map<String, Any?> = emptyMap(),
     val at: Long = 0L,
+    /** Worker가 `/next` 응답에 실어 보낸 선택 타임라인(v0.7.0 PR B #11). 없으면 0. */
+    val issuedAt: Long = 0L,
+    val pickedUpAt: Long = 0L,
+    val expiresAtMillis: Long = 0L,
+    /** 전달 시도 횟수(1~100, 정보용). 없으면 0. */
+    val attempt: Int = 0,
 ) {
     val url: String? get() = args.str("url")?.trim()?.takeIf { it.isNotEmpty() }
     val selector: String? get() = args.str("selector")?.trim()?.takeIf { it.isNotEmpty() }
@@ -93,6 +104,19 @@ data class RelayCommand(
 
     /** `sleep`의 대기 전환 여부(기본 true — 저전력 폴링으로 내려가도 `wake`는 받는다). */
     val standby: Boolean get() = args.bool("standby") ?: true
+
+    /** `oled`의 BLACK_OVERLAY 켜기 여부 — 인자가 없으면 켠다(`enabled` 기본 true). */
+    val oledEnabled: Boolean get() = args.bool("enabled") ?: true
+
+    /**
+     * 명령 만료 시각(epoch ms). Worker가 `/next` 명령 객체 최상위에 `expiresAt`을 보내면 그 시각이 지난
+     * 명령은 실행하지 않고 `EXPIRED`로 보고한다. `args.expiresAt`도 받아 준다. 없으면 `null`(만료 없음).
+     */
+    val expiresAt: Long? get() = expiresAtMillis.takeIf { it > 0L }
+        ?: args.num("expiresAt")?.takeIf { it.isFinite() && it > 0.0 }?.toLong()
+
+    /** `click`의 좌표계(`CSS`/`WEBVIEW`/`SCREEN`) — 없으면 `WEBVIEW`(기존 동작). */
+    val coordinateSpace: String? get() = args.str("coordinateSpace")?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
 
     /** `light_mode`의 켤지 여부. 검증에서 불리언 필수로 확인한다. */
     val lightModeEnabled: Boolean get() = args.bool("enabled") ?: false
@@ -183,14 +207,54 @@ object CommandParser {
         }
         val at = (map["at"] as? Number)?.toLong() ?: 0L
 
-        val command = RelayCommand(id = rawId, cmd = cmd, args = args, at = at)
+        // v0.7.0 PR B #11 — /next 응답 명령 객체의 선택 필드(issuedAt·pickedUpAt·expiresAt·attempt).
+        val issuedAt = (map["issuedAt"] as? Number)?.toLong() ?: 0L
+        val pickedUpAt = (map["pickedUpAt"] as? Number)?.toLong() ?: 0L
+        val rawExpiresAt = map["expiresAt"]
+        if (rawExpiresAt != null) {
+            val value = (rawExpiresAt as? Number)?.toDouble()
+            if (value == null || value.isNaN() || value.isInfinite() || value <= 0.0) {
+                return CommandParse.Bad("expiresAt은 양수(epoch ms)여야 합니다", rawId)
+            }
+        }
+        val expiresAtMillis = (rawExpiresAt as? Number)?.toLong() ?: 0L
+        val rawAttempt = map["attempt"]
+        if (rawAttempt != null) {
+            val value = (rawAttempt as? Number)?.toDouble()
+            if (value == null || !value.isFinite() || value != value.toLong().toDouble() || value < 1.0 || value > 100.0) {
+                return CommandParse.Bad("attempt는 1~100 사이의 정수여야 합니다", rawId)
+            }
+        }
+        val attempt = (rawAttempt as? Number)?.toInt() ?: 0
+
+        val command = RelayCommand(
+            id = rawId,
+            cmd = cmd,
+            args = args,
+            at = at,
+            issuedAt = issuedAt,
+            pickedUpAt = pickedUpAt,
+            expiresAtMillis = expiresAtMillis,
+            attempt = attempt,
+        )
         val invalid = validate(command)
         if (invalid != null) return CommandParse.Bad(invalid, rawId)
         return CommandParse.Ok(command)
     }
 
     /** 실행 전 마지막 검사. 문제가 있으면 이유를, 없으면 null. */
-    fun validate(command: RelayCommand): String? = when (command.cmd) {
+    fun validate(command: RelayCommand): String? {
+        val expires = command.args["expiresAt"]
+        if (expires != null) {
+            val value = (expires as? Number)?.toDouble()
+            if (value == null || value.isNaN() || value.isInfinite() || value <= 0.0) {
+                return "expiresAt은 양수(epoch ms)여야 합니다"
+            }
+        }
+        return validateBody(command)
+    }
+
+    private fun validateBody(command: RelayCommand): String? = when (command.cmd) {
         CommandName.OPEN -> {
             val url = command.url
             when {
@@ -205,13 +269,24 @@ object CommandParser {
             val selectorTooLong = (command.selector?.length ?: 0) > MAX_SELECTOR_LENGTH
             when {
                 selectorTooLong -> "selector가 너무 깁니다"
-                command.selector != null -> null
+                command.selector != null -> validateCoordinateSpace(command)
                 command.hasPoint -> {
                     val x = command.x ?: 0
                     val y = command.y ?: 0
-                    if (x < 0 || y < 0) "좌표가 음수입니다" else null
+                    when {
+                        x < 0 || y < 0 -> "좌표가 음수입니다"
+                        else -> validateCoordinateSpace(command)
+                    }
                 }
                 else -> "click에는 selector 또는 x·y가 필요합니다"
+            }
+        }
+        CommandName.TAP_SELECTOR -> {
+            val selector = command.selector
+            when {
+                selector == null -> "tap_selector에는 selector가 필요합니다"
+                selector.length > WebScripts.MAX_SELECTOR_LENGTH -> "selector가 너무 깁니다"
+                else -> null
             }
         }
         CommandName.EVAL -> if (command.js.isNullOrBlank()) "eval에는 js가 필요합니다" else null
@@ -241,6 +316,12 @@ object CommandParser {
         }
         CommandName.STATE, CommandName.SCREENSHOT -> null
         CommandName.SLEEP, CommandName.WAKE, CommandName.STANDBY, CommandName.RESUME -> null
+        CommandName.OLED ->
+            if (command.args.containsKey("enabled") && command.args["enabled"] !is Boolean) {
+                "oled의 enabled는 true/false여야 합니다"
+            } else {
+                null
+            }
         CommandName.BATCH -> when (val parsed = BatchPolicy.parse(command)) {
             is BatchParse.Ok -> null
             is BatchParse.Invalid -> parsed.reason
@@ -271,6 +352,15 @@ object CommandParser {
             command.args.containsKey("deleteFiles") && command.args["deleteFiles"] !is Boolean ->
                 "torrent_remove의 deleteFiles는 true/false여야 합니다"
             else -> null
+        }
+    }
+
+    private fun validateCoordinateSpace(command: RelayCommand): String? {
+        val raw = command.args["coordinateSpace"] ?: return null
+        val text = raw as? String ?: return "coordinateSpace는 CSS/WEBVIEW/SCREEN 중 하나여야 합니다"
+        return when (text.trim().uppercase()) {
+            "CSS", "WEBVIEW", "SCREEN" -> null
+            else -> "coordinateSpace는 CSS/WEBVIEW/SCREEN 중 하나여야 합니다"
         }
     }
 

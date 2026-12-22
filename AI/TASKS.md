@@ -173,6 +173,24 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 
 **DoD**: 여러 스텝이 `POST /result` 1회의 JSON 배열로 돌아오고, 폴링이 작업 중 0.75초·유휴 7초·대기 30초로 바뀌며, 경량 모드가 캡차·이미지 실패 시 스스로 해제·재시도하고, Worker가 `list` 없이 결과 읽기를 2분 이상 캐시하며 불필요한 `put`을 건너뛴다. 권한 7종 유지.
 
+### ⑩ v0.7.0 PR A — 무인 생존성·좌표 탭·최저 밝기/BLACK_OVERLAY (`v0.7.0`, `versionCode 8`, `feat/v070-android-brightness-oled-tap`)
+
+최종 P0 실행 명세(2026-12-22, 갈비·주민균 님 피클 회신 — `app/` Android 전담, `worker/`는 PR B로 분리) + Worker PR B #11(`32d77c2`) 계약 정합.
+
+- [x] **P0-5 최저 밝기·슬립 버그 수정**: 원인 (a) 화면 설정 저장 뒤 스냅샷을 바로 맞추지 않아 다음 폴링 틱의 `syncScreenToggles`가 사람이 바꾼 체크박스·최저 밝기를 저장값으로 되돌림(원칙 `sleep` 뒤 `screenAwake=false` 고정) (b) `sleep`이 `FLAG_KEEP_SCREEN_ON`만 놓아 충전 중(Stay awake)·긴 timeout 기기에서 화면이 그대로 켜져 있었음. 수정: `saveScreenAwake`가 상태 스냅샷까지 즉시 갱신, `syncScreenToggles`는 스냅샷 값이 **바뀔 때만** 반영, `onResume`·`onWindowFocusChanged` 재적용, `onStop`·`onDestroy` `-1f` 원복, 밝기 `0.004f~0.01f` 안전 최저값(`ScreenAwakePolicy.clampDim`, `0f` 미사용), 적용값·keepScreenOn·dimScreen 로그/상태(`brightnessApplied`·`dimScreen`·`screenAwake`·`blackOverlay`) 기록
+- [x] **OLED `BLACK_OVERLAY`**: `sleep`·`oled`·설정 체크박스로 켜고 탭/롱프레스·`wake`로 즉시 해제. `SYSTEM_ALERT_WINDOW` 없이 Activity 내부 최상위 검정 `#000000` 뷰(edge-to-edge+시스템 바 숨김), WebView는 `visible` 유지 — `visibilityState=visible`로 POST·로딩 계속, 권한 추가 0종
+- [x] **P0-1 WebView 생존성·watchdog**: `onRenderProcessGone` `true` 반환+안전 destroy/recreate, `onJsAlert`/`onJsConfirm`/`onJsPrompt` 자동 cancel+카테고리 로그만, `WebViewWatchdog`(설정 가능 timeout: 15s ping/5s → HUNG → reload 1회 → recreate 1회 → cooldown, `HUNG→RECOVERED` 기록, 전용 `webview-watchdog` HandlerThread)
+- [x] **P0-2 `state()` 타임아웃 fallback**: 10s 타임아웃(데몬 스레드) 시 `once.fail` 대신 `StateProbe.merge()` fallback(`webview="HUNG"`, `timedOut=true`, `view.url/title`+`device`+viewport 캐시) 반환
+- [x] **P0-3 `commandId` 상태머신·타임라인**: `CommandAckTracker`(`QUEUED→RECEIVED→RUNNING→SUCCEEDED/FAILED/TIMEOUT/CANCELLED/EXPIRED`, idempotency, `expiresAt` 만료 스킵, 상한 200) — 전이마다 Worker 쓰기 0, 최종 `POST /result` 1회에 타임라인 4필드(`issuedAt`·`pickedUpAt`·`executedAt`·`reportedAt`) 플랫 전송 + poller 안전 타임아웃(45s)·명령 타임아웃 데몬 스레드로 폴링/WebView 분리(`/next`·`/result` 선택 힌트 `process`/`poll`/`webview`/`screen`/`mode`, Worker PR B #11 계약)
+- [x] **P0-4 실제 좌표 탭 통일 (`click` 확장 + `tap_selector` alias)**: `geometry/Viewport.kt` 단일 중앙 모듈(`CoordinateSpace` CSS/WEBVIEW/SCREEN, `ViewportInfo`/`CoordinateMapper`/`ViewportCache`, `WebView.getScale()`·인셋·dpr 대체), `scrollIntoView({block:'center',inline:'center',behavior:'instant'})` → `elementFromPoint` 가린 검증 → 표준 reason(`not_found`/`obscured_by`/`in_iframe`/`offscreen`/`not_visible`), `MotionEvent`(`SOURCE_TOUCHSCREEN`, DOWN→50ms→UP, CANCEL 방어, `finally recycle`) — `BLACK_OVERLAY` 중에도 `webView.dispatchTouchEvent()` 직접 전달
+- [x] **`state` 좌표 메타데이터 기본 포함**: `viewport`(CSS px)·`screen`(물리 px)·`dpr`·`scrollX`·`scrollY` (+ `blackOverlay`·`dimScreen`·`brightnessApplied`·`commandAck`·`watchdog`·`secretBackend`) — 기존 키 100% 유지
+- [x] **`secretBackend="memory"` 경고**: `SecretStore.backend=="memory"`면 UI 경고 줄(`secretWarning`)과 `state.secretBackend`에 표시
+- [x] 권한 7종 유지(추가 0종: `WRITE_SETTINGS`·`SYSTEM_ALERT_WINDOW`·`AccessibilityService` 없음), 토큰·민감정보 로그 0건
+- [x] 테스트: 앱 **412개** 통과(기준 367 + 신규 45: `ViewportTest`·`CommandAckTest`·`DeviceHintsTest`·`WebViewWatchdogTest` + 기존 테스트 보강), `lintDebug` 오류 0(경고 5)
+- [ ] 실기기 미검증: 최저 밝기 `0.01f` 실제 반영·원복 체감, `BLACK_OVERLAY` 검은 덮개·탭 해제·복귀 후 밝기, `sleep`/`wake`/`oled` 실기기 동작, `tap_selector` 좌표 탭 정확도(네이버페이 등 `target=_blank`), `state` 타임아웃 fallback(`webview="HUNG"`), watchdog HUNG→RECOVERED 실전 복구, `onRenderProcessGone` 재생성·10회 open/close `dumpsys meminfo`, Worker 2대 배포 후 `/status`·`/next` 힌트·`/result` 타임라인 왕복
+
+**DoD**: 최저 밝기·슬립이 실기기에서 체감되고(`BLACK_OVERLAY`), `tap_selector`·`click`이 실제 좌표 `MotionEvent`로 동작하며, 폴링이 WebView 생존성과 무관하게 이어지고, `state`가 좌표 메타데이터와 타임아웃 fallback을 기본으로 돌려준다. 권한 7종 유지, `worker/` 변경 0줄.
+
 ## 3. 진행 기록
 
 | 날짜 | 내용 | 상태 |
@@ -188,6 +206,7 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 | 2026-12-18 | ⑧ 원격 토렌트 2단계 PR B — `libtorrent4j 2.1.0-38`(arm64+arm)·`LibtorrentEngine`·`TorrentManager`·`TorrentStore`·토렌트 WakeLock·`RemoteService` 통합·상세 줄/알림·Wi‑Fi 전용 체크박스·문서(`feat/torrent-engine-pr-b`, `main` `841ff76` 기준) — 앱 테스트 330개·`lintDebug` 오류 0·`assembleDebug` 35,177,601 bytes·`versionCode 6`/`0.5.0`·`.so` arm64 16KB 정렬·권한 7종 유지 | PR 검수 대기 |
 | 2026-12-20 | ⑨ 속도·KV 절약 — `batch`(스텝별 결과 배열·`stopOnError`·30초 타임아웃 클램프)·동적 폴링(유예 창 30초 0.75초/유휴 7초/대기 30초)·경량 모드(`blockNetworkImage`+캡차·이미지 실패 자동 해제 폴백)·Worker KV 최적화(결과 300초 캐시·해시 스킵) (`feat/speed-kv-batch-optimization`, `main` `29aa241` 기준) — 앱 테스트 367개·Worker 59개·`lintDebug` 오류 0·`assembleDebug` 35,210,865 bytes·`versionCode 7`/`0.6.0`·권한 7종 유지 | PR 검수 대기 |
 | 2026-12-22 | ⑩ v0.7.0 PR B (Worker) — `GET /status`(아이솔레이트 메모리 관측, KV 쓰기 0회, `volatile`/`observationSource`, `alive`/`health`/`lastPollAt`/`lastCommandAt`/`lastCommandFinishedAt`/`lastErrorAt`/`mode`/`queueLen`/기기 상태/`kvEstimate`)·`commandId`/`issuedAt`/`expiresAt`/`attempt`·결과 타임라인 보존·404 재조회 헤더·`batch` 1회 KV 테스트 (`feat/v0.7.0-pr-b-worker-status`) — Worker 테스트 78개·typecheck 통과 | PR 검수 대기(병합·배포 보류) |
+| 2026-12-22 | ⑩ v0.7.0 PR A — 최저 밝기·슬립 버그 수정+OLED `BLACK_OVERLAY`·WebView watchdog(`onRenderProcessGone`·JS 대화상자 자동 닫기)·`state` 타임아웃 fallback+viewport 메타·`commandId` ACK 타임라인(Worker PR B #11 계약)·`click`/`tap_selector` 실제 좌표 통일 (`feat/v070-android-brightness-oled-tap`, `main` `9f03901` 기준) — 앱 테스트 412개·`lintDebug` 오류 0·`versionCode 8`/`0.7.0`·권한 7종 유지·`worker/` 0줄 | PR 검수 대기 |
 
 ## 4. 참고
 

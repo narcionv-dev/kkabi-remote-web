@@ -80,6 +80,49 @@ object WebScripts {
             "return JSON.stringify({ok:true,tag:tag,length:value.length,submitted:submitted});})()"
 
     /**
+     * `tap_selector`·`click`(selector) 공용 좌표 탐색 스크립트(v0.7.0).
+     *
+     * 요소를 뷰포트 가운데로 스크롤(`behavior:'instant'`)한 뒤 **CSS px 중앙 좌표**와 뷰포트
+     * 메타데이터(`viewport`·`visualViewport`·`dpr`·`scrollX/Y`)를 돌려준다. 실제 `MotionEvent` 탭은
+     * Kotlin([com.kkabi.remoteweb.relay.WebCommandRunner])이 [com.kkabi.remoteweb.geometry.CoordinateMapper]로
+     * 좌표를 바꿔 dispatch한다.
+     *
+     * 실패는 표준 reason(`code`)으로 돌려준다:
+     * `not_found`(없음·형식 오류) · `in_iframe`(상위 문서에 없고 iframe 존재) · `not_visible`(크기 0·숨김) ·
+     * `offscreen`(뷰포트 밖) · `obscured_by`(다른 요소가 덮음 — `coveredBy`에 덮은 태그).
+     */
+    fun tapSelectorScript(selector: String): String =
+        "(function(){" +
+            "var sel=" + quote(selector) + ";" +
+            "var el=null;try{el=document.querySelector(sel);}catch(e){return JSON.stringify({ok:false,code:'not_found',reason:'selector 형식 오류',selectorError:true});}" +
+            "if(!el){" +
+            "var hasFrame=false;try{hasFrame=document.querySelectorAll('iframe,frame').length>0;}catch(e){}" +
+            "if(hasFrame){return JSON.stringify({ok:false,code:'in_iframe',reason:'요소가 iframe 안에 있을 수 있습니다(상위 문서에서 찾지 못했습니다)'});}" +
+            "return JSON.stringify({ok:false,code:'not_found',reason:'요소를 찾지 못했습니다'});}" +
+            "var bx=Number(window.scrollX)||0,by=Number(window.scrollY)||0;" +
+            "try{el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});}catch(e){try{el.scrollIntoView({block:'center',inline:'center'});}catch(e2){}}" +
+            "var scrolled=(Math.abs((Number(window.scrollX)||0)-bx)>0.5)||(Math.abs((Number(window.scrollY)||0)-by)>0.5);" +
+            "var st=null;try{st=window.getComputedStyle(el);}catch(e){}" +
+            "if(st&&(st.visibility==='hidden'||st.display==='none'||Number(st.opacity)===0)){return JSON.stringify({ok:false,code:'not_visible',reason:'요소가 보이지 않습니다'});}" +
+            "var r=el.getBoundingClientRect();" +
+            "if(!r||r.width<=0||r.height<=0){return JSON.stringify({ok:false,code:'not_visible',reason:'요소가 보이지 않습니다(크기 0)'});}" +
+            "var cx=r.left+r.width/2,cy=r.top+r.height/2;" +
+            "var vv=window.visualViewport||null;" +
+            "var vw=vv?(Number(vv.width)||0):(Number(window.innerWidth)||0);" +
+            "var vh=vv?(Number(vv.height)||0):(Number(window.innerHeight)||0);" +
+            "var ox=vv?(Number(vv.offsetLeft)||0):0,oy=vv?(Number(vv.offsetTop)||0):0;" +
+            "var ix=cx-ox,iy=cy-oy;" +
+            "if(vw<=0||vh<=0||ix<0||iy<0||ix>vw||iy>vh){return JSON.stringify({ok:false,code:'offscreen',reason:'요소가 뷰포트 밖에 있습니다',x:cx,y:cy});}" +
+            "var hit=null;try{hit=document.elementFromPoint(ix,iy);}catch(e){}" +
+            "if(!hit){return JSON.stringify({ok:false,code:'offscreen',reason:'요소 위치에서 화면 요소를 찾지 못했습니다',x:cx,y:cy});}" +
+            "if(hit!==el&&!el.contains(hit)){return JSON.stringify({ok:false,code:'obscured_by',reason:'요소가 다른 요소에 가려져 있습니다',coveredBy:String(hit.tagName||''),x:cx,y:cy});}" +
+            "return JSON.stringify({ok:true,tag:String(el.tagName||''),text:String(el.innerText||el.value||'').slice(0,120)," +
+            "x:cx,y:cy,scrolled:scrolled," +
+            "viewport:{width:(Number(window.innerWidth)||0),height:(Number(window.innerHeight)||0)}," +
+            "visualViewport:vv?{width:vw,height:vh,offsetLeft:ox,offsetTop:oy,scale:(Number(vv.scale)||0)}:null," +
+            "dpr:(Number(window.devicePixelRatio)||0),scrollX:(Number(window.scrollX)||0),scrollY:(Number(window.scrollY)||0)});})()"
+
+    /**
      * `scroll` 명령 스크립트. [selector]가 있으면 그 요소를 화면 가운데로 가져오고,
      * 없으면 [x]·[y] 좌표로 문서를 스크롤한다(음수는 0으로 보정).
      */

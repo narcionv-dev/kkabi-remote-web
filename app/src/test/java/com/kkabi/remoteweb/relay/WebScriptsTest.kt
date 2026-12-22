@@ -115,4 +115,26 @@ class WebScriptsTest {
         assertTrue(script.contains(WebScripts.quote(selector)))
         assertFalse(script.contains("input[name=\"email\"]" + ";"))
     }
+
+    @Test
+    fun `tap_selector 스크립트는 즉시 스크롤·가림 검증·표준 reason 코드를 쓴다`() {
+        val selector = "a#pay"
+        val script = WebScripts.tapSelectorScript(selector)
+        assertTrue(script.contains(WebScripts.quote(selector)))
+        assertTrue(script.contains("scrollIntoView"))
+        assertTrue(script.contains("behavior:'instant'"))
+        assertTrue(script.contains("elementFromPoint"))
+        assertTrue(script.contains("getBoundingClientRect"))
+        for (code in listOf("not_found", "obscured_by", "in_iframe", "offscreen", "not_visible")) {
+            assertTrue("표준 reason $code", script.contains("'$code'"))
+        }
+        assertTrue(script.contains("visualViewport"))
+        assertTrue(script.contains("devicePixelRatio"))
+        // 한 줄 JS여야 한다.
+        assertFalse(script.contains("\n"))
+        // selector 주입 방어 — 악의적 문자열도 따옴표로 감싸진 리터럴로만 들어간다.
+        val attack = "\");alert(document.cookie);//"
+        val attacked = WebScripts.tapSelectorScript(attack)
+        assertTrue(attacked.contains(WebScripts.quote(attack)))
+    }
 }

@@ -15,6 +15,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
@@ -24,7 +25,9 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.kkabi.remoteweb.R
+import com.kkabi.remoteweb.relay.CommandAckTracker
 import com.kkabi.remoteweb.relay.DeviceControl
+import com.kkabi.remoteweb.relay.DeviceHints
 import com.kkabi.remoteweb.relay.RelayPollSettings
 import com.kkabi.remoteweb.relay.RelayPoller
 import com.kkabi.remoteweb.relay.RelaySettings
@@ -50,6 +53,9 @@ import com.kkabi.remoteweb.state.ServicePhase
 import com.kkabi.remoteweb.state.StatusText
 import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.state.UrlValidator
+import com.kkabi.remoteweb.state.WatchdogAction
+import com.kkabi.remoteweb.state.WatchdogPhase
+import com.kkabi.remoteweb.state.WebViewWatchdog
 import com.kkabi.remoteweb.torrent.LibtorrentEngine
 import com.kkabi.remoteweb.torrent.TorrentEnvironment
 import com.kkabi.remoteweb.torrent.TorrentLimits
@@ -95,11 +101,14 @@ class RemoteService : Service() {
         const val ACTION_START = ServiceStartPlan.ACTION_START
         const val ACTION_STOP = ServiceStartPlan.ACTION_STOP
         const val ACTION_OPEN = ServiceStartPlan.ACTION_OPEN
+        /** BLACK_OVERLAY를 화면 탭/롱프레스로 닫을 때 Activity가 보내는 로컬 깨우기(원격 `wake`와 같은 경로). */
+        const val ACTION_WAKE = "com.kkabi.remoteweb.action.WAKE"
         const val EXTRA_URL = "com.kkabi.remoteweb.extra.URL"
 
         private const val CHANNEL_ID = "remote_web_service"
         private const val NOTIFICATION_ID = 1001
         private const val TICK_MILLIS = 1_000L
+        private const val WATCHDOG_TICK_MILLIS = 1_000L
         private const val WAKE_LOCK_TAG = "kkabiRemoteWeb:playback"
         private const val TORRENT_WAKE_LOCK_TAG = "kkabiRemoteWeb:torrent"
         private const val WIFI_LOCK_TAG = "kkabiRemoteWeb:wifi"
@@ -123,6 +132,12 @@ class RemoteService : Service() {
                 .putExtra(EXTRA_URL, url)
             ContextCompat.startForegroundService(context, intent)
         }
+
+        /** Activity에서 BLACK_OVERLAY을 탭/롱프레스로 닫았을 때 — 원격 `wake`와 같은 복귀 경로. */
+        fun wake(context: Context) {
+            val intent = Intent(context, RemoteService::class.java).setAction(ACTION_WAKE)
+            ContextCompat.startForegroundService(context, intent)
+        }
     }
 
     private val lifecycle = ServiceLifecycle()
@@ -142,6 +157,15 @@ class RemoteService : Service() {
     private var stateListener: ((RemoteSnapshot) -> Unit)? = null
     private var publishedUrl: String = ""
 
+    /** v0.7.0 P0-1 — WebView watchdog(정책은 순수 Kotlin, tick은 전용 스레드). */
+    private val watchdog = WebViewWatchdog()
+    private var watchdogThread: HandlerThread? = null
+    private var watchdogHandler: Handler? = null
+    private var watchdogTick: Runnable? = null
+
+    /** v0.7.0 P0-3 — commandId ACK 추적기(폴러보다 오래 살아 재시작 뒤에도 이력 유지). */
+    private val commandAckTracker = CommandAckTracker()
+
     /** 지금 동작 모드(활성 동적 0.75~7초 / 저전력 대기 30초). 저장값은 [RemoteModeStore]에 있다. */
     private var mode: RemoteMode = RemoteMode.DEFAULT
 
@@ -160,6 +184,8 @@ class RemoteService : Service() {
         override fun standby(): Map<String, Any?> = changeMode(RemoteMode.STANDBY, "원격 저전력 대기")
 
         override fun resume(): Map<String, Any?> = changeMode(RemoteMode.ACTIVE, "원격 활성 복귀")
+
+        override fun oled(enabled: Boolean): Map<String, Any?> = applyOled(enabled)
 
         override fun status(): Map<String, Any?> = currentStatus()
     }
@@ -201,6 +227,15 @@ class RemoteService : Service() {
         stateListener = listener
         RemoteWebState.store.addListener(listener)
         publishPowerState()
+        // watchdog 알림 배선 — Activity·Window 참조 없이 람다만 넘긴다(onDestroy에서 해제).
+        RemoteWebContainer.setPageFinishedObserver {
+            watchdogHandler?.post { watchdog.onPingOk(System.currentTimeMillis()) }
+        }
+        RemoteWebContainer.setRenderProcessGoneObserver {
+            val now = System.currentTimeMillis()
+            watchdogHandler?.post { watchdog.onRenderProcessGone(now) }
+        }
+        startWatchdog()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -225,6 +260,12 @@ class RemoteService : Service() {
         if (plan is ServiceStartAction.Stop) {
             stopAndCleanup("알림 중지")
             return START_NOT_STICKY
+        }
+
+        // BLACK_OVERLAY 탭/롱프레스로 인한 로컬 깨우기 — 원격 wake와 같은 경로로 복귀한다.
+        if (intent?.action == ACTION_WAKE && RemoteWebContainer.isAlive()) {
+            applyWake()
+            return START_STICKY
         }
 
         ensureWebView()
@@ -261,6 +302,9 @@ class RemoteService : Service() {
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         stopPolling()
+        stopWatchdog()
+        RemoteWebContainer.setPageFinishedObserver(null)
+        RemoteWebContainer.setRenderProcessGoneObserver(null)
         stateListener?.let { RemoteWebState.store.removeListener(it) }
         stateListener = null
         lifecycle.destroyed()
@@ -321,16 +365,21 @@ class RemoteService : Service() {
         stopSelf()
     }
 
-    /** 폴링 중지 → 락·토렌트 WakeLock 해제 → 토렌트 정지(백그라운드) → WebView 파괴 → 상태 초기화. 여러 번 불려도 안전하다. */
+    /** 폴링 중지 → watchdog 정지 → 락·토렌트 WakeLock 해제 → 토렌트 정지(백그라운드) → WebView 파괴 → 상태 초기화. 여러 번 불려도 안전하다. */
     private fun cleanup() {
         handler.removeCallbacks(tick)
         stopPolling()
+        stopWatchdog()
+        RemoteWebContainer.setPageFinishedObserver(null)
+        RemoteWebContainer.setRenderProcessGoneObserver(null)
+        commandAckTracker.clear()
         // 토렌트: WakeLock은 메인에서 즉시 해제하고, 엔진 정리는 메인 스레드를 막지 않게 백그라운드로 넘긴다.
         // `TorrentManager.stop()`은 fastresume 플러시 대기·엔진 스레드 join으로 수 초 걸릴 수 있다(ANR 방지).
         releaseTorrentWakeLock()
         torrentStopDispatcher.dispatch(torrentManager)
         RemoteWebContainer.destroy()
         releaseLocks()
+        val screen = ScreenAwakeStore.load(this)
         RemoteWebState.store.update {
             it.copy(
                 phase = ServicePhase.IDLE,
@@ -342,7 +391,9 @@ class RemoteService : Service() {
                 pageError = "",
                 torrentSummary = null,
                 // 화면 꺼짐 방지·모드 저장값은 남기고 표시만 현재 값으로 맞춘다(밝기는 다음 render에서 -1f).
-                screenAwake = ScreenAwakeStore.load(this).keepScreenOn,
+                screenAwake = screen.keepScreenOn,
+                dimScreen = screen.dimScreen,
+                blackOverlay = screen.blackOverlay,
                 mode = mode,
             )
         }
@@ -417,6 +468,8 @@ class RemoteService : Service() {
             runner = commandRunner,
             recentIds = recentCommandIds,
             onStatus = { status -> publishRelayStatus(status) },
+            ackTracker = commandAckTracker,
+            hints = { currentDeviceHints() },
         )
         poller = created
         created.start()
@@ -445,8 +498,12 @@ class RemoteService : Service() {
     // ---- 전원·폴링 제어 (원격 sleep·wake·standby·resume) ----------------------------
 
     /**
-     * `sleep`: 화면 꺼짐 방지를 놓고(밝기 원복) [standby]면 저전력 대기로 내린다.
+     * `sleep`: 화면을 켜 둔 채 **OLED BLACK_OVERLAY**(Activity 최상위 검정 뷰)를 켜고 `standby`면 저전력 대기로 내린다.
      * **서비스를 끄지 않는다** — 30초 폴링으로 `wake`를 계속 받는다. 완전 정지는 `ACTION_STOP`뿐이다.
+     *
+     * 12-22 실기기 피드백("슬립 안됨")의 원인은 예전 `sleep`이 `FLAG_KEEP_SCREEN_ON`만 놓아서, 충전 중
+     * (Stay awake)이거나 화면 꺼짐 시간이 긴 기기에서 화면이 그대로 켜져 있었기 때문이다. 이제는 검정
+     * 덮개로 즉시 어두워지고(=`visibilityState=visible` 유지), 탭/롱프레스나 `wake`로 즉시 해제된다.
      */
     private fun applySleep(standby: Boolean): Map<String, Any?> {
         val next = RemotePowerPlan.onSleep(ScreenAwakeStore.load(this))
@@ -457,11 +514,13 @@ class RemoteService : Service() {
         RemoteWebState.store.update {
             it.copy(
                 screenAwake = next.keepScreenOn,
+                dimScreen = next.dimScreen,
+                blackOverlay = next.blackOverlay,
                 mode = nextMode,
                 lastCommand = if (nextMode.standby) {
-                    "원격 슬립: 화면 꺼짐 방지 OFF · 저전력 대기(30초 폴링)"
+                    "원격 슬립: BLACK_OVERLAY ON · 저전력 대기(30초 폴링)"
                 } else {
-                    "원격 슬립: 화면 꺼짐 방지 OFF"
+                    "원격 슬립: BLACK_OVERLAY ON"
                 },
             )
         }
@@ -470,7 +529,7 @@ class RemoteService : Service() {
         return currentStatus()
     }
 
-    /** `wake`: 화면 꺼짐 방지를 다시 잡고 활성(동적 폴링)으로 돌아온다. */
+    /** `wake`: BLACK_OVERLAY를 끄고 화면 꺼짐 방지를 다시 잡아 활성(동적 폴링)으로 돌아온다. */
     private fun applyWake(): Map<String, Any?> {
         val next = RemotePowerPlan.onWake(ScreenAwakeStore.load(this))
         ScreenAwakeStore.save(this, next)
@@ -479,12 +538,28 @@ class RemoteService : Service() {
         RemoteWebState.store.update {
             it.copy(
                 screenAwake = next.keepScreenOn,
+                dimScreen = next.dimScreen,
+                blackOverlay = next.blackOverlay,
                 mode = mode,
-                lastCommand = "원격 깨우기: 화면 꺼짐 방지 ON · 활성(0.75~7초 폴링)",
+                lastCommand = "원격 깨우기: BLACK_OVERLAY OFF · 화면 꺼짐 방지 ON · 활성(0.75~7초 폴링)",
             )
         }
         ensureWakeLock()
         poller?.poke()
+        return currentStatus()
+    }
+
+    /** `oled`: BLACK_OVERLAY만 켜고/끈다(폴링 모드·화면 꺼짐 방지 설정은 유지). */
+    private fun applyOled(enabled: Boolean): Map<String, Any?> {
+        val next = RemotePowerPlan.onOled(ScreenAwakeStore.load(this), enabled)
+        ScreenAwakeStore.save(this, next)
+        RemoteWebState.store.update {
+            it.copy(
+                dimScreen = next.dimScreen,
+                blackOverlay = next.blackOverlay,
+                lastCommand = if (enabled) "원격 BLACK_OVERLAY ON" else "원격 BLACK_OVERLAY OFF",
+            )
+        }
         return currentStatus()
     }
 
@@ -507,31 +582,122 @@ class RemoteService : Service() {
         poller?.poke()
     }
 
-    /** 서비스·화면·모드의 지금 상태. `state` 응답의 `serviceRunning`·`screenAwake`·`standby`·`activityVisible`(+`torrent`·`pollIntervalMillis`·`activeUntil`·`lightMode`). */
+    /** 서비스·화면·모드의 지금 상태. `state` 응답의 `serviceRunning`·`screenAwake`·`standby`·`activityVisible`(+`torrent`·`pollIntervalMillis`·`activeUntil`·`lightMode`·`blackOverlay`·`dimScreen`·`brightnessApplied`·`commandAck`·`watchdog`·`secretBackend`). */
     private fun currentStatus(): Map<String, Any?> {
         val activePoller = poller
         val pollInterval = activePoller?.currentIntervalMillis(mode)
             ?: DynamicPollPolicy.intervalMillis(System.currentTimeMillis(), 0L, false, mode.standby)
+        val screen = ScreenAwakeStore.load(this)
+        val snapshot = RemoteWebState.store.snapshot()
         return RemotePowerPlan.statusData(
             serviceRunning = lifecycle.phase != ServicePhase.IDLE && lifecycle.phase != ServicePhase.STOPPING,
-            screenAwake = ScreenAwakeStore.load(this).keepScreenOn,
+            screenAwake = screen.keepScreenOn,
             mode = mode,
             activityVisible = ActivityVisibility.visible,
             torrent = torrentManager?.summary(),
             pollIntervalMillis = pollInterval,
             activeUntilMillis = activePoller?.activeUntilMillis() ?: 0L,
             lightMode = RemoteWebContainer.isLightModeEffective,
+            blackOverlay = screen.blackOverlay,
+            dimScreen = screen.dimScreen,
+            brightnessApplied = snapshot.brightnessApplied,
+            commandAck = commandAckTracker.last()?.toStateMap(),
+            watchdog = watchdog.status().toStateMap(),
+            secretBackend = runCatching { SecretStoreFactory.get(this).backend }.getOrNull(),
+        )
+    }
+
+    /** `GET /next`·`POST /result`에 싣는 선택 기기 상태 힌트(v0.7.0 Worker `/status`용 — KV 쓰기 0). */
+    private fun currentDeviceHints(): DeviceHints {
+        val running = lifecycle.phase == ServicePhase.RUNNING || lifecycle.phase == ServicePhase.STARTING
+        val webview = when {
+            !RemoteWebContainer.isAlive() -> "UNKNOWN"
+            else -> when (watchdog.status().phase) {
+                WatchdogPhase.OK, WatchdogPhase.RECOVERED, WatchdogPhase.PING -> "READY"
+                WatchdogPhase.RELOAD, WatchdogPhase.RECREATE, WatchdogPhase.HUNG -> "HUNG"
+            }
+        }
+        val screen = when {
+            ScreenAwakeStore.load(this).blackOverlay -> "BLACK_OVERLAY"
+            ActivityVisibility.visible -> "VISIBLE"
+            else -> "OFF"
+        }
+        return DeviceHints(
+            process = if (running) "RUNNING" else "STOPPED",
+            webview = webview,
+            screen = screen,
         )
     }
 
     /** 저장값을 앱 상태(화면 표시)에 반영한다. 토큰·URL은 건드리지 않는다. */
     private fun publishPowerState() {
+        val screen = ScreenAwakeStore.load(this)
         RemoteWebState.store.update {
             it.copy(
-                screenAwake = ScreenAwakeStore.load(this).keepScreenOn,
+                screenAwake = screen.keepScreenOn,
+                dimScreen = screen.dimScreen,
+                blackOverlay = screen.blackOverlay,
                 mode = mode,
                 lightMode = RemoteWebContainer.isLightModeEffective,
+                secretBackend = runCatching { SecretStoreFactory.get(this).backend }.getOrDefault(it.secretBackend),
             )
+        }
+    }
+
+    // ---- WebView watchdog(v0.7.0 P0-1) --------------------------------------
+
+    /** 전용 watchdog 스레드 — 메인/WebView가 멈춰도 계속 돌며 ping·reload·recreate를 판단한다. */
+    private fun startWatchdog() {
+        if (watchdogThread != null) return
+        val thread = HandlerThread("webview-watchdog").also { it.start() }
+        val watchdogLooper = Handler(thread.looper)
+        watchdogThread = thread
+        watchdogHandler = watchdogLooper
+        val tick = object : Runnable {
+            override fun run() {
+                val running = lifecycle.phase == ServicePhase.RUNNING
+                val now = System.currentTimeMillis()
+                val action = watchdog.onTick(now, running = running, webViewAlive = RemoteWebContainer.isAlive())
+                when (action) {
+                    WatchdogAction.SEND_PING -> {
+                        watchdog.onPingSent(now)
+                        handler.post { sendWatchdogPing() }
+                    }
+                    WatchdogAction.RELOAD -> {
+                        watchdog.onRecoveryStarted(now)
+                        handler.post {
+                            if (!RemoteWebContainer.reloadForRecovery()) RemoteWebContainer.recreateForRecovery("watchdog-reload")
+                        }
+                    }
+                    WatchdogAction.RECREATE -> {
+                        watchdog.onRecoveryStarted(now)
+                        handler.post { RemoteWebContainer.recreateForRecovery("watchdog") }
+                    }
+                    WatchdogAction.NONE -> Unit
+                }
+                watchdogLooper.postDelayed(this, WATCHDOG_TICK_MILLIS)
+            }
+        }
+        watchdogTick = tick
+        watchdogLooper.postDelayed(tick, WATCHDOG_TICK_MILLIS)
+    }
+
+    private fun stopWatchdog() {
+        watchdogHandler?.removeCallbacksAndMessages(null)
+        watchdogHandler = null
+        watchdogTick = null
+        watchdogThread?.quitSafely()
+        watchdogThread = null
+        watchdog.reset()
+    }
+
+    /** JS ping 한 줄 — 응답(콜백)이 오면 watchdog 스레드에 onPingOk를 알린다. */
+    private fun sendWatchdogPing() {
+        val view = RemoteWebContainer.peek() ?: return
+        runCatching {
+            view.evaluateJavascript(WebViewWatchdog.PING_SCRIPT) { _ ->
+                watchdogHandler?.post { watchdog.onPingOk(System.currentTimeMillis()) }
+            }
         }
     }
 

@@ -22,7 +22,10 @@ class RelayClient(
 
     private val base: String = baseUrl.trim().trimEnd('/')
 
-    fun fetchNext(): RelayResponse = request("GET", "/next", null)
+    fun fetchNext(hints: DeviceHints = DeviceHints.UNKNOWN): RelayResponse {
+        val query = hints.toEncodedQuery()
+        return request("GET", if (query.isEmpty()) "/next" else "/next?$query", null)
+    }
 
     fun postResult(json: String): RelayResponse = request("POST", "/result", json)
 

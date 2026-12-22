@@ -198,4 +198,25 @@ class BatchCommandParsingTest {
         assertEquals("배치 실행", CommandName.BATCH.label)
         assertEquals("경량 모드", CommandName.LIGHT_MODE.label)
     }
+
+    @Test
+    fun `v0_7_0 batch 스텝은 tap_selector와 oled를 받는다`() {
+        assertTrue(BatchPolicy.STEP_COMMANDS.contains("tap_selector"))
+        assertTrue(BatchPolicy.STEP_COMMANDS.contains("oled"))
+        val body = """{"command":{"id":"b7","cmd":"batch","args":{"steps":[{"type":"tap_selector","selector":"#pay"},{"type":"oled","args":{"enabled":true}},{"type":"oled"}]}}}"""
+        val parsed = CommandParser.parseEnvelope(body)
+        assertTrue(parsed is CommandParse.Ok)
+        val request = (BatchPolicy.parse((parsed as CommandParse.Ok).command) as BatchParse.Ok).request
+        assertEquals(3, request.steps.size)
+        assertEquals(CommandName.TAP_SELECTOR, request.steps[0].cmd)
+        assertEquals(CommandName.OLED, request.steps[1].cmd)
+        assertEquals(CommandName.OLED, request.steps[2].cmd)
+
+        // tap_selector인데 selector가 없으면 batch 자체가 거부된다.
+        val bad = CommandParser.parseEnvelope(
+            """{"command":{"id":"b8","cmd":"batch","args":{"steps":[{"type":"tap_selector"}]}}}""",
+        )
+        assertTrue(bad is CommandParse.Bad)
+        assertTrue((bad as CommandParse.Bad).reason.contains("selector"))
+    }
 }

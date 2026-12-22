@@ -21,6 +21,13 @@ interface DeviceControl {
     /** 화면 설정은 그대로 두고 활성(동적 0.75~7초 폴링)으로 돌아온다. */
     fun resume(): Map<String, Any?>
 
+    /**
+     * `oled` 명령(v0.7.0): OLED BLACK_OVERLAY(검정 덮개)만 켜고/끈다.
+     * 화면은 켜 둔 채(`visibilityState=visible`) Activity 최상위 검정 뷰로 덮이며, 폴링 모드·화면 꺼짐 방지
+     * 설정은 건드리지 않는다. `wake`도 덮개를 즉시 해제한다.
+     */
+    fun oled(enabled: Boolean): Map<String, Any?>
+
     /** `state` 응답에 싣는 기기 상태(`serviceRunning`·`screenAwake`·`standby`·`activityVisible`). */
     fun status(): Map<String, Any?>
 

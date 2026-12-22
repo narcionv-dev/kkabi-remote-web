@@ -127,8 +127,10 @@ class TorrentCommandParserTest {
     }
 
     @Test
-    fun `허용 명령은 18종이고 토렌트 5종만 isTorrentCommand다`() {
-        assertEquals(18, CommandName.entries.size)
+    fun `허용 명령은 20종(tap_selector·oled 포함)이고 토렌트 5종만 isTorrentCommand다`() {
+        assertEquals(20, CommandName.entries.size)
+        assertTrue(CommandName.entries.any { it.wire == "tap_selector" })
+        assertTrue(CommandName.entries.any { it.wire == "oled" })
         val torrents = CommandName.entries.filter { it.isTorrentCommand }.map { it.wire }.toSet()
         assertEquals(
             setOf("torrent_add", "torrent_status", "torrent_pause", "torrent_resume", "torrent_remove"),

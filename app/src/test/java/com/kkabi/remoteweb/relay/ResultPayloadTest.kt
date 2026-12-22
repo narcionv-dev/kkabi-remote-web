@@ -99,6 +99,76 @@ class ResultPayloadTest {
     }
 
     @Test
+    fun `ACK 타임라인은 issuedAt·pickedUpAt·executedAt·reportedAt을 본문 최상위에 플랫으로 싣는다`() {
+        val ack = CommandAckRecord(
+            id = "c1",
+            cmd = CommandName.TAP_SELECTOR,
+            state = AckState.SUCCEEDED,
+            issuedAtMillis = 1_000L,
+            pickedUpAtMillis = 1_100L,
+            executedAtMillis = 1_200L,
+            reportedAtMillis = 1_300L,
+        )
+        val json = ResultPayload.encode(
+            RelayCommand(id = "c1", cmd = CommandName.TAP_SELECTOR, at = 1_050L),
+            CommandOutcome.Success(mapOf("clicked" to true)),
+            at = 1_300L,
+            ack = ack,
+            deviceStatus = mapOf("process" to "RUNNING", "poll" to "ACTIVE", "webview" to "READY", "screen" to "BLACK_OVERLAY"),
+        )
+        @Suppress("UNCHECKED_CAST")
+        val map = Json.parse(json) as Map<String, Any?>
+        assertEquals(1_000L, (map["issuedAt"] as Number).toLong())
+        assertEquals(1_100L, (map["pickedUpAt"] as Number).toLong())
+        assertEquals(1_200L, (map["executedAt"] as Number).toLong())
+        assertEquals(1_300L, (map["reportedAt"] as Number).toLong())
+        assertEquals("SUCCEEDED", map["state"])
+        assertEquals("RUNNING", map["process"])
+        assertEquals("ACTIVE", map["poll"])
+        assertEquals("READY", map["webview"])
+        assertEquals("BLACK_OVERLAY", map["screen"])
+        // 기존 계약 필드는 그대로다.
+        assertEquals("c1", map["id"])
+        assertEquals("tap_selector", map["cmd"])
+        assertEquals(true, map["ok"])
+        assertEquals(1_300L, (map["at"] as Number).toLong())
+    }
+
+    @Test
+    fun `ACK가 없으면 타임라인 필드를 더하지 않아 기존 본문과 같다`() {
+        val json = ResultPayload.encode(command, CommandOutcome.Success(mapOf("url" to "https://a.example")), at = 4L)
+        @Suppress("UNCHECKED_CAST")
+        val map = Json.parse(json) as Map<String, Any?>
+        assertEquals(setOf("id", "cmd", "ok", "data", "error", "at"), map.keys)
+    }
+
+    @Test
+    fun `실패 결과에도 ACK 상태와 타임라인이 실린다`() {
+        val ack = CommandAckRecord(
+            id = "c1",
+            cmd = CommandName.CLICK,
+            state = AckState.TIMEOUT,
+            issuedAtMillis = 10L,
+            pickedUpAtMillis = 20L,
+            executedAtMillis = 30L,
+            reportedAtMillis = 40L,
+            error = "시간 초과",
+        )
+        val json = ResultPayload.encode(
+            RelayCommand(id = "c1", cmd = CommandName.CLICK, at = 10L),
+            CommandOutcome.Failure("시간 초과", timedOut = true),
+            at = 40L,
+            ack = ack,
+        )
+        @Suppress("UNCHECKED_CAST")
+        val map = Json.parse(json) as Map<String, Any?>
+        assertEquals(false, map["ok"])
+        assertEquals("TIMEOUT", map["state"])
+        assertEquals(40L, (map["reportedAt"] as Number).toLong())
+        assertNull(map["data"])
+    }
+
+    @Test
     fun `너무 큰 결과는 데이터 없이 실패로 바꾼다`() {
         val huge = "x".repeat(ResultPayload.MAX_BODY_CHARS + 100)
         val json = ResultPayload.encode(RelayCommand(id = "big", cmd = CommandName.SCREENSHOT), CommandOutcome.Success(mapOf("base64" to huge)), at = 5L)

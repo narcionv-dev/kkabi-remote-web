@@ -189,6 +189,96 @@ class CommandParserTest {
             assertTrue("${name.wire} 이름표", name.label.isNotBlank())
         }
         assertTrue(CommandName.SLEEP.isDeviceCommand)
+        assertTrue(CommandName.OLED.isDeviceCommand)
+        assertFalse(CommandName.TAP_SELECTOR.isDeviceCommand)
         assertFalse(CommandName.TYPE.isDeviceCommand)
+    }
+
+    @Test
+    fun `v0_7_0 tap_selector는 selector가 필요하고 빈 selector·형식 오류를 거부한다`() {
+        val ok = CommandParser.parseEnvelope(
+            """{"command":{"id":"t1","cmd":"tap_selector","args":{"selector":"#pay"}}}""",
+        )
+        assertTrue(ok is CommandParse.Ok)
+        assertEquals(CommandName.TAP_SELECTOR, (ok as CommandParse.Ok).command.cmd)
+        assertEquals("#pay", ok.command.selector)
+
+        val missing = CommandParser.parseEnvelope("""{"command":{"id":"t2","cmd":"tap_selector","args":{}}}""")
+        assertTrue(missing is CommandParse.Bad)
+        assertTrue((missing as CommandParse.Bad).reason.contains("selector"))
+
+        val blank = CommandParser.parseEnvelope(
+            """{"command":{"id":"t3","cmd":"tap_selector","args":{"selector":"   "}}}""",
+        )
+        assertTrue(blank is CommandParse.Bad)
+        assertTrue((blank as CommandParse.Bad).reason.contains("selector"))
+
+        val tooLong = "{\"command\":{\"id\":\"t4\",\"cmd\":\"tap_selector\",\"args\":{\"selector\":\"" +
+            "a".repeat(2_001) + "\"}}}"
+        assertTrue(CommandParser.parseEnvelope(tooLong) is CommandParse.Bad)
+    }
+
+    @Test
+    fun `v0_7_0 oled는 enabled가 없으면 켜고 boolean이 아니면 거부한다`() {
+        val default = CommandParser.parseEnvelope("""{"command":{"id":"o1","cmd":"oled"}}""")
+        assertTrue(default is CommandParse.Ok)
+        assertTrue((default as CommandParse.Ok).command.oledEnabled)
+
+        val off = CommandParser.parseEnvelope(
+            """{"command":{"id":"o2","cmd":"oled","args":{"enabled":false}}}""",
+        ) as CommandParse.Ok
+        assertFalse(off.command.oledEnabled)
+
+        val invalid = CommandParser.parseEnvelope(
+            """{"command":{"id":"o3","cmd":"oled","args":{"enabled":"yes"}}}""",
+        )
+        assertTrue(invalid is CommandParse.Bad)
+        assertTrue((invalid as CommandParse.Bad).reason.contains("enabled"))
+    }
+
+    @Test
+    fun `click은 coordinateSpace CSS·WEBVIEW·SCREEN을 받고 모르는 값은 거부한다`() {
+        for (space in listOf("CSS", "WEBVIEW", "SCREEN", "css")) {
+            val ok = CommandParser.parseEnvelope(
+                """{"command":{"id":"c1","cmd":"click","args":{"x":10,"y":20,"coordinateSpace":"$space"}}}""",
+            )
+            assertTrue("$space", ok is CommandParse.Ok)
+        }
+        val bad = CommandParser.parseEnvelope(
+            """{"command":{"id":"c2","cmd":"click","args":{"x":10,"y":20,"coordinateSpace":"DP"}}}""",
+        )
+        assertTrue(bad is CommandParse.Bad)
+        assertTrue((bad as CommandParse.Bad).reason.contains("coordinateSpace"))
+    }
+
+    @Test
+    fun `Worker v0_7_0 next 응답의 issuedAt·pickedUpAt·expiresAt·attempt를 읽는다`() {
+        val body = """{"command":{"id":"n1","cmd":"click","args":{"selector":"#a"},"at":1700,"issuedAt":1650,"pickedUpAt":1710,"expiresAt":9000,"attempt":2}}"""
+        val parsed = CommandParser.parseEnvelope(body)
+        assertTrue(parsed is CommandParse.Ok)
+        val command = (parsed as CommandParse.Ok).command
+        assertEquals(1650L, command.issuedAt)
+        assertEquals(1710L, command.pickedUpAt)
+        assertEquals(9000L, command.expiresAt)
+        assertEquals(2, command.attempt)
+
+        // 기존 응답(at·args만)은 그대로 0/null이다.
+        val old = (CommandParser.parseEnvelope("""{"command":{"id":"n2","cmd":"state","at":100}}""") as CommandParse.Ok).command
+        assertEquals(0L, old.issuedAt)
+        assertEquals(0L, old.pickedUpAt)
+        assertEquals(null, old.expiresAt)
+        assertEquals(0, old.attempt)
+
+        val badExpires = CommandParser.parseEnvelope(
+            """{"command":{"id":"n3","cmd":"state","expiresAt":-5}}""",
+        )
+        assertTrue(badExpires is CommandParse.Bad)
+        assertTrue((badExpires as CommandParse.Bad).reason.contains("expiresAt"))
+
+        val badAttempt = CommandParser.parseEnvelope(
+            """{"command":{"id":"n4","cmd":"state","attempt":0}}""",
+        )
+        assertTrue(badAttempt is CommandParse.Bad)
+        assertTrue((badAttempt as CommandParse.Bad).reason.contains("attempt"))
     }
 }

@@ -3,28 +3,40 @@ package com.kkabi.remoteweb.state
 import com.kkabi.remoteweb.torrent.TorrentSummary
 
 /**
- * `sleep`·`wake`·`standby`·`resume` 명령이 바꾸는 값과, `state` 응답에 싣는 기기 상태(순수 로직).
+ * `sleep`·`wake`·`standby`·`resume`·`oled` 명령이 바꾸는 값과, `state` 응답에 싣는 기기 상태(순수 로직).
  *
- * - `sleep`: 화면 꺼짐 방지 저장값을 OFF로 바꾼다. 밝기는 [ScreenAwakePolicy.brightnessOverride]가
- *   `BRIGHTNESS_OVERRIDE_NONE`(-1f)을 돌려주어 기기 기본값으로 원복된다(액티비티 창이 살아 있으면
- *   상태 갱신 직후 바로 적용). 기본적으로 저전력 대기(STANDBY)로 내려가지만 폴링은 계속하므로
- *   외부 `wake`를 받을 수 있다. **서비스를 끄지는 않는다.**
- * - `wake`: 화면 꺼짐 방지를 다시 ON, 활성(ACTIVE) 폴링으로 복귀.
+ * ## v0.7.0 — `sleep`을 OLED `BLACK_OVERLAY`(검정 덮개)로 확실히 체감되게
+ * 12-22 실기기 피드백("일단 최저밝기랑 슬립모두안됨")의 원인은 `sleep`이 `FLAG_KEEP_SCREEN_ON`만
+ * 놓았기 때문이다. 기기가 충전 중(`Stay awake`/긴 화면 꺼짐 시간)이면 화면이 그대로 켜져 있어
+ * 아무 일도 일어나지 않았다. 이제 `sleep`은 **`blackOverlay=true`**(Activity 최상위 검정 뷰) +
+ * `keepScreenOn=false` + (기본) 저전력 대기(30초 폴링)로 나간다. 검정 뷰가 덮여 있어도 Activity는
+ * 살아 있으므로 WebView의 `document.visibilityState`는 `visible` 그대로다.
+ *
+ * - `sleep`: `blackOverlay = true`, `keepScreenOn = false`(설정 보존은 `dimScreen` 그대로), 모드는
+ *   [modeAfterSleep] (standby=true면 STANDBY, false면 유지). `wake`를 계속 받는다 — 서비스는 안 끈다.
+ * - `oled(enabled)`: `blackOverlay`만 켜고/끈다(폴링 모드·화면 꺼짐 방지 설정은 그대로).
+ * - `wake`: `blackOverlay = false`, `keepScreenOn = true`, 활성(ACTIVE) 폴링으로 복귀.
  * - `standby`/`resume`: 화면 설정은 그대로 두고 폴링 주기만 바꾼다.
  *
  * Android 클래스에 기대지 않아 JVM 단위 테스트로 그대로 검증한다.
  */
 object RemotePowerPlan {
 
-    /** `sleep`이 저장할 화면 설정: 꺼짐 방지만 놓는다(밝기 설정 값 자체는 보존). */
-    fun onSleep(settings: ScreenAwakeSettings): ScreenAwakeSettings = settings.copy(keepScreenOn = false)
+    /** `sleep`이 저장할 화면 설정: BLACK_OVERLAY를 켜고 화면 꺼짐 방지 설정은 놓는다(밝기 설정 값은 보존). */
+    fun onSleep(settings: ScreenAwakeSettings): ScreenAwakeSettings =
+        settings.copy(keepScreenOn = false, blackOverlay = true)
 
-    /** `wake`가 저장할 화면 설정: 꺼짐 방지를 다시 잡는다. */
-    fun onWake(settings: ScreenAwakeSettings): ScreenAwakeSettings = settings.copy(keepScreenOn = true)
+    /** `wake`가 저장할 화면 설정: BLACK_OVERLAY를 끄고 화면 꺼짐 방지를 다시 잡는다. */
+    fun onWake(settings: ScreenAwakeSettings): ScreenAwakeSettings =
+        settings.copy(keepScreenOn = true, blackOverlay = false)
+
+    /** `oled` 명령: BLACK_OVERLAY만 켜고/끈다. */
+    fun onOled(settings: ScreenAwakeSettings, enabled: Boolean): ScreenAwakeSettings =
+        settings.copy(blackOverlay = enabled)
 
     /**
      * `sleep` 뒤의 모드. [standby]가 true(기본값)면 저전력 대기, false면 지금 모드를 유지한다
-     * (화면만 끄고 활성 폴링은 그대로).
+     * (화면만 덮고 활성 폴링은 그대로).
      */
     fun modeAfterSleep(standby: Boolean, current: RemoteMode): RemoteMode =
         if (standby) RemoteMode.STANDBY else current
@@ -32,6 +44,14 @@ object RemotePowerPlan {
     /**
      * `state` 응답에 싣는 기기 상태. 중계로 "공기계가 켜져 있는지/잠들었는지"를 바로 확인하는 값이다.
      * URL·페이지 내용·토큰은 여기에 넣지 않는다.
+     *
+     * 선택 인자는 **전달했을 때만** 키를 더한다(기존 호출부·테스트의 키 집합 유지).
+     * - `blackOverlay`: OLED BLACK_OVERLAY 표시 여부
+     * - `dimScreen`: 최저 밝기 토글 설정값
+     * - `brightnessApplied`: Activity 창에 실제로 적용된 `screenBrightness`(원복됐으면 `-1f`)
+     * - `commandAck`: 마지막 명령 ACK 레코드(`id`·`cmd`·`state`·타임스탬프)
+     * - `watchdog`: WebView watchdog 상태(`phase`·`hungCount`·`recoveredCount`…)
+     * - `secretBackend`: 토큰 저장소 백엔드(`encrypted`/`memory` — `memory`면 경고)
      */
     fun statusData(
         serviceRunning: Boolean,
@@ -42,6 +62,12 @@ object RemotePowerPlan {
         pollIntervalMillis: Long? = null,
         activeUntilMillis: Long? = null,
         lightMode: Boolean? = null,
+        blackOverlay: Boolean? = null,
+        dimScreen: Boolean? = null,
+        brightnessApplied: Float? = null,
+        commandAck: Map<String, Any?>? = null,
+        watchdog: Map<String, Any?>? = null,
+        secretBackend: String? = null,
     ): Map<String, Any?> {
         val data = linkedMapOf<String, Any?>(
             "serviceRunning" to serviceRunning,
@@ -54,6 +80,12 @@ object RemotePowerPlan {
         // 동적 폴링 유예 창·경량 모드 상태는 서비스가 알려 줄 때만 싣는다(기존 호출부·테스트의 키 집합 유지).
         if (activeUntilMillis != null) data["activeUntil"] = activeUntilMillis
         if (lightMode != null) data["lightMode"] = lightMode
+        if (blackOverlay != null) data["blackOverlay"] = blackOverlay
+        if (dimScreen != null) data["dimScreen"] = dimScreen
+        if (brightnessApplied != null) data["brightnessApplied"] = brightnessApplied
+        if (commandAck != null) data["commandAck"] = commandAck
+        if (watchdog != null) data["watchdog"] = watchdog
+        if (secretBackend != null) data["secretBackend"] = secretBackend
         // 토렌트 요약은 전달됐을 때만 싣는다(기존 호출부·테스트의 키 집합 유지).
         // 엔진이 없는 경우의 0 요약은 StateProbe.merge가 채운다.
         if (torrent != null) data["torrent"] = torrent.toStateMap()

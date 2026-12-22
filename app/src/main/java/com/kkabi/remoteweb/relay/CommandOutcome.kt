@@ -3,7 +3,7 @@ package com.kkabi.remoteweb.relay
 /** 명령 실행 결과. 실패도 사람이 읽을 수 있는 한국어 이유를 담는다. */
 sealed class CommandOutcome {
     data class Success(val data: Map<String, Any?>) : CommandOutcome()
-    data class Failure(val error: String) : CommandOutcome()
+    data class Failure(val error: String, /** 시간 초과로 실패했는가 — ACK 상태 TIMEOUT 판정에 쓴다. */ val timedOut: Boolean = false) : CommandOutcome()
 
     /**
      * `batch` 실행 결과 — 스텝별 결과 배열을 `data`로 그대로 싣는다(단일 JSON 배열).
@@ -19,16 +19,28 @@ sealed class CommandOutcome {
 /**
  * `POST /result` 본문 만들기.
  *
- * 계약: `{ id, cmd, ok, data, error, at }`. 실패하면 `data`는 null, 성공하면 `error`는 null.
+ * 계약(v0.4.0~): `{ id, cmd, ok, data, error, at }`. 실패하면 `data`는 null, 성공하면 `error`는 null.
  * `batch`는 성공·실패와 무관하게 지금까지 실행한 스텝 결과 **배열**을 `data`에 싣는다.
  * 토큰·쿠키 같은 비밀 값은 절대 여기에 넣지 않는다(넣을 일이 생기면 호출부에서 걸러야 한다).
+ *
+ * **v0.7.0(P0-3 · Worker PR B #11)**: [ack]가 있으면 Worker가 보존하는 **타임라인 4필드**를 본문
+ * 최상위에 플랫으로 싣는다 — `issuedAt`·`pickedUpAt`·`executedAt`·`reportedAt`(숫자, epoch ms).
+ * [deviceStatus]가 있으면 `process`·`poll`·`webview`·`screen` 선택 기기 상태도 최상위에 싣는다.
+ * 추가 필드는 Worker의 `parseResultInput`이 그대로 보존하거나(타임라인·기기 상태) 무시(`state`)하므로
+ * 기존 응답 스키마와 100% 하위호환된다. 전이마다 쓰지 않고 **이 한 번의 `POST /result`만** 보낸다.
  */
 object ResultPayload {
 
     /** 이보다 큰 본문은 만들지 않는다(Worker 상한 8MB보다 여유를 둔 값). */
     const val MAX_BODY_CHARS = 7_000_000
 
-    fun encode(command: RelayCommand, outcome: CommandOutcome, at: Long): String {
+    fun encode(
+        command: RelayCommand,
+        outcome: CommandOutcome,
+        at: Long,
+        ack: CommandAckRecord? = null,
+        deviceStatus: Map<String, String>? = null,
+    ): String {
         val ok: Boolean
         val data: Any?
         val error: String?
@@ -49,16 +61,30 @@ object ResultPayload {
                 error = outcome.error
             }
         }
-        val body = Json.stringify(
-            Json.obj(
-                "id" to command.id,
-                "cmd" to command.cmd.wire,
-                "ok" to ok,
-                "data" to data,
-                "error" to error,
-                "at" to at,
-            ),
+        val fields = linkedMapOf<String, Any?>(
+            "id" to command.id,
+            "cmd" to command.cmd.wire,
+            "ok" to ok,
+            "data" to data,
+            "error" to error,
+            "at" to at,
         )
+        if (ack != null) {
+            // Worker PR B #11 — 타임라인 4필드를 본문 최상위에 플랫으로 보낸다(0 이상 숫자).
+            val issuedAt = ack.issuedAtMillis.takeIf { it > 0L }
+                ?: command.issuedAt.takeIf { it > 0L }
+                ?: command.at
+            fields["issuedAt"] = issuedAt.coerceAtLeast(0L)
+            fields["pickedUpAt"] = ack.pickedUpAtMillis.coerceAtLeast(0L)
+            fields["executedAt"] = ack.executedAtMillis.coerceAtLeast(0L)
+            fields["reportedAt"] = (ack.reportedAtMillis.takeIf { it > 0L } ?: at).coerceAtLeast(0L)
+            // Worker는 모르는 최상위 필드는 버린다 — 우리 쪽 `state` 응답과 로그 확인용.
+            fields["state"] = ack.state.wire
+        }
+        if (deviceStatus != null) {
+            for ((key, value) in deviceStatus) fields[key] = value
+        }
+        val body = Json.stringify(fields)
         if (body.length <= MAX_BODY_CHARS) return body
         return Json.stringify(
             Json.obj(
@@ -68,6 +94,7 @@ object ResultPayload {
                 "data" to null,
                 "error" to "결과가 너무 큽니다(${body.length}자) — 전송하지 않았습니다",
                 "at" to at,
+                "state" to (ack?.state?.wire ?: AckState.FAILED.wire),
             ),
         )
     }

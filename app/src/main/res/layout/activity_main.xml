@@ -168,6 +168,19 @@
         </LinearLayout>
     </LinearLayout>
 
+    <!-- 토큰 저장소가 메모리 폴백일 때만 보이는 경고(v0.7.0 — secretBackend="memory") -->
+    <TextView
+        android:id="@+id/secretWarning"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:background="@drawable/bg_card"
+        android:padding="6dp"
+        android:text="@string/secret_backend_memory_warning"
+        android:textColor="@color/badge_text"
+        android:textSize="11sp"
+        android:visibility="gone" />
+
     <!-- ② 주소 줄: 입력 · 이동 · 새로고침 -->
     <LinearLayout
         android:layout_width="match_parent"
@@ -302,6 +315,14 @@
                 android:textColor="@color/text_primary"
                 android:textSize="12sp" />
         </LinearLayout>
+
+        <CheckBox
+            android:id="@+id/blackOverlayCheck"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/screen_black_overlay_label"
+            android:textColor="@color/text_primary"
+            android:textSize="12sp" />
 
         <CheckBox
             android:id="@+id/lightModeCheck"

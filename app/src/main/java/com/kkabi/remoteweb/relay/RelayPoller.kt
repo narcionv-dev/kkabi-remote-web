@@ -92,16 +92,24 @@ sealed class RelayStatus {
 }
 
 /**
- * 동적 폴링 루프(v0.6.0).
+ * 동적 폴링 루프(v0.6.0 → v0.7.0).
  *
- * - 자기 스레드([HandlerThread])에서만 돌고, 명령 실행은 [CommandRunner]가 메인 스레드로 넘긴다.
+ * - **Android 폴링은 WebView·JS 타이머와 완전히 분리**된다: 자기 스레드([HandlerThread])의
+ *   `HttpURLConnection`으로만 돌고, 명령 실행은 [CommandRunner]가 메인 스레드로 넘긴다.
+ *   WebView가 멈추거나(=`state` 타임아웃 fallback·watchdog) 재생성 중이어도 `GET /next`와 결과 보고는
+ *   계속된다. 명령이 아무리 오래도 **poller 스레드의 안전 타임아웃**([commandGuardTimeoutMillis])이
+ *   걸려 있어 메인이 멈춰도 TIMEOUT 결과를 한 번 보내고 다음 폴링으로 넘어간다.
  * - 간격은 [DynamicPollPolicy]를 따른다: 명령 실행 중이거나 마지막 명령 완료 뒤 **30초 유예 창**
  *   (`activeUntil`) 안이면 0.75초, 유휴면 7초, 저전력 대기(`sleep`·`standby`)면 30초.
+ * - **commandId ACK(v0.7.0 P0-3)**: `QUEUED → RECEIVED → RUNNING → SUCCEEDED/FAILED/TIMEOUT/CANCELLED/EXPIRED`를
+ *   [CommandAckTracker]에 로컬로만 기록하고(전이마다 Worker에 쓰지 않는다), 최종 결과만 `POST /result` **1회**로
+ *   보낸다. 같은 id는 다시 실행하지 않는다(idempotency). `expiresAt`이 지난 명령은 실행하지 않고 `EXPIRED`로
+ *   실패 보고한다.
+ * - `GET /next`와 `POST /result`에는 선택 기기 상태 힌트([DeviceHints])를 실어 Worker `/status`가 생존을
+ *   판별하게 돕는다.
  * - 성공하면 다음 간격으로, 대기 명령이 없으면(204) 같은 규칙으로 다시 확인한다.
  * - 실패는 [PollBackoff]로 3초 → 6초 → … 최대 60초까지 늘린다.
  * - [stop]에서 콜백·스레드를 모두 정리한다(서비스 종료 후 남는 스레드 없음).
- *
- * 네트워크·WebView에 의존하는 부분은 콜백으로 빼 두었고, 응답 해석은 [PollPlanner]가 맡는다.
  */
 class RelayPoller(
     private val settings: () -> RelayPollSettings?,
@@ -111,6 +119,9 @@ class RelayPoller(
     private val backoff: PollBackoff = PollBackoff(),
     private val clock: () -> Long = System::currentTimeMillis,
     private val onStatus: (RelayStatus) -> Unit = {},
+    private val ackTracker: CommandAckTracker = CommandAckTracker(),
+    private val hints: () -> DeviceHints = { DeviceHints.UNKNOWN },
+    private val commandGuardTimeoutMillis: Long = MAX_COMMAND_EXECUTION_MILLIS,
 ) {
 
     private var thread: HandlerThread? = null
@@ -135,6 +146,12 @@ class RelayPoller(
 
     /** 유예 창 종료 시각(epoch ms). */
     fun activeUntilMillis(): Long = activeUntilMillis
+
+    /** 마지막 명령 ACK(있으면). `state` 응답의 `commandAck`에 쓴다. */
+    fun lastAck(): CommandAckRecord? = ackTracker.last()
+
+    /** ACK 기록 스냅샷(테스트·진단용 — 비밀값 없음). */
+    fun ackSnapshot(): List<CommandAckRecord> = ackTracker.snapshot()
 
     /**
      * 지금 모드에서 실제로 다음 확인까지 기다릴 간격(ms).
@@ -168,6 +185,10 @@ class RelayPoller(
 
     fun stop() {
         running.set(false)
+        // 아직 끝나지 않은 명령은 CANCELLED로 닫는다(다음 세션에서 새 tracker).
+        for (record in ackTracker.snapshot()) {
+            if (!record.state.terminal) ackTracker.cancel(record.id, "서비스 중지", clock())
+        }
         handler?.removeCallbacksAndMessages(null)
         handler = null
         thread?.quitSafely()
@@ -193,8 +214,10 @@ class RelayPoller(
             return
         }
         standby = config.mode.standby
+        // 오래된 RECEIVED/RUNNING 레코드는 EXPIRED로 정리(로컬만).
+        ackTracker.expireStale(clock())
 
-        val response = clientFor(config).fetchNext()
+        val response = clientFor(config).fetchNext(buildHints())
         val httpStatus = httpStatusOf(response)
         val interval = intervalFor(config)
         when (val step = PollPlanner.plan(response, recentIds)) {
@@ -240,51 +263,139 @@ class RelayPoller(
 
             is PollStep.Run -> {
                 backoff.reset()
-                runCommand(clientFor(config), step.command, httpStatus)
+                val command = step.command
+                val now = clock()
+                val issuedAt = if (command.issuedAt > 0L) command.issuedAt else command.at
+                val expiresAt = command.expiresAt ?: 0L
+                // idempotency: 이미 받은/처리한 commandId면 다시 실행하지 않는다.
+                if (!ackTracker.onReceived(command.id, command.cmd, issuedAt, expiresAt, now)) {
+                    onStatus(
+                        RelayStatus.Idle(
+                            atMillis = System.currentTimeMillis(),
+                            httpStatus = httpStatus,
+                            nextDelayMillis = interval,
+                        ),
+                    )
+                    schedule(interval)
+                    return
+                }
+                if (expiresAt > 0L && now > expiresAt) {
+                    // 만료 명령 — 실행하지 않고 EXPIRED로 한 번만 보고한다.
+                    val outcome = CommandOutcome.Failure("명령이 만료되었습니다 (EXPIRED)")
+                    val ack = ackTracker.onFinished(command.id, AckState.EXPIRED, outcome.error, clock())
+                    reportOnly(clientFor(config), command, outcome, ack, httpStatus)
+                    return
+                }
+                runCommand(clientFor(config), command, httpStatus)
             }
         }
     }
 
+    /** `GET /next`·`POST /result`에 실을 기기 상태 힌트 — poll은 폴러가 직접 계산한다. */
+    private fun buildHints(): DeviceHints {
+        val base = hints()
+        val now = clock()
+        val pollState = when {
+            executing || now < activeUntilMillis -> "ACTIVE"
+            backoff.attempt > 0 -> "STALLED"
+            else -> "IDLE"
+        }
+        return base.copy(
+            poll = pollState,
+            mode = if (standby) "standby" else "active",
+        )
+    }
+
     private fun runCommand(client: RelayClient, command: RelayCommand, httpStatus: Int) {
         executing = true
+        ackTracker.onRunning(command.id, clock())
         onStatus(RelayStatus.Executing(command.cmd, System.currentTimeMillis(), httpStatus))
-        runner.run(command) { outcome ->
-            handler?.post {
-                // 명령 완료 — 이 순간부터 30초 유예 창(activeUntil)이 열린다.
-                executing = false
-                activeUntilMillis = DynamicPollPolicy.activeUntil(clock())
-                val latest = settings()
-                standby = latest?.mode?.standby ?: false
-                val body = ResultPayload.encode(command, outcome, System.currentTimeMillis())
-                val response = client.postResult(body)
-                if (response is RelayResponse.Failed) {
-                    val delayMillis = if (response.retryable) {
-                        backoff.nextDelayMillis()
-                    } else {
-                        latest?.let { intervalFor(it) } ?: IDLE_INTERVAL_MILLIS
-                    }
-                    onStatus(
-                        RelayStatus.Error(
-                            reason = "결과 전송 실패: ${response.reason}",
-                            atMillis = System.currentTimeMillis(),
-                            failures = backoff.attempt.coerceAtLeast(1),
-                            httpStatus = response.status,
-                            nextDelayMillis = delayMillis,
-                        ),
+        val settled = AtomicBoolean(false)
+        val workerHandler = handler
+
+        // poller 스레드의 안전 타임아웃 — 메인/WebView가 멈춰도 TIMEOUT 결과를 한 번 보내고 다음 폴링으로 간다.
+        val guard = object : Runnable {
+            override fun run() {
+                if (settled.compareAndSet(false, true)) {
+                    val outcome = CommandOutcome.Failure(
+                        "명령 실행 시간 초과(안전 타임아웃 ${commandGuardTimeoutMillis}ms)",
+                        timedOut = true,
                     )
-                    schedule(delayMillis)
-                } else {
-                    val delayMillis = latest?.let { intervalFor(it) } ?: IDLE_INTERVAL_MILLIS
-                    onStatus(
-                        RelayStatus.Idle(
-                            atMillis = System.currentTimeMillis(),
-                            httpStatus = httpStatusOf(response),
-                            nextDelayMillis = delayMillis,
-                        ),
-                    )
-                    schedule(delayMillis)
+                    val ack = ackTracker.onFinished(command.id, AckState.TIMEOUT, outcome.error, clock())
+                    onCommandSettled(client, command, outcome, ack, httpStatus)
                 }
             }
+        }
+        workerHandler?.postDelayed(guard, commandGuardTimeoutMillis.coerceAtLeast(1L))
+
+        runner.run(command) { outcome ->
+            if (settled.compareAndSet(false, true)) {
+                workerHandler?.removeCallbacks(guard)
+                val ack = ackTracker.finishFromOutcome(command.id, outcome, clock())
+                val dispatch = Runnable { onCommandSettled(client, command, outcome, ack, httpStatus) }
+                if (workerHandler != null) workerHandler.post(dispatch) else dispatch.run()
+            }
+        }
+    }
+
+    /** 만료 명령 — 실행하지 않고 결과만 한 번 보고한 뒤 다음 폴링을 예약한다. */
+    private fun reportOnly(
+        client: RelayClient,
+        command: RelayCommand,
+        outcome: CommandOutcome,
+        ack: CommandAckRecord?,
+        httpStatus: Int,
+    ) {
+        onCommandSettled(client, command, outcome, ack, httpStatus)
+    }
+
+    /** 명령 완료 — 유예 창을 열고 결과를 `POST /result` 1회로 보낸 뒤 다음 확인을 예약한다. */
+    private fun onCommandSettled(
+        client: RelayClient,
+        command: RelayCommand,
+        outcome: CommandOutcome,
+        ack: CommandAckRecord?,
+        httpStatus: Int,
+    ) {
+        executing = false
+        val now = System.currentTimeMillis()
+        activeUntilMillis = DynamicPollPolicy.activeUntil(clock())
+        val latest = settings()
+        standby = latest?.mode?.standby ?: false
+        val body = ResultPayload.encode(
+            command = command,
+            outcome = outcome,
+            at = now,
+            ack = ack,
+            deviceStatus = buildHints().toResultFields(),
+        )
+        val response = client.postResult(body)
+        if (response is RelayResponse.Failed) {
+            val delayMillis = if (response.retryable) {
+                backoff.nextDelayMillis()
+            } else {
+                latest?.let { intervalFor(it) } ?: IDLE_INTERVAL_MILLIS
+            }
+            onStatus(
+                RelayStatus.Error(
+                    reason = "결과 전송 실패: ${response.reason}",
+                    atMillis = System.currentTimeMillis(),
+                    failures = backoff.attempt.coerceAtLeast(1),
+                    httpStatus = response.status,
+                    nextDelayMillis = delayMillis,
+                ),
+            )
+            schedule(delayMillis)
+        } else {
+            val delayMillis = latest?.let { intervalFor(it) } ?: IDLE_INTERVAL_MILLIS
+            onStatus(
+                RelayStatus.Idle(
+                    atMillis = System.currentTimeMillis(),
+                    httpStatus = httpStatusOf(response),
+                    nextDelayMillis = delayMillis,
+                ),
+            )
+            schedule(delayMillis)
         }
     }
 
@@ -329,5 +440,7 @@ class RelayPoller(
         const val MIN_INTERVAL_MILLIS = DynamicPollPolicy.MIN_INTERVAL_MILLIS
         /** 호환 별칭 — 활성 모드의 유휴 간격(예전 `POLL_INTERVAL_MILLIS` 자리, 이제 7초). */
         const val POLL_INTERVAL_MILLIS = IDLE_INTERVAL_MILLIS
+        /** 한 명령이 poller 안에서 붙잡힐 수 있는 최대 시간 — 넘기면 TIMEOUT으로 닫는다(batch 30초 상한 + 여유). */
+        const val MAX_COMMAND_EXECUTION_MILLIS = 45_000L
     }
 }

@@ -21,6 +21,7 @@
 
 - **인바운드 포트 개방 없음**: 앱이 주기적으로 Worker에 폴링하고 명령을 가져가는 구조라 NAT·통신사 망 뒤에서도 그대로 동작합니다. Termux·터널 설치가 필요 없습니다.
 - **속도·KV 절약(v0.6.0)**: ① **`batch` 명령** — `open`·`wait`·`click`·`type`·`scroll`·`eval`·`state` 등 여러 스텝을 폰 안에서 순차 실행하고, 스텝별 결과(`index`·`type`·`ok`·`durationMs`·`value`·`error`)를 **단일 JSON 배열**로 `POST /result` 1회에 돌려줍니다. `stopOnError` 기본 `true`, 전체 타임아웃은 최대 30초(`30_000ms`)로 클램프합니다. ② **동적 폴링** — 명령 실행 중이거나 마지막 명령 완료 뒤 **30초 유예 창(`activeUntil`)** 안에는 0.75초, 유휴에는 7초, 저전력 대기(`sleep`·`standby`)에는 30초 간격으로 확인합니다. ③ **경량 모드** — `blockNetworkImage`(`light_mode` 명령·설정 체크박스, 기본 OFF)로 이미지 로딩을 막고, 캡차·이미지 요소 때문에 탐지/클릭이 실패하면 **자동으로 이미지 로딩을 되살리고 페이지를 다시 읽거나 그 스텝을 한 번 재시도**합니다(`[Muse]` 제안 폴백). `KEEP_SCREEN_ON`은 창 플래그와 WebView 양쪽에 걸고, 해제·종료 시 밝기를 `BRIGHTNESS_OVERRIDE_NONE`(-1f)으로 정확히 원복합니다. ④ **Worker KV 최적화** — `KV.list` 0회(단일 키 `queue` get), 결과 읽기는 메모리+Cache API에 300초 캐시, 같은 결과 재전송은 해시 비교로 `put` 생략 — 아래 “KV 연산 수” 참고.
+- **무인 생존성·정확한 탭(v0.7.0 PR A — Android)** ① **최저 밝기·슬립 버그 수정 + OLED `BLACK_OVERLAY`** — 12-22 실기기 피드백("최저밝기랑 슬립 모두 안 됨")의 원인은 두 가지였습니다. (a) 화면 설정 저장 후 스냅샷을 즉시 맞추지 않아 다음 1초 폴링 틱의 동기화가 사람이 바꾼 체크박스와 최저 밝기를 되돌렸고(원격 `sleep` 뒤엔 `screenAwake=false`가 고정), (b) `sleep`은 `FLAG_KEEP_SCREEN_ON`만 놓았기 때문에 충전 중(Stay awake)·긴 화면 꺼짐 시간의 공기계에서는 화면이 그대로 켜져 아무 변화가 없었습니다. 이제 화면 설정은 상태 스냅샷과 한 값으로 움직이고, `onResume`·`onWindowFocusChanged`마다 밝기 override를 다시 적용하며, `onStop`·`onDestroy`에서 `-1f`로 정확히 원복합니다. 밝기 값은 `0.004f~0.01f` 안전 최저값만 씁니다(`0f`는 기기·OS에 따라 꺼짐/무시로 처리될 수 있음). `sleep`·`oled`·설정 체크박스는 **Activity 내부 최상위 검정 뷰(`#000000`)로 화면을 덮는 `BLACK_OVERLAY`**(=`visibilityState=visible` 유지, `SYSTEM_ALERT_WINDOW` 없음, 권한 추가 0종)를 켜며, 덮개를 탭/롱프레스하거나 원격 `wake`로 즉시 해제합니다. 토큰 저장소가 Keystore를 못 써 메모리 폴백이면 화면·`state`에 `secretBackend="memory"` 경고를 띄웁니다. ② **명령 엔진 분리·`commandId` ACK** — 폴링(`RelayPoller`의 네이티브 스레드)은 WebView·JS와 무관하게 계속 돌고, 명령 타임아웃은 전용 데몬 스레드 + poller 안전 타임아웃(45초)으로 확정합니다. `QUEUED → RECEIVED → RUNNING → SUCCEEDED/FAILED/TIMEOUT/CANCELLED/EXPIRED` 상태를 로컬에서만 기록하고(전이마다 Worker 쓰기 0), 최종 결과는 `POST /result` 1회로 타임라인 4필드(`issuedAt`·`pickedUpAt`·`executedAt`·`reportedAt`)와 함께 보고합니다. 같은 `commandId` 재배달은 다시 실행하지 않고, `expiresAt`이 지난 명령은 실행하지 않고 `EXPIRED`로 보고합니다. `GET /next`·`POST /result`에는 선택 기기 상태 힌트(`process`·`poll`·`webview`·`screen`·`mode`)를 실어 Worker `/status`가 생존을 판별하게 돕습니다. ③ **WebView watchdog** — 15초마다 JS ping(5초 제한) → 무응답이면 `HUNG` 기록 후 `reload` 1회 → 그래도 안 되면 `recreate` 1회 → 안 되면 cooldown(60초) 뒤 다시 확인(`HUNG → RECOVERED` 기록, 무한 대기·재생성 금지). 렌더러 프로세스가 죽으면(`onRenderProcessGone`에서 `true`) 안전하게 파괴·재생성해 마지막 주소로 복구하고, JS `alert`/`confirm`/`prompt`는 자동 취소하며 종류만 로그에 남깁니다. `state`는 타임아웃 시 실패 대신 fallback(`webview="HUNG"`·`timedOut=true` + viewport 메타데이터)을 돌려줍니다. ④ **실제 좌표 탭 통일** — `click`(selector·x/y)과 `tap_selector`가 같은 경로로 통일됩니다: `scrollIntoView({block:'center',inline:'center',behavior:'instant'})` → `elementFromPoint` 가림 검증(실패는 표준 reason `not_found`/`obscured_by`/`in_iframe`/`offscreen`/`not_visible`) → 단일 중앙 좌표 모듈(`geometry/Viewport.kt` — `CSS`/`WEBVIEW`/`SCREEN`, `WebView.getScale()`·인셋·`ViewportCache` 공유) → 네이티브 `MotionEvent`(`InputDevice.SOURCE_TOUCHSCREEN`, `ACTION_DOWN` → 50ms → `ACTION_UP`, `ACTION_CANCEL` 방어, `recycle()`). `BLACK_OVERLAY` 표시 중에도 WebView는 `VISIBLE`이라 직접 `dispatchTouchEvent()`로 전달됩니다. `state` 응답에는 `viewport`(CSS px)·`screen`(물리 px)·`dpr`·`scrollX`·`scrollY`가 기본으로 들어갑니다.
 - **Foreground Service(`dataSync|mediaPlayback`) + `PARTIAL_WAKE_LOCK`**: 화면이 꺼지거나 다른 앱이 앞에 있어도 재생과 폴링이 끊기지 않습니다. 영상이 **재생 중일 때만 `mediaPlayback`** 타입으로 올리고, 일시정지·종료되면 `dataSync`로 내립니다(Android 15의 `dataSync` 하루 6시간 제한을 피하면서, 놀 때는 재생 서비스로 선언하지 않음). 재생 중에도 시스템이 `onTimeout`을 부르면 스스로 정리해 멈추고, 다시 시작하면 마지막 주소로 복구합니다.
 - **백그라운드 실행 유지(v0.4.0)**: `WebView`는 Activity가 아니라 **서비스가 소유한 호스트**(applicationContext 기반)가 들고 있습니다. 화면이 사라지면(`onStop`/`onDestroy`) WebView를 파기하지 않고 서비스 호스트로 옮기기만 하며(`park`), `onPause()`·`pauseTimers()`는 어디에서도 부르지 않고 `onResume()`·`resumeTimers()`로 JS 타이머·네트워크·재생을 계속 돌립니다. `WebView.destroy()`는 **서비스가 끝날 때(`cleanup`/`onDestroy`) 한 번**뿐입니다.
 - **화면 꺼짐 방지(v0.3.0)**: 서비스가 실행 중이고 앱 화면이 앞에 있을 때 `FLAG_KEEP_SCREEN_ON`으로 자동 슬립을 막고, 필요하면 **최저 밝기**(0.01)로 낮춰 번인·발열·배터리를 줄입니다. 두 토글은 기본 ON이고 설정은 화면 회전·재시작 뒤에도 유지됩니다. 중지하거나 앱을 벗어나면 플래그를 지우고 밝기를 `BRIGHTNESS_OVERRIDE_NONE`(-1f)으로 되돌려 기기 기본 절전·밝기를 덮어쓰지 않습니다.
@@ -37,17 +38,19 @@
 | 명령 | 인자 | 동작 |
 | --- | --- | --- |
 | `open` | `url` | WebView로 이동, `onPageFinished`(최대 15초)까지 대기 후 현재 URL·제목 반환 |
-| `click` | `selector` 또는 `x`,`y` | 요소 클릭 (JS 주입 또는 좌표 dispatch) |
+| `click` | `selector` 또는 `x`,`y`, `coordinateSpace?` | 실제 좌표 탭 — selector면 아래 `tap_selector`와 같은 경로(스크롤→가림 검증→좌표 변환→네이티브 `MotionEvent`), x/y면 `coordinateSpace`(`CSS`/`WEBVIEW`(기본)/`SCREEN`)로 변환해 탭. 결과 `{coordinateSpace:"WEBVIEW", x, y, screen, clicked}` |
+| `tap_selector` | `selector` | CSS selector 요소를 뷰포트 가운데로 스크롤(`behavior:'instant'`)→ `elementFromPoint` 가림 검증 → 단일 좌표 모듈(`CSS`→`WEBVIEW`) → `InputDevice.SOURCE_TOUCHSCREEN` `ACTION_DOWN`→50ms→`ACTION_UP`을 `webView.dispatchTouchEvent()`로 전달(`MotionEvent.recycle()`). 실패는 표준 reason(`not_found`/`obscured_by`/`in_iframe`/`offscreen`/`not_visible`)을 붙인 오류. 결과 `{coordinateSpace, x, y, css, screen, viewport, dpr, scrollX, scrollY, tag, text, scrolled, clicked}` |
 | `type` | `selector`, `text`, `submit?`, `clear?` | 칸에 글자 입력(native setter + `input`·`change`), `submit:true`면 Enter·폼 제출. 결과는 `{tag,length,submitted}` — 입력값은 반환하지 않음 |
 | `scroll` | `selector` 또는 `x`,`y`, `behavior?` | 요소를 화면 가운데로(`scrollIntoView`) 또는 좌표로 문서 스크롤. 결과 `{x,y}` |
 | `eval` | `js` | 페이지에서 JS 실행, 직렬화 가능한 결과 반환 |
-| `state` | — | 현재 URL·title·`<video>` 상태 + **기기 상태** `serviceRunning`·`screenAwake`·`standby`·`activityVisible`·`mode`·`pollIntervalMillis`(동적 현재 간격)·`activeUntil`(유예 창 종료 epoch ms)·`lightMode` + `torrent` 요약(`active`·`total`·`progress`·`downloadRateBps`·`uploadRateBps`·`error`) — 파일 이름·마그넷·트래커는 없음 |
+| `state` | — | 현재 URL·title·`<video>` 상태 + **좌표 메타데이터**(기본): `viewport`(CSS px, `width`/`height`)·`screen`(물리 px)·`dpr`·`scrollX`·`scrollY` + **기기 상태** `serviceRunning`·`screenAwake`·`dimScreen`·`blackOverlay`·`brightnessApplied`·`standby`·`activityVisible`·`mode`·`pollIntervalMillis`·`activeUntil`·`lightMode`·`commandAck`(마지막 명령 id·상태·타임스탬프)·`watchdog`(`phase`/`hungCount`/`recoveredCount`…)·`secretBackend` + `torrent` 요약 — 파일 이름·마그넷·트래커는 없음. 페이지 프로브가 10초 안에 안 오면 실패 대신 fallback(`webview:"HUNG"`, `timedOut:true`, WebView가 아는 url/title + 캐시 viewport)을 돌려줌 |
 | `screenshot` | — | WebView 영역 픽셀 캡처(`PixelCopy`, 안 되면 `Canvas` draw) → 최대 1080px → JPEG 품질 60 → base64 |
-| `sleep` | `standby?`(기본 `true`) | 화면 꺼짐 방지 OFF + 밝기 원복(`BRIGHTNESS_OVERRIDE_NONE`). `standby:true`면 저전력 대기(30초 폴링)로 내려가되 **서비스는 계속** |
-| `wake` | — | 화면 꺼짐 방지 ON + 활성(동적 0.75~7초) 폴링 복귀 |
+| `sleep` | `standby?`(기본 `true`) | OLED **`BLACK_OVERLAY`** ON(Activity 최상위 검정 뷰 — 화면을 끄지 않아 `visibilityState=visible` 유지) + `keepScreenOn` OFF + 밝기 최저(`0.004f`). `standby:true`면 저전력 대기(30초 폴링)로 내려가되 **서비스는 계속**. 탭/롱프레스나 `wake`로 즉시 해제 |
+| `wake` | — | `BLACK_OVERLAY` OFF + 화면 꺼짐 방지 ON + 활성(동적 0.75~7초) 폴링 복귀 |
 | `standby` | — | 화면 설정은 그대로, 저전력 대기(30초 폴링) |
 | `resume` | — | 화면 설정은 그대로, 활성(동적 0.75~7초 폴링) |
-| `batch` | `steps[]`(1~30개), `stopOnError?`(기본 `true`), `timeoutMs?`(최대 30,000ms로 클램프) | 여러 스텝을 폰 안에서 순차 실행. 스텝은 `{ "type": "open", "url": "https://…" }` 또는 `{ "type": "click", "args": { "selector": "#a" } }` 모양(평평한 인자·`args` 둘 다 허용). 스텝 종류: `open`·`wait`(`ms` 0~30,000)·`click`·`type`·`scroll`·`eval`·`state`·`screenshot`·`sleep`·`wake`·`standby`·`resume`·`light_mode`(중첩 `batch`·토렌트 제외). 결과 `data`는 **단일 JSON 배열** `[{ index, type, ok, durationMs, value, error }, …]`이고 `index`는 0부터 |
+| `oled` | `enabled?`(불리언, 기본 `true`) | `BLACK_OVERLAY`만 켜고/끔(폴링 모드·화면 꺼짐 방지 설정은 유지). 결과는 `state`와 같은 기기 상태 |
+| `batch` | `steps[]`(1~30개), `stopOnError?`(기본 `true`), `timeoutMs?`(최대 30,000ms로 클램프) | 여러 스텝을 폰 안에서 순차 실행. 스텝은 `{ "type": "open", "url": "https://…" }` 또는 `{ "type": "click", "args": { "selector": "#a" } }` 모양(평평한 인자·`args` 둘 다 허용). 스텝 종류: `open`·`wait`(`ms` 0~30,000)·`click`·`tap_selector`·`type`·`scroll`·`eval`·`state`·`screenshot`·`sleep`·`wake`·`standby`·`resume`·`oled`·`light_mode`(중첩 `batch`·토렌트 제외). 결과 `data`는 **단일 JSON 배열** `[{ index, type, ok, durationMs, value, error }, …]`이고 `index`는 0부터 |
 | `light_mode` | `enabled`(true/false) | 경량 모드 토글 — `blockNetworkImage`(이미지 로딩 차단)를 켜고 끄며 설정에 저장. 결과 `{ lightMode, blockNetworkImage }` |
 | `torrent_add` | `uri`(마그넷 또는 `https://….torrent`), `name?` | 마그넷 v1(hex 40/base32 32)·v2(`urn:btmh:1220`+64 hex) 또는 HTTPS `.torrent` URL(리다이렉트 최대 3회·https만·2MB 상한). 동시 3개·전체 10개·총 8GB·여유 1GB·Wi‑Fi 전용 기본 확인 후 추가. 결과 `{ id, duplicate, state, name?, queued }` |
 | `torrent_status` | `id?` | 요약(`active`·`paused`·`completed`·`error`·`total`·`progress`·`downloadRateBps`·`uploadRateBps`·`wifiOnly`·`wifiConnected`·`freeSpaceBytes`·`storageLimitBytes`·`storage`) + `tasks[]`(`id`·`name`(정제된 표시 이름)·`state`·`progress`·속도·바이트·`paused`·`error`). **마그넷 원본·트래커·passkey 없음**, `id`를 주면 `tasks[]`가 그 작업만 담음 |
@@ -55,8 +58,8 @@
 | `torrent_resume` | `id` | 재개(공간·Wi‑Fi·활성 수 재확인, 재시작 뒤에는 내부 fastresume으로 이어 받음). 결과 `{ id, state, ...요약 }` |
 | `torrent_remove` | `id`, `deleteFiles?`(기본 `false`) | 작업 제거 — 기본 파일 보존, `true`일 때만 canonical 경로 검증 후 작업 폴더 삭제. 결과 `{ id, removed, deletedFiles, ...요약 }` |
 
-명령·결과는 JSON입니다: `{ "id", "cmd", "args", "ok", "data", "error", "at" }`.
-명령은 **1회 실행**(id 재사용·재실행 방지), TTL 만료(명령 120초·결과 600초) 시 폐기합니다.
+명령·결과는 JSON입니다: `{ "id", "cmd", "args", "ok", "data", "error", "at" }`. `/next` 응답의 명령 객체에는 선택 `issuedAt`·`pickedUpAt`·`expiresAt`·`attempt`가 더해질 수 있고, 앱은 `POST /result`에 타임라인 4필드(`issuedAt`·`pickedUpAt`·`executedAt`·`reportedAt`)와 기기 상태(`process`·`poll`·`webview`·`screen`)를 실어 보냅니다(Worker v0.7.0 PR B 계약과 하위호환).
+명령은 **1회 실행**(id 재사용·재실행 방지, `commandId` ACK `QUEUED→RECEIVED→RUNNING→SUCCEEDED/FAILED/TIMEOUT/CANCELLED/EXPIRED`), `expiresAt`이 지난 명령은 실행하지 않고 `EXPIRED`로 보고, TTL 만료(명령 120초·결과 600초) 시 폐기합니다.
 대기 명령은 **최대 32건**이며, 가득 차면 `POST /cmd`가 `429 명령 큐가 가득 찼습니다`로 거부합니다(만료분은 자리에서 제외).
 토렌트 명령의 `uri`는 마그넷 4096자·URL 2048자 이하, 공백·제어문자 불가, URL은 `https://`만·userinfo 불가·경로가 `.torrent`로 끝나야 하고, 작업 `id`는 `^[a-f0-9]{12}$`, `deleteFiles`는 불리언만 받습니다.
 앱은 **동적 폴링**을 씁니다: 명령 실행 중 또는 마지막 명령 완료 뒤 30초 유예 창(`activeUntil`) 동안은 0.75초, 유휴에는 7초, 저전력 대기(`sleep`·`standby`)에는 30초입니다. 실패하면 3→6→12…최대 60초까지 물러섰다가 성공하면 원래 동적 규칙으로 돌아옵니다.
@@ -80,9 +83,9 @@
 `PARTIAL_WAKE_LOCK`과 `WifiLock`을 유지해 계속 받고, 완료·일시정지·제거로 활성 작업이 없어지면
 토렌트 락을 즉시 해제합니다. 다운로드까지 멈추려면 `torrent_pause`를 함께 보내세요.
 
-작업이 끝난 뒤 공기계가 스스로 잠들게 하려면 보수교육 마지막에 `sleep`을 보내면 됩니다. 화면 꺼짐 방지가
-꺼지므로 기기의 화면 자동 꺼짐 시간이 지나면 슬립으로 들어가고, 그 뒤에도 폴링은 살아 있어 `wake`로
-다시 깨울 수 있습니다.
+작업이 끝난 뒤 공기계가 스스로 잠들게 하려면 보수교육 마지막에 `sleep`을 보내면 됩니다. `sleep`은 화면을 끄는 대신
+**Activity 최상위 검정 뷰(`BLACK_OVERLAY`)로 화면을 덮어 즉시 어두워지고**(`visibilityState=visible` 유지 — 목록 로딩·시험 답안 POST가 계속 나갑니다),
+탭/롱프레스하거나 `wake`를 보내면 즉시 해제됩니다. 그 뒤에도 폴링은 살아 있어 `wake`로 다시 깨울 수 있습니다.
 
 Worker 엔드포인트와 배포 절차는 [worker/README.md](worker/README.md)에 정리되어 있습니다.
 
@@ -98,6 +101,7 @@ Worker 엔드포인트와 배포 절차는 [worker/README.md](worker/README.md)�
 5. **화면 캡처 범위** — MediaProjection 없이 WebView 영역만 캡처합니다. 설정에서 `screenshot` 명령을 막을 수 있고, 비밀번호 입력에 포커스가 있으면 자동으로 거부합니다. 캡처가 비어 있으면 보내지 않고 실패로 돌려줍니다.
 6. **매 빌드 전 RAM 누수 점검 필수** — `WebView.destroy()`·`stopSelf()` 경로 확인, 10회 열고 닫은 뒤 `adb shell dumpsys meminfo` 비교, debug 빌드 LeakCanary. 통과하지 못한 빌드는 APK로 전달하지 않습니다.
    - 서비스는 **Activity·Window 참조를 필드로 갖지 않습니다**(`applicationContext`만 사용, 화면 여부는 boolean). `PARTIAL_WAKE_LOCK`은 항상 **타임아웃을 걸어** 잡고, `onDestroy`·`cleanup`에서 `release()`합니다.
+   - v0.7.0: watchdog `HandlerThread`는 `cleanup`/`onDestroy`에서 `quitSafely`, 컨테이너 관찰자 람다·`commandAckTracker`(상한 200)·`ViewportCache` 값만 유지(Activity 뷰 참조 없음), `BLACK_OVERLAY` 뷰는 Activity 콘텐츠의 자식으로 Activity와 함께 소멸(`onDestroy`에서 참조 null), `MotionEvent`·`Bitmap`은 `finally`에서 해제합니다.
 
 ## 기술 스택
 

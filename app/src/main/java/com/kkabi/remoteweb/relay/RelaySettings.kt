@@ -47,11 +47,16 @@ object RelaySettings {
         return publish(context)
     }
 
-    /** 현재 설정을 앱 상태(화면·알림)에 반영한다. 토큰 원문은 넘기지 않는다. */
+    /**
+     * 현재 설정을 앱 상태(화면·알림)에 반영한다. 토큰 원문은 넘기지 않는다.
+     * v0.7.0 — 토큰 저장소 백엔드(`encrypted`/`memory`/`unknown`)만 함께 알린다. `memory`면 앱을 끄면
+     * 토큰이 사라지므로 화면·`state`에 경고를 띄운다(`secretBackend="memory"`).
+     */
     fun publish(context: Context): RelayConfig {
         val config = load(context)
+        val backend = runCatching { SecretStoreFactory.get(context).backend }.getOrDefault("unknown")
         RemoteWebState.store.update {
-            it.copy(relayUrl = config.relayUrl, relayConfigured = config.isConfigured)
+            it.copy(relayUrl = config.relayUrl, relayConfigured = config.isConfigured, secretBackend = backend)
         }
         return config
     }
