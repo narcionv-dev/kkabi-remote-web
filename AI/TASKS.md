@@ -187,6 +187,7 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 | 2026-12-18 | ⑦ 원격 토렌트 1단계 PR A — Worker 토렌트 명령 5종·큐 상한 32건, 앱 `TorrentEngine`/`TorrentPolicy`/`TorrentLimits`/`TorrentControl`·`state` 토렌트 요약·마스킹, `AI/DESIGN-torrent.md`(`feat/torrent-protocol-pr-a`, `ed0be16` 기준) — 앱 테스트 286개·Worker 48개·`lintDebug`·`assembleDebug` 통과, `.so` 0개·권한 7종 유지 | PR 검수 대기 |
 | 2026-12-18 | ⑧ 원격 토렌트 2단계 PR B — `libtorrent4j 2.1.0-38`(arm64+arm)·`LibtorrentEngine`·`TorrentManager`·`TorrentStore`·토렌트 WakeLock·`RemoteService` 통합·상세 줄/알림·Wi‑Fi 전용 체크박스·문서(`feat/torrent-engine-pr-b`, `main` `841ff76` 기준) — 앱 테스트 330개·`lintDebug` 오류 0·`assembleDebug` 35,177,601 bytes·`versionCode 6`/`0.5.0`·`.so` arm64 16KB 정렬·권한 7종 유지 | PR 검수 대기 |
 | 2026-12-20 | ⑨ 속도·KV 절약 — `batch`(스텝별 결과 배열·`stopOnError`·30초 타임아웃 클램프)·동적 폴링(유예 창 30초 0.75초/유휴 7초/대기 30초)·경량 모드(`blockNetworkImage`+캡차·이미지 실패 자동 해제 폴백)·Worker KV 최적화(결과 300초 캐시·해시 스킵) (`feat/speed-kv-batch-optimization`, `main` `29aa241` 기준) — 앱 테스트 367개·Worker 59개·`lintDebug` 오류 0·`assembleDebug` 35,210,865 bytes·`versionCode 7`/`0.6.0`·권한 7종 유지 | PR 검수 대기 |
+| 2026-12-22 | ⑩ v0.7.0 PR B (Worker) — `GET /status`(아이솔레이트 메모리 관측, KV 쓰기 0회, `volatile`/`observationSource`, `alive`/`health`/`lastPollAt`/`lastCommandAt`/`lastCommandFinishedAt`/`lastErrorAt`/`mode`/`queueLen`/기기 상태/`kvEstimate`)·`commandId`/`issuedAt`/`expiresAt`/`attempt`·결과 타임라인 보존·404 재조회 헤더·`batch` 1회 KV 테스트 (`feat/v0.7.0-pr-b-worker-status`) — Worker 테스트 78개·typecheck 통과 | PR 검수 대기(병합·배포 보류) |
 
 ## 4. 참고
 

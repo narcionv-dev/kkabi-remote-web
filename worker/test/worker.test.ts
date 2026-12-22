@@ -19,6 +19,8 @@ import {
   MAX_BATCH_STEPS,
   MAX_BATCH_TIMEOUT_MS,
   TORRENT_COMMANDS,
+  parseModeHint,
+  sanitizeDeviceStatus,
 } from "../src/commands.ts";
 import {
   DEFAULT_COMMAND_TTL_SECONDS,
@@ -26,6 +28,10 @@ import {
   QUEUE_KEY,
   RESULT_CACHE_TTL_SECONDS,
   contentHash,
+  healthFromAge,
+  inferRelayMode,
+  readRelayStatus,
+  recordPoll,
   resultKey,
   saveResult,
 } from "../src/store.ts";
@@ -49,6 +55,8 @@ interface Counts {
 class FakeKV {
   readonly entries = new Map<string, Entry>();
   readonly counts: Counts = { get: 0, put: 0, delete: 0, list: 0 };
+  /** v0.7.0 테스트 — 이 키들에 대한 put을 일부러 실패시킨다(KV 한도 초과 장애 재현). */
+  readonly failPutKeys = new Set<string>();
   private readonly store: string;
   private readonly clock: () => number;
 
@@ -77,6 +85,7 @@ class FakeKV {
 
   async put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void> {
     this.counts.put += 1;
+    if (this.failPutKeys.has(key)) throw new Error(`put failed for ${key}`);
     const ttl = options?.expirationTtl;
     this.entries.set(key, {
       value,
@@ -116,12 +125,16 @@ interface CallOptions {
   body?: unknown;
   rawBody?: string;
   path?: string;
+  headers?: Record<string, string>;
 }
 
 function call(env: Env, options: CallOptions = {}): Promise<Response> {
-  const { method = "GET", token = TOKEN, body, rawBody, path = "/" } = options;
+  const { method = "GET", token = TOKEN, body, rawBody, path = "/", headers: extra } = options;
   const headers = new Headers();
   if (token !== null) headers.set("authorization", `Bearer ${token}`);
+  if (extra) {
+    for (const [key, value] of Object.entries(extra)) headers.set(key, value);
+  }
   let payload: string | undefined;
   if (rawBody !== undefined) {
     payload = rawBody;
@@ -1059,4 +1072,483 @@ test("cmd → next → result → result/:id 왕복", async () => {
 
   assert.equal(cmdq.counts.list + results.counts.list, 0, "왕복 전체에서 list 0회");
   assert.equal((await call(env, { path: "/next" })).status, 204);
+});
+
+// ---- v0.7.0 PR B — /status(메모리 관측) · commandId/만료/타임라인 · kvEstimate · batch 1회 KV ----
+
+test("v0.7.0 /status는 Bearer 토큰이 필요하고 GET만 허용한다", async () => {
+  const { env } = makeEnv();
+  assert.equal((await call(env, { token: null, path: "/status" })).status, 401);
+  assert.equal((await call(env, { token: "wrong-token", path: "/status" })).status, 401);
+  const post = await call(env, { method: "POST", path: "/status" });
+  assert.equal(post.status, 405);
+  assert.equal(post.headers.get("allow"), "GET");
+});
+
+test("/status — 관측 전에는 OFFLINE·null·기기 상태 UNKNOWN이며 KV 쓰기 0회", async () => {
+  const { env, cmdq } = makeEnv();
+  cmdq.resetCounts();
+  const response = await call(env, { path: "/status" });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const body = await jsonOf<any>(response);
+  assert.equal(body.ok, true);
+  assert.equal(body.service, "kkabi-remote-web-relay");
+  assert.equal(body.volatile, true);
+  assert.equal(body.observationSource, "isolate_memory");
+  assert.equal(body.observed, false);
+  assert.equal(body.alive, false);
+  assert.equal(body.health, "OFFLINE");
+  assert.equal(body.lastPollAt, null);
+  assert.equal(body.lastCommandAt, null);
+  assert.equal(body.lastCommandFinishedAt, null);
+  assert.equal(body.lastErrorAt, null);
+  assert.equal(body.mode, null);
+  assert.equal(body.queueLen, 0);
+  assert.equal(body.process, "UNKNOWN");
+  assert.equal(body.poll, "UNKNOWN");
+  assert.equal(body.webview, "UNKNOWN");
+  assert.equal(body.screen, "UNKNOWN");
+  assert.equal(body.ageMs, null);
+  assert.equal(body.kvEstimate.put, 0);
+  assert.equal(body.kvEstimate.delete, 0);
+  assert.equal(body.kvEstimate.list, 0);
+  assert.equal(cmdq.counts.put, 0);
+  assert.equal(cmdq.counts.delete, 0);
+  assert.equal(cmdq.counts.list, 0);
+});
+
+test("/next 뒤 /status — ONLINE·alive·mode idle, 폴링은 KV에 아무것도 쓰지 않는다", async () => {
+  const { env, cmdq } = makeEnv();
+  cmdq.resetCounts();
+  assert.equal((await call(env, { path: "/next" })).status, 204);
+  assert.equal(cmdq.counts.put, 0, "관측은 메모리에만 — KV put 0회");
+  assert.deepEqual(cmdq.keys(), []);
+
+  const body = await jsonOf<any>(await call(env, { path: "/status" }));
+  assert.equal(body.observed, true);
+  assert.equal(body.alive, true);
+  assert.equal(body.health, "ONLINE");
+  assert.equal(body.mode, "idle");
+  assert.equal(body.queueLen, 0);
+  assert.ok(body.lastPollAt > 0);
+  assert.ok(body.ageMs >= 0 && body.ageMs < 10_000);
+  assert.equal(cmdq.counts.get, 1, "/next의 queue get 1회뿐(/status는 메모리 사용)");
+  assert.equal(cmdq.counts.put, 0);
+  assert.equal(cmdq.counts.delete, 0);
+  assert.equal(cmdq.counts.list, 0);
+});
+
+test("/status — queueLen·lastCommandAt·lastCommandFinishedAt·lastErrorAt를 기록한다", async () => {
+  const { env } = makeEnv();
+  await call(env, { path: "/next" }); // 첫 관측 idle
+  await call(env, { method: "POST", path: "/cmd", body: { id: "s1", cmd: "state" } });
+  await call(env, { method: "POST", path: "/cmd", body: { id: "s2", cmd: "state" } });
+  let status = await jsonOf<any>(await call(env, { path: "/status" }));
+  assert.equal(status.queueLen, 2);
+  assert.equal(status.mode, "idle");
+
+  const next = await jsonOf<{ command: { id: string; pickedUpAt: number } }>(await call(env, { path: "/next" }));
+  assert.equal(next.command.id, "s1");
+  assert.ok(next.command.pickedUpAt > 0, "Worker가 건넨 시각(pickedUpAt)이 응답에 붙는다");
+  status = await jsonOf<any>(await call(env, { path: "/status" }));
+  assert.equal(status.queueLen, 1);
+  assert.equal(status.mode, "active", "명령을 건넨 직후 active");
+  assert.equal(status.lastCommandAt, next.command.pickedUpAt);
+  assert.equal(status.lastCommandFinishedAt, null);
+  assert.equal(status.lastErrorAt, null);
+
+  await call(env, { method: "POST", path: "/result", body: { id: "s1", cmd: "state", ok: false, error: "boom" } });
+  status = await jsonOf<any>(await call(env, { path: "/status" }));
+  const firstFinished = status.lastCommandFinishedAt;
+  assert.ok(firstFinished > 0);
+  assert.equal(status.lastErrorAt, firstFinished, "실패 결과(ok:false)면 lastErrorAt도 함께 기록");
+
+  await call(env, { method: "POST", path: "/result", body: { id: "s2", cmd: "state", ok: true, data: {} } });
+  status = await jsonOf<any>(await call(env, { path: "/status" }));
+  assert.ok(status.lastCommandFinishedAt >= firstFinished);
+  assert.equal(status.lastErrorAt, firstFinished, "성공 결과는 lastErrorAt을 바꾸지 않는다");
+});
+
+test("health 경계 — <10초 ONLINE·10~30초 STALE·>30초 OFFLINE", () => {
+  assert.equal(healthFromAge(null), "OFFLINE");
+  assert.equal(healthFromAge(0), "ONLINE");
+  assert.equal(healthFromAge(9_999), "ONLINE");
+  assert.equal(healthFromAge(10_000), "STALE");
+  assert.equal(healthFromAge(30_000), "STALE");
+  assert.equal(healthFromAge(30_001), "OFFLINE");
+});
+
+test("inferRelayMode — 힌트 > 명령 수신 > 폴링 간격 순서, 같은 ms는 이전 모드 유지", () => {
+  assert.equal(inferRelayMode(null, 1000, false, null), "idle");
+  assert.equal(inferRelayMode(null, 1000, true, null), "active");
+  assert.equal(inferRelayMode(1000, 1750, false, null), "active", "750ms 간격");
+  assert.equal(inferRelayMode(1000, 8000, false, null), "idle", "7초 간격");
+  assert.equal(inferRelayMode(1000, 1000, false, null, "active"), "active", "같은 ms(poke)는 이전 모드 유지");
+  assert.equal(inferRelayMode(1000, 1750, false, "idle"), "idle", "힌트가 간격 추정보다 우선");
+  assert.equal(inferRelayMode(1000, 30_000, false, "active"), "active");
+  assert.equal(inferRelayMode(null, 1000, true, "idle"), "idle", "힌트가 명령 수신보다 우선");
+});
+
+test("recordPoll 가짜 시각 — health·mode 전이와 /status 산출을 검증한다", async () => {
+  const { env } = makeEnv();
+  const t0 = 1_800_000_000_000;
+  recordPoll(env, t0, {});
+  let status = await readRelayStatus(env, t0 + 5_000);
+  assert.equal(status.health, "ONLINE");
+  assert.equal(status.alive, true);
+  assert.equal(status.mode, "idle");
+  assert.equal(status.observed, true);
+
+  recordPoll(env, t0 + 5_000, {}); // 5초 간격 → 여전히 idle
+  recordPoll(env, t0 + 5_750, {}); // 750ms 간격 → active
+  status = await readRelayStatus(env, t0 + 6_000);
+  assert.equal(status.mode, "active");
+  assert.equal(status.health, "ONLINE");
+
+  status = await readRelayStatus(env, t0 + 16_000); // 마지막 폴링(5,750)에서 10,250ms → STALE
+  assert.equal(status.health, "STALE");
+  assert.equal(status.alive, true);
+
+  recordPoll(env, t0 + 23_750, { modeHint: "active" }); // 7초 간격이지만 힌트 active 우선
+  status = await readRelayStatus(env, t0 + 54_000); // 마지막 폴링에서 30,250ms → OFFLINE
+  assert.equal(status.mode, "active");
+  assert.equal(status.health, "OFFLINE");
+  assert.equal(status.alive, false);
+
+  recordPoll(env, t0 + 54_750, { modeHint: "idle" }); // 750ms 간격이지만 힌트 idle 우선
+  status = await readRelayStatus(env, t0 + 60_000);
+  assert.equal(status.mode, "idle");
+  assert.equal(status.health, "ONLINE");
+});
+
+test("v0.7.0 KV 쓰기 0 — 관측 상태는 메모리에만, /next·/status는 put·delete 0회", async () => {
+  const { env, cmdq } = makeEnv();
+  const t0 = 1_800_000_000_000;
+  cmdq.resetCounts();
+  recordPoll(env, t0, {});
+  // 1시간(3600초) 유휴 7초 폴링 + active 전이 + 30초 유예 창 + idle 복귀
+  for (let t = t0 + 7_000; t <= t0 + 3_600_000; t += 7_000) recordPoll(env, t, {});
+  const tActive = t0 + 3_607_000;
+  recordPoll(env, tActive, { returnedCommand: true });
+  for (let t = tActive + 750; t <= tActive + 30_000; t += 750) recordPoll(env, t, {});
+  recordPoll(env, tActive + 37_000, {});
+  assert.equal(cmdq.counts.get, 0, "recordPoll은 KV get 0");
+  assert.equal(cmdq.counts.put, 0, "1시간 폴링+모드 전이에도 KV put 0회");
+  assert.equal(cmdq.counts.delete, 0);
+  assert.equal(cmdq.counts.list, 0);
+  assert.deepEqual(cmdq.keys(), [], "status 같은 관측 키를 KV에 만들지 않는다");
+
+  // HTTP 경로: /next + /status — queue get 1회뿐, put/delete 0
+  const fresh = makeEnv();
+  fresh.cmdq.resetCounts();
+  assert.equal((await call(fresh.env, { path: "/next" })).status, 204);
+  const status = await jsonOf<any>(await call(fresh.env, { path: "/status" }));
+  assert.equal(status.volatile, true);
+  assert.equal(status.observationSource, "isolate_memory");
+  assert.equal(fresh.cmdq.counts.get, 1, "queue get 1회뿐(/status는 메모리 사용)");
+  assert.equal(fresh.cmdq.counts.put, 0);
+  assert.equal(fresh.cmdq.counts.delete, 0);
+  assert.equal(fresh.cmdq.counts.list, 0);
+  assert.deepEqual(fresh.cmdq.keys(), []);
+});
+
+test("기기 상태 선택 필드 — /next 쿼리·헤더·/result 본문에서 받아 /status로 그대로 돌려준다", async () => {
+  const { env } = makeEnv();
+  await call(env, { path: "/next?process=RUNNING&poll=ACTIVE&webview=READY&screen=VISIBLE" });
+  let status = await jsonOf<any>(await call(env, { path: "/status" }));
+  assert.equal(status.process, "RUNNING");
+  assert.equal(status.poll, "ACTIVE");
+  assert.equal(status.webview, "READY");
+  assert.equal(status.screen, "VISIBLE");
+
+  // 헤더(X-Relay-*)로도 받고, 모르는 값은 무시해 기존 값을 유지한다.
+  await call(env, {
+    path: "/next",
+    headers: {
+      "x-relay-webview": "HUNG",
+      "x-relay-screen": "black_overlay",
+      "x-relay-process": "bogus",
+    },
+  });
+  status = await jsonOf<any>(await call(env, { path: "/status" }));
+  assert.equal(status.webview, "HUNG");
+  assert.equal(status.screen, "BLACK_OVERLAY");
+  assert.equal(status.process, "RUNNING", "모르는 값은 무시");
+  assert.equal(status.poll, "ACTIVE");
+
+  // /result 본문 최상위 필드
+  await call(env, {
+    method: "POST",
+    path: "/result",
+    body: { id: "d1", cmd: "state", ok: true, data: {}, process: "STOPPED", screen: "OFF", webview: "LOADING" },
+  });
+  status = await jsonOf<any>(await call(env, { path: "/status" }));
+  assert.equal(status.process, "STOPPED");
+  assert.equal(status.screen, "OFF");
+  assert.equal(status.webview, "LOADING");
+  assert.equal(status.poll, "ACTIVE", "보내지 않은 필드는 유지");
+});
+
+test("sanitizeDeviceStatus·parseModeHint — 정해진 열거형만 받는다", () => {
+  assert.deepEqual(sanitizeDeviceStatus({ process: "running", screen: "black-overlay", webview: "nope", poll: 3 }), {
+    process: "RUNNING",
+    screen: "BLACK_OVERLAY",
+  });
+  assert.deepEqual(sanitizeDeviceStatus("not an object"), {});
+  assert.deepEqual(sanitizeDeviceStatus([]), {});
+  assert.equal(parseModeHint("active"), "active");
+  assert.equal(parseModeHint(" ACTIVE "), "active");
+  assert.equal(parseModeHint("idle"), "idle");
+  assert.equal(parseModeHint("standby"), "idle");
+  assert.equal(parseModeHint("running"), null);
+  assert.equal(parseModeHint(null), null);
+});
+
+test("/next의 mode 힌트가 폴링 간격 추정보다 우선한다", async () => {
+  const { env } = makeEnv();
+  await call(env, { path: "/next" });
+  await call(env, { path: "/next?mode=active" });
+  let status = await jsonOf<any>(await call(env, { path: "/status" }));
+  assert.equal(status.mode, "active");
+  await call(env, { path: "/next?mode=standby" });
+  status = await jsonOf<any>(await call(env, { path: "/status" }));
+  assert.equal(status.mode, "idle", "standby 힌트는 idle로 본다");
+});
+
+test("/status — 메모리가 빈 아이솔레이트에서도 읽기 전용으로 queueLen만 세고 put·delete는 0회", async () => {
+  const { env, cmdq } = makeEnv();
+  const now = Date.now();
+  await cmdq.put(
+    QUEUE_KEY,
+    JSON.stringify([
+      { id: "q1", cmd: "state", args: {}, at: now - 1_000 },
+      { id: "q2", cmd: "state", args: {}, at: now - 1_000, expiresAt: now - 1 }, // 만료 → 세지 않음
+    ]),
+    { expirationTtl: 120 },
+  );
+  cmdq.resetCounts();
+  const body = await jsonOf<any>(await call(env, { path: "/status" }));
+  assert.equal(body.observed, false);
+  assert.equal(body.source, undefined, "KV 상태 레코드 폴백은 없다(관측은 메모리 전용)");
+  assert.equal(body.queueLen, 1, "만료된 q2는 제외");
+  assert.equal(body.health, "OFFLINE");
+  assert.equal(body.alive, false);
+  assert.equal(cmdq.counts.get, 1, "queue read-only get 1회");
+  assert.equal(cmdq.counts.put, 0);
+  assert.equal(cmdq.counts.delete, 0, "/status는 읽기 전용");
+  assert.equal(cmdq.counts.list, 0);
+  // 두 번째 호출은 메모리에 기억한 queueLen을 쓴다 → 추가 KV get 0
+  await call(env, { path: "/status" });
+  assert.equal(cmdq.counts.get, 1);
+});
+
+test("kvEstimate — 이 런타임의 KV 호출 수를 메모리에서 세고 KV에는 저장하지 않는다", async () => {
+  const { env, cmdq } = makeEnv();
+  let status = await jsonOf<any>(await call(env, { path: "/status" }));
+  const base = status.kvEstimate;
+  assert.ok(base.get >= 1);
+  assert.equal(base.put, 0);
+
+  await call(env, { method: "POST", path: "/cmd", body: { id: "k1", cmd: "state" } }); // queue get 1 + put 1
+  await call(env, { path: "/next" }); // queue get 1 + delete 1 (첫 관측 → active 기준선, KV 쓰기 없음)
+  await call(env, { method: "POST", path: "/result", body: { id: "k1", cmd: "state", ok: true, data: {} } }); // results put 1
+  await call(env, { path: "/result/k1" }); // 메모리 캐시 hit → get 0
+  status = await jsonOf<any>(await call(env, { path: "/status" })); // 메모리 사용 → KV 0
+  assert.equal(status.kvEstimate.get - base.get, 2);
+  assert.equal(status.kvEstimate.put - base.put, 2);
+  assert.equal(status.kvEstimate.delete - base.delete, 1);
+  assert.equal(status.kvEstimate.list, 0);
+  assert.ok(status.kvEstimate.since > 0);
+  for (const entry of [...cmdq.entries.values()]) {
+    assert.ok(!entry.value.includes("kvEstimate"), "kvEstimate는 KV에 저장하지 않는다");
+  }
+});
+
+test("없는 결과 404에는 재조회 안내(Retry-After·hint)가 붙고, 조회 응답에 x-result-source 헤더가 있다", async () => {
+  const { env, results } = makeEnv();
+  const missing = await call(env, { path: "/result/nope2" });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.headers.get("retry-after"), "1");
+  const missingBody = await jsonOf<any>(missing);
+  assert.equal(missingBody.ok, false);
+  assert.equal(missingBody.error, "not_found");
+  assert.match(missingBody.hint, /다시 조회/);
+
+  await call(env, { method: "POST", path: "/result", body: { id: "src1", cmd: "state", ok: true, data: {} } });
+  const mem = await call(env, { path: "/result/src1" });
+  assert.equal(mem.headers.get("x-result-source"), "memory");
+
+  // 다른 아이솔레이트가 쓴 것처럼 KV에만 있고 메모리 캐시에는 없는 결과
+  await results.put(
+    resultKey("src2"),
+    JSON.stringify({ id: "src2", cmd: "state", ok: true, data: {}, error: null, at: 1 }),
+    { expirationTtl: 600 },
+  );
+  const kvFirst = await call(env, { path: "/result/src2" });
+  assert.equal(kvFirst.headers.get("x-result-source"), "kv");
+  const memSecond = await call(env, { path: "/result/src2" });
+  assert.equal(memSecond.headers.get("x-result-source"), "memory");
+});
+
+test("v0.7.0 — commandId 별칭·issuedAt·expiresAt·attempt를 받고 pickedUpAt을 응답에 붙인다", async () => {
+  const { env, cmdq } = makeEnv();
+  const issuedAt = Date.now() - 500;
+  const expiresAt = Date.now() + 60_000;
+  const res = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: { commandId: "cid-1", cmd: "state", issuedAt, expiresAt, attempt: 2 },
+  });
+  assert.equal(res.status, 202);
+  const body = await jsonOf<{ id: string }>(res);
+  assert.equal(body.id, "cid-1");
+  const at = (queueOf(cmdq) as any[])[0].at;
+  assert.deepEqual((queueOf(cmdq) as any[])[0], {
+    id: "cid-1",
+    cmd: "state",
+    args: {},
+    at,
+    issuedAt,
+    expiresAt,
+    attempt: 2,
+  });
+
+  const next = await jsonOf<any>(await call(env, { path: "/next" }));
+  assert.equal(next.command.id, "cid-1");
+  assert.equal(next.command.issuedAt, issuedAt);
+  assert.equal(next.command.expiresAt, expiresAt);
+  assert.equal(next.command.attempt, 2);
+  assert.ok(next.command.pickedUpAt > 0, "기존 필드(id·cmd·args·at)에 pickedUpAt이 선택적으로 더해진다");
+});
+
+test("v0.7.0 — 잘못된 issuedAt·expiresAt·attempt·commandId는 400, 만료된 명령은 EXPIRED로 건너뛴다", async () => {
+  const { env, cmdq } = makeEnv();
+  const now = Date.now();
+  const badBodies: Record<string, unknown>[] = [
+    { cmd: "state", expiresAt: now - 1 },
+    { cmd: "state", expiresAt: "soon" },
+    { cmd: "state", issuedAt: -1 },
+    { cmd: "state", issuedAt: "now" },
+    { cmd: "state", attempt: 0 },
+    { cmd: "state", attempt: 1.5 },
+    { cmd: "state", attempt: "2" },
+    { cmd: "state", attempt: 101 },
+    { cmd: "state", attempt: null },
+    { commandId: "bad id!", cmd: "state" },
+  ];
+  for (const body of badBodies) {
+    const response = await call(env, { method: "POST", path: "/cmd", body });
+    assert.equal(response.status, 400, `${JSON.stringify(body)}는 400이어야 한다`);
+  }
+  assert.equal(cmdq.entries.size, 0);
+
+  // KV에 직접 쌓인 항목 중 expiresAt이 지난 것만 건너뛰고(EXPIRED), 남은 항목은 이어서 준다.
+  await cmdq.put(
+    QUEUE_KEY,
+    JSON.stringify([
+      { id: "gone", cmd: "state", args: {}, at: now, expiresAt: now - 1 },
+      { id: "live", cmd: "state", args: {}, at: now, attempt: 3, issuedAt: now - 10 },
+    ]),
+    { expirationTtl: 120 },
+  );
+  const first = await jsonOf<any>(await call(env, { path: "/next" }));
+  assert.equal(first.command.id, "live");
+  assert.equal(first.command.attempt, 3);
+  assert.equal(first.command.issuedAt, now - 10);
+  assert.equal(cmdq.entries.has(QUEUE_KEY), false, "만료 항목은 함께 정리된다");
+});
+
+test("v0.7.0 — 결과의 issuedAt·pickedUpAt·executedAt·reportedAt 선택 타임스탬프를 보존해 돌려준다", async () => {
+  const { env } = makeEnv();
+  const posted = await call(env, {
+    method: "POST",
+    path: "/result",
+    body: {
+      id: "ts1",
+      cmd: "batch",
+      ok: true,
+      data: [],
+      issuedAt: 100,
+      pickedUpAt: 200,
+      executedAt: 300,
+      reportedAt: 400,
+    },
+  });
+  assert.equal(posted.status, 201);
+  const read = await jsonOf<any>(await call(env, { path: "/result/ts1" }));
+  assert.equal(read.issuedAt, 100);
+  assert.equal(read.pickedUpAt, 200);
+  assert.equal(read.executedAt, 300);
+  assert.equal(read.reportedAt, 400);
+  assert.ok(read.at > 0, "서버 수신 시각 at은 그대로");
+
+  const bad = await call(env, {
+    method: "POST",
+    path: "/result",
+    body: { id: "ts2", ok: true, executedAt: "yesterday" },
+  });
+  assert.equal(bad.status, 400);
+});
+
+test("v0.7.0 — batch는 명령 1건·결과 1건으로 저장되고 결과 KV put은 1회뿐이다", async () => {
+  const { env, cmdq, results } = makeEnv();
+  const steps = [
+    { type: "open", url: "https://main.optic.or.kr/edu/" },
+    { type: "wait", ms: 500 },
+    { type: "click", args: { x: 540, y: 830 } },
+    { type: "eval", args: { js: "document.title" } },
+  ];
+  cmdq.resetCounts();
+  const queued = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: { id: "batch-1", cmd: "batch", args: { steps } },
+  });
+  assert.equal(queued.status, 202);
+  assert.equal(cmdq.counts.put, 1, "batch 명령은 큐 put 1회");
+  assert.equal(cmdq.counts.get, 1);
+
+  const next = await jsonOf<any>(await call(env, { path: "/next" }));
+  assert.equal(next.command.id, "batch-1");
+  assert.equal(next.command.args.steps.length, 4);
+  assert.equal(cmdq.counts.delete, 1, "큐에서 꺼낼 때 delete 1회");
+  assert.equal(cmdq.counts.put, 1, "꺼내기에서 추가 put 없음(관측 상태도 KV 쓰기 없음)");
+
+  const stepResults = steps.map((step, index) => ({
+    index,
+    type: step.type,
+    ok: true,
+    durationMs: 100 + index,
+    value: index === 3 ? "보수교육" : null,
+    error: null,
+  }));
+  results.resetCounts();
+  const saved = await call(env, {
+    method: "POST",
+    path: "/result",
+    body: { id: "batch-1", cmd: "batch", ok: true, data: stepResults },
+  });
+  assert.equal(saved.status, 201);
+  assert.equal(results.counts.put, 1, "batch 결과 전체가 1회 put으로 합산 저장");
+
+  // 같은 결과를 다시 보내도(서버 시각만 다름) 해시 비교로 put 0회 — 재전송 안전
+  const resent = await call(env, {
+    method: "POST",
+    path: "/result",
+    body: { id: "batch-1", cmd: "batch", ok: true, data: stepResults },
+  });
+  assert.equal(resent.status, 201);
+  assert.equal(results.counts.put, 1, "중복 전송은 KV put 0회");
+
+  results.resetCounts();
+  const first = await jsonOf<any>(await call(env, { path: "/result/batch-1" }));
+  assert.equal(first.data.length, 4);
+  assert.equal(first.data[3].value, "보수교육");
+  const second = await jsonOf<any>(await call(env, { path: "/result/batch-1" }));
+  assert.equal(second.data.length, 4);
+  assert.equal(results.counts.get, 0, "저장 직후 조회는 메모리 캐시 → KV get 0회");
+
+  const status = await jsonOf<any>(await call(env, { path: "/status" }));
+  assert.equal(status.queueLen, 0);
 });

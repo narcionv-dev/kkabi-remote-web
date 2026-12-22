@@ -19,7 +19,19 @@
  * 엄격한 1회 실행이 필요해지면 Durable Object로 옮기면 되고, API 계약은 그대로 둘 수 있습니다.
  */
 
-import { isCommandName, type RelayCommand, type RelayResult } from "./commands.ts";
+import {
+  UNKNOWN_DEVICE_STATUS,
+  isCommandName,
+  sanitizeDeviceStatus,
+  type DeviceStatus,
+  type RelayCommand,
+  type RelayMode,
+  type RelayPoll,
+  type RelayProcess,
+  type RelayResult,
+  type RelayScreen,
+  type RelayWebview,
+} from "./commands.ts";
 
 export interface Env {
   CMDQ: KVNamespace;
@@ -73,12 +85,257 @@ export function resultKey(id: string): string {
   return `${RESULT_PREFIX}${id}`;
 }
 
+// ---- KV 호출 계량(v0.7.0 — 메모리 기반 추정치, KV에는 쓰지 않음) ------------
+//
+// Worker 런타임(아이솔레이트)이 시작된 뒤 이 프로세스가 실제로 시도한 KV 호출 수를
+// 메모리에서만 센다. /status의 `kvEstimate`로 내보내며 일일 총량(여러 아이솔레이트 합산)은
+// 아니다. 카운터를 KV에 저장하지 않으므로 이 지표 자체가 한도를 쓰지 않는다.
+
+async function kvGet(env: Env, ns: "CMDQ" | "RESULTS", key: string): Promise<string | null> {
+  runtimeFor(env).kv.get += 1;
+  return env[ns].get(key);
+}
+
+async function kvPut(
+  env: Env,
+  ns: "CMDQ" | "RESULTS",
+  key: string,
+  value: string,
+  options?: { expirationTtl?: number },
+): Promise<void> {
+  runtimeFor(env).kv.put += 1;
+  await env[ns].put(key, value, options);
+}
+
+async function kvDelete(env: Env, ns: "CMDQ" | "RESULTS", key: string): Promise<void> {
+  runtimeFor(env).kv.delete += 1;
+  await env[ns].delete(key);
+}
+
+// ---- 런타임 상태(/status) — 아이솔레이트 메모리 전용, KV 쓰기 0회 --------------
+//
+// ## 왜 KV에 안 쓰는가
+// `/next`는 유휴 7초 폴링이면 하루 12,343회다. `lastPollAt`·`queueLen`·heartbeat·ACK 같은
+// 관측 상태를 KV에 쓰면 무료 put 한도(1,000/일)를 몇 분 만에 태우고, 60초 스로틀만 해도
+// 86,400/60 = 1,440 put/일로 한도를 넘는다. 그래서 `/status`가 보여 주는 관측 상태는
+// **모두 이 아이솔레이트의 메모리(WeakMap)에만** 두고 KV에는 절대 쓰지 않는다(list도 0회).
+//
+// ## 관측 한계(정직하게 표시)
+// 아이솔레이트가 재시작·교체되면 메모리는 비어 `lastPollAt = null`(OFFLINE)로 보인다.
+// 실제로는 다른 아이솔레이트가 폴링 중일 수 있으므로 응답에 `volatile: true`,
+// `observationSource: "isolate_memory"`, `observed`를 함께 돌려준다.
+// `/status`는 "Worker가 마지막으로 관측한 상태"이고 WebView를 조회하지 않으며,
+// 살아 있다는 절대 보장이 아니다. 정확한 화면·WebView 상태는 `state` 명령으로 본다.
+//
+// ## KV 읽기
+// - `/next` 폴링은 기존처럼 `queue` 키 get 1회뿐 — 상태 때문에 추가 get 없음.
+// - `/status`는 메모리에 큐 길이까지 있으면 KV get 0회. 메모리가 빈 아이솔레이트이거나
+//   아직 큐를 한 번도 안 봤을 때만 `queue` 키를 읽기 전용으로 1회(get) 조회한다(쓰기·삭제 없음).
+
+export const ACTIVE_POLL_GAP_MS = 2_500;
+/** 이보다 짧은 간격(같은 ms에 연달아 온 폴링·`poke()` 직후)은 모드 판단을 바꾸지 않는다. */
+export const MIN_ACTIVE_POLL_GAP_MS = 200;
+/** 마지막 폴링이 이보다 최근이면 ONLINE. */
+export const STATUS_ONLINE_MS = 10_000;
+/** 마지막 폴링이 이보다 오래되면 OFFLINE(10~30초는 STALE). */
+export const STATUS_STALE_MS = 30_000;
+
+export type HealthState = "ONLINE" | "STALE" | "OFFLINE";
+export const OBSERVATION_SOURCE = "isolate_memory" as const;
+
+export interface KvCounters {
+  get: number;
+  put: number;
+  delete: number;
+  list: number;
+  since: number;
+}
+
+export interface RelayRuntime {
+  firstPollAt: number | null;
+  lastPollAt: number | null;
+  mode: RelayMode | null;
+  lastCommandAt: number | null;
+  lastCommandFinishedAt: number | null;
+  lastErrorAt: number | null;
+  device: DeviceStatus;
+  queueLen: number | null;
+  kv: KvCounters;
+}
+
+/** KV 네임스페이스 바인딩별 런타임 상태(테스트의 새 env와 섞이지 않게 WeakMap). */
+const runtimes = new WeakMap<object, RelayRuntime>();
+
+export function runtimeFor(env: Env): RelayRuntime {
+  const key = env.CMDQ as unknown as object;
+  let runtime = runtimes.get(key);
+  if (!runtime) {
+    runtime = {
+      firstPollAt: null,
+      lastPollAt: null,
+      mode: null,
+      lastCommandAt: null,
+      lastCommandFinishedAt: null,
+      lastErrorAt: null,
+      device: { ...UNKNOWN_DEVICE_STATUS },
+      queueLen: null,
+      kv: { get: 0, put: 0, delete: 0, list: 0, since: Date.now() },
+    };
+    runtimes.set(key, runtime);
+  }
+  return runtime;
+}
+
+/** 마지막 폴링 경과 시간으로 관측 상태를 정한다(<10초 ONLINE · 10~30초 STALE · >30초 OFFLINE). */
+export function healthFromAge(ageMs: number | null): HealthState {
+  if (ageMs === null || !Number.isFinite(ageMs)) return "OFFLINE";
+  if (ageMs < STATUS_ONLINE_MS) return "ONLINE";
+  if (ageMs <= STATUS_STALE_MS) return "STALE";
+  return "OFFLINE";
+}
+
+/**
+ * `/next` 관측으로 모드를 정한다.
+ * 앱 힌트(active/idle) > 방금 명령을 받았으면 active > 폴링 간격(0.2~2.5초)이면 active > 그 밖은 idle.
+ */
+export function inferRelayMode(
+  previousLastPollAt: number | null,
+  now: number,
+  returnedCommand: boolean,
+  hint: RelayMode | null,
+  previousMode: RelayMode | null = null,
+): RelayMode {
+  if (hint !== null) return hint;
+  if (returnedCommand) return "active";
+  if (previousLastPollAt !== null) {
+    const gap = now - previousLastPollAt;
+    if (gap >= MIN_ACTIVE_POLL_GAP_MS && gap <= ACTIVE_POLL_GAP_MS) return "active";
+    // 같은 ms에 연달아 온 폴링(poke 등)은 모드를 바꾸지 않는다.
+    if (gap >= 0 && gap < MIN_ACTIVE_POLL_GAP_MS && previousMode !== null) return previousMode;
+  }
+  return "idle";
+}
+
+export interface PollRecordOptions {
+  returnedCommand?: boolean;
+  modeHint?: RelayMode | null;
+  device?: Partial<DeviceStatus>;
+}
+
+/**
+ * `/next` 폴링 1회를 메모리 런타임에 기록한다. KV 읽기·쓰기 0회.
+ * (상태를 KV에 저장하지 않는다 — 무료 put 한도 보호.)
+ */
+export function recordPoll(env: Env, now: number, options: PollRecordOptions = {}): void {
+  const runtime = runtimeFor(env);
+  if (runtime.lastPollAt === null) runtime.firstPollAt = now;
+  if (options.device) Object.assign(runtime.device, options.device);
+
+  const mode = inferRelayMode(
+    runtime.lastPollAt,
+    now,
+    options.returnedCommand === true,
+    options.modeHint ?? null,
+    runtime.mode,
+  );
+  runtime.lastPollAt = now;
+  runtime.mode = mode;
+  if (options.returnedCommand === true) runtime.lastCommandAt = now;
+}
+
+export interface ResultRecordOptions {
+  ok: boolean;
+  device?: Partial<DeviceStatus>;
+}
+
+/** `/result` 수신을 메모리 런타임에 기록한다(KV 쓰기 0회). */
+export function recordResult(env: Env, now: number, options: ResultRecordOptions): void {
+  const runtime = runtimeFor(env);
+  runtime.lastCommandFinishedAt = now;
+  if (!options.ok) runtime.lastErrorAt = now;
+  if (options.device) Object.assign(runtime.device, options.device);
+}
+
+export interface RelayStatusResponse {
+  ok: true;
+  service: "kkabi-remote-web-relay";
+  time: number;
+  /** 이 응답이 아이솔레이트 메모리 관측이라 휘발성임을 명시. */
+  volatile: true;
+  observationSource: typeof OBSERVATION_SOURCE;
+  /** 이 아이솔레이트가 폴링·명령·결과를 한 번이라도 관측했는가. */
+  observed: boolean;
+  alive: boolean;
+  health: HealthState;
+  lastPollAt: number | null;
+  lastCommandAt: number | null;
+  lastCommandFinishedAt: number | null;
+  lastErrorAt: number | null;
+  mode: RelayMode | null;
+  queueLen: number;
+  process: RelayProcess;
+  poll: RelayPoll;
+  webview: RelayWebview;
+  screen: RelayScreen;
+  ageMs: number | null;
+  kvEstimate: KvCounters;
+}
+
+/**
+ * `GET /status` 응답을 만든다 — "Worker가 마지막으로 관측한 상태"이며 WebView를 조회하지 않는다.
+ * 관측 상태는 아이솔레이트 메모리에서만 읽고 KV에 쓰지 않는다.
+ */
+export async function readRelayStatus(env: Env, now: number = Date.now()): Promise<RelayStatusResponse> {
+  const runtime = runtimeFor(env);
+  const observed =
+    runtime.lastPollAt !== null ||
+    runtime.mode !== null ||
+    runtime.lastCommandAt !== null ||
+    runtime.lastCommandFinishedAt !== null;
+
+  let queueLen: number;
+  if (runtime.queueLen !== null) {
+    queueLen = runtime.queueLen;
+  } else {
+    try {
+      // 메모리가 빈 아이솔레이트에서만 — 읽기 전용 1회(get). 쓰기·삭제 없음.
+      queueLen = await queueLength(env, now);
+    } catch {
+      queueLen = 0;
+    }
+  }
+
+  const ageMs = runtime.lastPollAt !== null ? Math.max(0, now - runtime.lastPollAt) : null;
+  const health = healthFromAge(ageMs);
+  return {
+    ok: true,
+    service: "kkabi-remote-web-relay",
+    time: now,
+    volatile: true,
+    observationSource: OBSERVATION_SOURCE,
+    observed,
+    alive: health !== "OFFLINE",
+    health,
+    lastPollAt: runtime.lastPollAt,
+    lastCommandAt: runtime.lastCommandAt,
+    lastCommandFinishedAt: runtime.lastCommandFinishedAt,
+    lastErrorAt: runtime.lastErrorAt,
+    mode: runtime.mode,
+    queueLen,
+    process: runtime.device.process,
+    poll: runtime.device.poll,
+    webview: runtime.device.webview,
+    screen: runtime.device.screen,
+    ageMs,
+    kvEstimate: { ...runtime.kv },
+  };
+}
+
 type QueueLoad =
   | { state: "empty" }
   | { state: "broken" }
   | { state: "ok"; items: RelayCommand[]; raw: string };
 
-/** 짧은 문자열 해시(FNV-1a, 결정적). 같은 내용이면 KV put을 건너뛰는 비교에만 쓴다. */
 export function contentHash(text: string): string {
   let hash = 0x811c9dc5;
   for (let i = 0; i < text.length; i += 1) {
@@ -101,6 +358,11 @@ export function resultContentHash(result: RelayResult): string {
       ok: result.ok,
       data: result.data ?? null,
       error: result.error ?? null,
+      // v0.7.0 선택 타임스탬프도 내용의 일부 — 없으면 JSON.stringify가 생략한다.
+      issuedAt: result.issuedAt,
+      pickedUpAt: result.pickedUpAt,
+      executedAt: result.executedAt,
+      reportedAt: result.reportedAt,
     }),
   );
 }
@@ -123,12 +385,21 @@ function normalizeCommand(value: unknown): RelayCommand | null {
     cmd: candidate.cmd,
     args,
     at: typeof candidate.at === "number" && Number.isFinite(candidate.at) ? candidate.at : 0,
+    ...(typeof candidate.issuedAt === "number" && Number.isFinite(candidate.issuedAt) && candidate.issuedAt >= 0
+      ? { issuedAt: candidate.issuedAt }
+      : {}),
+    ...(typeof candidate.expiresAt === "number" && Number.isFinite(candidate.expiresAt)
+      ? { expiresAt: candidate.expiresAt }
+      : {}),
+    ...(typeof candidate.attempt === "number" && Number.isInteger(candidate.attempt) && candidate.attempt >= 1 && candidate.attempt <= 100
+      ? { attempt: candidate.attempt }
+      : {}),
   };
 }
 
 /** `queue` 키를 읽어 유효한 모양의 항목만 남긴다. */
 async function loadQueue(env: Env): Promise<QueueLoad> {
-  const raw = await env.CMDQ.get(QUEUE_KEY);
+  const raw = await kvGet(env, "CMDQ", QUEUE_KEY);
   if (raw === null) return { state: "empty" };
 
   let parsed: unknown;
@@ -147,8 +418,14 @@ async function loadQueue(env: Env): Promise<QueueLoad> {
   return { state: "ok", items, raw };
 }
 
+/**
+ * 명령이 만료됐는지 본다.
+ * - 명령 TTL(`at` + `COMMAND_TTL_SECONDS`)을 지났거나
+ * - 선택 `expiresAt`(v0.7.0)이 있고 그 시각(<=now)이 지났으면 만료.
+ */
 function isExpired(command: RelayCommand, ttl: number, now: number): boolean {
-  return command.at + ttl * 1000 < now;
+  if (command.at + ttl * 1000 < now) return true;
+  return typeof command.expiresAt === "number" && command.expiresAt <= now;
 }
 
 function byAge(a: RelayCommand, b: RelayCommand): number {
@@ -168,14 +445,19 @@ export type EnqueueResult = { ok: true } | { ok: false; reason: "queue_full" };
 export async function enqueueCommand(env: Env, command: RelayCommand): Promise<EnqueueResult> {
   const ttl = commandTtlSeconds(env);
   const now = Date.now();
+  const runtime = runtimeFor(env);
 
   const loaded = await loadQueue(env);
   const items = loaded.state === "ok" ? loaded.items.filter((item) => !isExpired(item, ttl, now)) : [];
-  if (items.length >= MAX_QUEUE_LENGTH) return { ok: false, reason: "queue_full" };
+  if (items.length >= MAX_QUEUE_LENGTH) {
+    runtime.queueLen = items.length;
+    return { ok: false, reason: "queue_full" };
+  }
   items.push(command);
   items.sort(byAge);
 
   await writeQueueIfChanged(env, items, loaded.state === "ok" ? loaded.raw : null);
+  runtime.queueLen = items.length;
   return { ok: true };
 }
 
@@ -187,22 +469,28 @@ async function writeQueueIfChanged(env: Env, items: RelayCommand[], previousRaw:
   const body = JSON.stringify(items);
   // 원문을 그대로 비교한다 — 32비트 해시 충돌이면 바뀐 큐를 안 쓰게 돼 같은 명령이 재배달될 수 있다.
   if (previousRaw !== null && body === previousRaw) return;
-  await env.CMDQ.put(QUEUE_KEY, body, { expirationTtl: kvTtlSeconds(env) });
+  await kvPut(env, "CMDQ", QUEUE_KEY, body, { expirationTtl: kvTtlSeconds(env) });
 }
 
 /**
  * 대기 중인 명령 1건을 꺼낸다. 없으면 null.
  * - 큐가 비었으면: `get` 1회로 끝난다(쓰기·삭제 0회).
  * - 만료·깨진 항목이 섞여 있으면: 걸러내고 남은 배열을 다시 쓴다(남은 게 없으면 키를 지운다).
+ *   v0.7.0부터는 항목의 `expiresAt`(있으면)도 만료 판단에 함께 쓴다.
  */
 export async function takeNextCommand(env: Env): Promise<RelayCommand | null> {
   const ttl = commandTtlSeconds(env);
   const now = Date.now();
+  const runtime = runtimeFor(env);
 
   const loaded = await loadQueue(env);
-  if (loaded.state === "empty") return null;
+  if (loaded.state === "empty") {
+    runtime.queueLen = 0;
+    return null;
+  }
   if (loaded.state === "broken") {
-    await env.CMDQ.delete(QUEUE_KEY);
+    await kvDelete(env, "CMDQ", QUEUE_KEY);
+    runtime.queueLen = 0;
     return null;
   }
 
@@ -211,17 +499,34 @@ export async function takeNextCommand(env: Env): Promise<RelayCommand | null> {
   live.sort(byAge);
   if (live.length === 0) {
     // 배열 자체는 있었지만 쓸 수 있는 항목이 없다 → 키를 비운다(빈 배열이면 그대로 둔다).
-    if (loaded.items.length > 0) await env.CMDQ.delete(QUEUE_KEY);
+    if (loaded.items.length > 0) await kvDelete(env, "CMDQ", QUEUE_KEY);
+    runtime.queueLen = 0;
     return null;
   }
 
   const [next, ...rest] = live;
   if (rest.length === 0) {
-    await env.CMDQ.delete(QUEUE_KEY);
+    await kvDelete(env, "CMDQ", QUEUE_KEY);
   } else {
     await writeQueueIfChanged(env, rest, loaded.raw);
   }
+  runtime.queueLen = rest.length;
   return next;
+}
+
+/**
+ * 지금 실행 가능한(만료되지 않은) 대기 명령 수 — 읽기 전용(쓰기·삭제 없음).
+ * `GET /status`가 메모리에 큐 길이가 없을 때만 부른다.
+ */
+export async function queueLength(env: Env, now: number = Date.now()): Promise<number> {
+  const ttl = commandTtlSeconds(env);
+  const loaded = await loadQueue(env);
+  let count = 0;
+  if (loaded.state === "ok") {
+    count = loaded.items.filter((item) => !isExpired(item, ttl, now)).length;
+  }
+  runtimeFor(env).queueLen = count;
+  return count;
 }
 
 // ---- 결과 캐시(메모리 + Cache API) ----------------------------------------
@@ -295,7 +600,7 @@ export async function saveResult(env: Env, result: RelayResult): Promise<void> {
   const cached = cache.get(result.id);
   if (cached && cached.hash === hash && cached.expiresAt > now) return;
 
-  await env.RESULTS.put(resultKey(result.id), body, { expirationTtl: ttl });
+  await kvPut(env, "RESULTS", resultKey(result.id), body, { expirationTtl: ttl });
   const cacheTtl = Math.min(RESULT_CACHE_TTL_SECONDS, ttl);
   cache.set(result.id, { value: body, hash, expiresAt: now + cacheTtl * 1000 });
   pruneResultCache(cache, now);
@@ -318,12 +623,19 @@ export async function saveResult(env: Env, result: RelayResult): Promise<void> {
   }
 }
 
-export async function readResult(env: Env, id: string): Promise<RelayResult | null> {
+export type ResultSource = "memory" | "edge" | "kv";
+
+export interface ReadResultOutcome {
+  result: RelayResult | null;
+  source: ResultSource | null;
+}
+
+export async function readResultWithSource(env: Env, id: string): Promise<ReadResultOutcome> {
   const now = Date.now();
   const cache = resultCacheFor(env);
   const cached = cache.get(id);
   if (cached) {
-    if (cached.expiresAt > now) return parseStoredResult(cached.value);
+    if (cached.expiresAt > now) return { result: parseStoredResult(cached.value), source: "memory" };
     cache.delete(id);
   }
 
@@ -339,7 +651,7 @@ export async function readResult(env: Env, id: string): Promise<RelayResult | nu
           const cacheTtl = Math.min(RESULT_CACHE_TTL_SECONDS, resultTtlSeconds(env));
           cache.set(id, { value: body, hash: resultContentHash(parsed), expiresAt: now + cacheTtl * 1000 });
           pruneResultCache(cache, now);
-          return parsed;
+          return { result: parsed, source: "edge" };
         }
       }
     } catch {
@@ -347,10 +659,10 @@ export async function readResult(env: Env, id: string): Promise<RelayResult | nu
     }
   }
 
-  const raw = await env.RESULTS.get(resultKey(id));
-  if (raw === null) return null;
+  const raw = await kvGet(env, "RESULTS", resultKey(id));
+  if (raw === null) return { result: null, source: null };
   const parsed = parseStoredResult(raw);
-  if (parsed === null) return null;
+  if (parsed === null) return { result: null, source: null };
   const cacheTtl = Math.min(RESULT_CACHE_TTL_SECONDS, resultTtlSeconds(env));
   cache.set(id, { value: raw, hash: resultContentHash(parsed), expiresAt: now + cacheTtl * 1000 });
   pruneResultCache(cache, now);
@@ -369,5 +681,9 @@ export async function readResult(env: Env, id: string): Promise<RelayResult | nu
       // 무시 — 다음 조회는 KV에서 읽는다.
     }
   }
-  return parsed;
+  return { result: parsed, source: "kv" };
+}
+
+export async function readResult(env: Env, id: string): Promise<RelayResult | null> {
+  return (await readResultWithSource(env, id)).result;
 }
