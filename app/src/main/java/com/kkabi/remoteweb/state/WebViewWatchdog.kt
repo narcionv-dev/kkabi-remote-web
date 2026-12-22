@@ -19,6 +19,8 @@ enum class WatchdogPhase(val wire: String) {
     RECREATE("RECREATE"),
     RECOVERED("RECOVERED"),
     HUNG("HUNG"),
+    /** v0.7.1 — 반복 복구가 상한을 넘어 자동 복구를 멈춘 상태(수동 resume·서비스 재시작까지). */
+    PAUSED("PAUSED"),
 }
 
 /** watchdog 스레드가 메인 스레드에 시키는 동작. */
@@ -34,6 +36,8 @@ data class WatchdogStatus(
     val hungCount: Int,
     val recoveredCount: Int,
     val attempts: Int,
+    /** v0.7.1 — 안정 구간 없이 이어진 복구 횟수(백오프 단계). */
+    val recoveryStreak: Int = 0,
     val lastPingOkAtMillis: Long,
     val lastHungAtMillis: Long,
     val lastRecoveredAtMillis: Long,
@@ -47,6 +51,8 @@ data class WatchdogStatus(
         "hungCount" to hungCount,
         "recoveredCount" to recoveredCount,
         "attempts" to attempts,
+        "recoveryStreak" to recoveryStreak,
+        "paused" to (phase == WatchdogPhase.PAUSED),
         "lastPingOkAt" to lastPingOkAtMillis,
         "lastHungAt" to lastHungAtMillis,
         "lastRecoveredAt" to lastRecoveredAtMillis,
@@ -62,6 +68,9 @@ data class WatchdogStatus(
  * @param recoveryTimeoutMillis reload/recreate 뒤 회복 확인 제한(기본 20초) — 넘기면 다음 단계
  * @param cooldownMillis HUNG으로 끝난 뒤 다음 ping까지 쉬는 시간(기본 60초)
  * @param maxAttempts 총 복구 시도 횟수(기본 2 = RELOAD 1회 + RECREATE 1회)
+ * @param backoffDelays v0.7.1 복구 백오프 — 연속 복구 1회차 0ms(즉시), 2회차 10초, 3회차 30초, 4회차 2분.
+ *   그보다 더 이어지면(5회차) `PAUSED`로 자동 복구를 멈춘다(무한 재생성·무한 crash loop 방지).
+ * @param stableResetMillis v0.7.1 — 이만큼 정상 상태가 유지되면 recovery streak를 0으로 되돌린다(5분).
  */
 class WebViewWatchdog(
     val pingIntervalMillis: Long = DEFAULT_PING_INTERVAL_MILLIS,
@@ -69,6 +78,8 @@ class WebViewWatchdog(
     val recoveryTimeoutMillis: Long = DEFAULT_RECOVERY_TIMEOUT_MILLIS,
     val cooldownMillis: Long = DEFAULT_COOLDOWN_MILLIS,
     private val maxAttempts: Int = DEFAULT_MAX_ATTEMPTS,
+    private val backoffDelays: List<Long> = DEFAULT_BACKOFF_DELAYS,
+    val stableResetMillis: Long = DEFAULT_STABLE_RESET_MILLIS,
 ) {
 
     private var phase: WatchdogPhase = WatchdogPhase.OK
@@ -83,6 +94,12 @@ class WebViewWatchdog(
     private var inRecovery: Boolean = false
     private var awaitingPing: Boolean = false
     private var cooldownUntil: Long = 0L
+    /** v0.7.1 — 백오프 대기 중이라 아직 복구 동작을 시작하지 않은 상태. */
+    private var pendingRecovery: Boolean = false
+    /** 백오프가 끝나면 할 복구 동작(RELOAD 또는 RECREATE). */
+    private var pendingAction: WatchdogAction = WatchdogAction.RELOAD
+    /** v0.7.1 — 안정 구간 없이 이어진 복구 횟수. */
+    private var recoveryStreak: Int = 0
 
     /**
      * 매 tick(서비스 watchdog 스레드, 보통 1초)에서 부른다.
@@ -112,15 +129,8 @@ class WebViewWatchdog(
 
             WatchdogPhase.PING -> {
                 if (now - phaseStartedAt > pingTimeoutMillis) {
-                    // 무응답 → HUNG 기록 후 1차 복구(reload).
-                    hungCount += 1
-                    lastHungAt = now
-                    inRecovery = true
-                    attempts = 1
-                    awaitingPing = false
-                    phase = WatchdogPhase.RELOAD
-                    phaseStartedAt = now
-                    return WatchdogAction.RELOAD
+                    // 무응답 → HUNG 기록 후 복구. 연속 복구면 백오프만큼 기다렸다가 시작한다.
+                    return beginRecovery(now, WatchdogAction.RELOAD, firstAttempt = true)
                 }
             }
 
@@ -137,12 +147,28 @@ class WebViewWatchdog(
                     phaseStartedAt = now
                     cooldownUntil = now + cooldownMillis
                     awaitingPing = false
+                    inRecovery = false
+                    pendingRecovery = false
                     return WatchdogAction.NONE
                 }
             }
 
             WatchdogPhase.HUNG -> {
                 if (now >= cooldownUntil) {
+                    if (pendingRecovery) {
+                        // 백오프 대기 끝 — 예정했던 복구를 이제 시작한다(재시도 횟수는 beginRecovery가 이미 셈).
+                        pendingRecovery = false
+                        if (pendingAction == WatchdogAction.RECREATE) {
+                            phase = WatchdogPhase.RECREATE
+                            phaseStartedAt = now
+                            return WatchdogAction.RECREATE
+                        }
+                        inRecovery = true
+                        attempts = 1
+                        phase = WatchdogPhase.RELOAD
+                        phaseStartedAt = now
+                        return WatchdogAction.RELOAD
+                    }
                     // cooldown이 끝나면 바로 다시 확인(ping)부터 시작한다.
                     phase = WatchdogPhase.PING
                     phaseStartedAt = now
@@ -153,7 +179,55 @@ class WebViewWatchdog(
                     return WatchdogAction.SEND_PING
                 }
             }
+
+            WatchdogPhase.PAUSED -> return WatchdogAction.NONE
         }
+        return WatchdogAction.NONE
+    }
+
+    /**
+     * v0.7.1 — 새 복구 시작. 연속 streak을 세고 백오프 표를 본다.
+     * 1회차(0ms)는 즉시 복구, 2회차 10초·3회차 30초·4회차 2분 대기, 5회차부터 PAUSED.
+     */
+    private fun beginRecovery(now: Long, action: WatchdogAction, firstAttempt: Boolean): WatchdogAction {
+        if (firstAttempt) {
+            hungCount += 1
+            lastHungAt = now
+            awaitingPing = false
+            attempts = 0
+        }
+        recoveryStreak += 1
+        if (recoveryStreak > backoffDelays.size) {
+            phase = WatchdogPhase.PAUSED
+            phaseStartedAt = now
+            inRecovery = false
+            pendingRecovery = false
+            awaitingPing = false
+            return WatchdogAction.NONE
+        }
+        val delay = backoffDelays[recoveryStreak - 1].coerceAtLeast(0L)
+        if (delay == 0L) {
+            pendingRecovery = false
+            if (action == WatchdogAction.RECREATE) {
+                inRecovery = true
+                attempts = if (attempts < maxAttempts) attempts + 1 else maxAttempts
+                phase = WatchdogPhase.RECREATE
+                phaseStartedAt = now
+                return WatchdogAction.RECREATE
+            }
+            inRecovery = true
+            attempts = 1
+            phase = WatchdogPhase.RELOAD
+            phaseStartedAt = now
+            return WatchdogAction.RELOAD
+        }
+        // 백오프 대기 — HUNG으로 두고 cooldownUntil 뒤에 pendingAction을 시작한다.
+        phase = WatchdogPhase.HUNG
+        phaseStartedAt = now
+        cooldownUntil = now + delay
+        pendingRecovery = true
+        pendingAction = action
+        inRecovery = false
         return WatchdogAction.NONE
     }
 
@@ -184,14 +258,24 @@ class WebViewWatchdog(
             recoveredCount += 1
             attempts = 0
             inRecovery = false
+            pendingRecovery = false
+            maybeResetStreak(now)
             return true
         }
         if (phase == WatchdogPhase.PING) {
             phase = WatchdogPhase.OK
             phaseStartedAt = now
+            maybeResetStreak(now)
             return true
         }
+        if (phase == WatchdogPhase.OK || phase == WatchdogPhase.RECOVERED) maybeResetStreak(now)
         return false
+    }
+
+    /** v0.7.1 — 마지막 HUNG 뒤 [stableResetMillis] 동안 정상이면 연속 복구 횟수를 되돌린다. */
+    private fun maybeResetStreak(now: Long) {
+        if (recoveryStreak == 0) return
+        if (hungCount == 0 || now - lastHungAt >= stableResetMillis) recoveryStreak = 0
     }
 
     /**
@@ -200,15 +284,50 @@ class WebViewWatchdog(
      */
     @Synchronized
     fun onRenderProcessGone(now: Long) {
-        if (!inRecovery) {
+        // v0.7.1 — 렌더러 크래시도 연속 복구 횟수에 넣는다(반복 crash → 백오프 → 5회차 PAUSED).
+        val firstInCycle = !inRecovery
+        if (firstInCycle) {
             hungCount += 1
             lastHungAt = now
         }
-        inRecovery = true
         awaitingPing = false
+        // 렌더러 크래시는 그 자체로 한 번의 복구 사이클이다(새 WebView가 또 죽어도 매번 센다 → 반복 crash PAUSED).
+        recoveryStreak += 1
+        if (recoveryStreak > backoffDelays.size) {
+            phase = WatchdogPhase.PAUSED
+            phaseStartedAt = now
+            inRecovery = false
+            pendingRecovery = false
+            return
+        }
+        val delay = backoffDelays[(recoveryStreak - 1).coerceAtLeast(0)].coerceAtLeast(0L)
+        if (delay > 0L) {
+            phase = WatchdogPhase.HUNG
+            phaseStartedAt = now
+            cooldownUntil = now + delay
+            pendingRecovery = true
+            pendingAction = WatchdogAction.RECREATE
+            inRecovery = false
+            return
+        }
+        inRecovery = true
         attempts = if (attempts < maxAttempts) attempts + 1 else maxAttempts
         phase = WatchdogPhase.RECREATE
         phaseStartedAt = now
+    }
+
+    /** v0.7.1 — PAUSED를 수동으로 풀고 다음 tick부터 다시 확인한다. */
+    @Synchronized
+    fun resume(now: Long) {
+        if (phase != WatchdogPhase.PAUSED) return
+        phase = WatchdogPhase.OK
+        phaseStartedAt = now
+        lastPingSentAt = 0L
+        attempts = 0
+        inRecovery = false
+        pendingRecovery = false
+        awaitingPing = false
+        recoveryStreak = 0
     }
 
     /** 복구 단계(RELOAD/RECREATE)에서 reload/recreate를 실제로 시작한 시각을 갱신한다. */
@@ -223,6 +342,7 @@ class WebViewWatchdog(
         hungCount = hungCount,
         recoveredCount = recoveredCount,
         attempts = attempts,
+        recoveryStreak = recoveryStreak,
         lastPingOkAtMillis = lastPingOkAt,
         lastHungAtMillis = lastHungAt,
         lastRecoveredAtMillis = lastRecoveredAt,
@@ -245,6 +365,9 @@ class WebViewWatchdog(
         inRecovery = false
         awaitingPing = false
         cooldownUntil = 0L
+        pendingRecovery = false
+        pendingAction = WatchdogAction.RELOAD
+        recoveryStreak = 0
     }
 
     companion object {
@@ -253,6 +376,10 @@ class WebViewWatchdog(
         const val DEFAULT_RECOVERY_TIMEOUT_MILLIS = 20_000L
         const val DEFAULT_COOLDOWN_MILLIS = 60_000L
         const val DEFAULT_MAX_ATTEMPTS = 2
+        /** v0.7.1 복구 백오프: 1회차 즉시 · 2회차 10초 · 3회차 30초 · 4회차 2분 · 5회차 PAUSED. */
+        val DEFAULT_BACKOFF_DELAYS: List<Long> = listOf(0L, 10_000L, 30_000L, 120_000L)
+        /** v0.7.1 — 이만큼 정상이 유지되면 연속 복구 횟수 초기화(5분). */
+        const val DEFAULT_STABLE_RESET_MILLIS = 5 * 60 * 1000L
 
         /** watchdog가 보내는 JS ping — 응답이 오면 WebView 렌더러·JS가 살아 있다는 뜻이다. */
         const val PING_SCRIPT = "(function(){return 'pong';})()"

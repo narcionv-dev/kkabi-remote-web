@@ -10,18 +10,24 @@
  */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import worker, { type Env } from "../src/index.ts";
 import {
   ALLOWED_COMMANDS,
+  BATCH_STATUS_VALUES,
   BATCH_STEP_COMMANDS,
   MAX_BATCH_STEPS,
   MAX_BATCH_TIMEOUT_MS,
+  MAX_STEP_RETRIES,
   TORRENT_COMMANDS,
   parseModeHint,
+  parseResultInput,
+  sanitizeBatchSummary,
   sanitizeDeviceStatus,
 } from "../src/commands.ts";
+import { checkContract, parseContractSpec } from "../src/contract.ts";
 import {
   DEFAULT_COMMAND_TTL_SECONDS,
   MAX_QUEUE_LENGTH,
@@ -1636,4 +1642,197 @@ test("v0.7.0 — batch는 명령 1건·결과 1건으로 저장되고 결과 KV 
 
   const status = await jsonOf<any>(await call(env, { path: "/status" }));
   assert.equal(status.queueLen, 0);
+});
+
+// ---- v0.7.1 — 명령 계약 자동 검증 · 중복 명령 · batch 요약 --------------------------
+
+function readContractSpec() {
+  const url = new URL("../../contracts/commands.json", import.meta.url);
+  return parseContractSpec(JSON.parse(readFileSync(url, "utf-8")));
+}
+
+test("v0.7.1 — Worker 명령 목록이 contracts/commands.json 과 같아야 한다 (불일치면 실패)", () => {
+  const spec = readContractSpec();
+  const problems = checkContract(spec, {
+    allowed: ALLOWED_COMMANDS,
+    batchStepCommands: BATCH_STEP_COMMANDS,
+    maxBatchSteps: MAX_BATCH_STEPS,
+    maxBatchTimeoutMs: MAX_BATCH_TIMEOUT_MS,
+  });
+  assert.deepEqual(problems, [], `계약 불일치: ${problems.join(" / ")}`);
+  assert.equal(spec.allowed.length, ALLOWED_COMMANDS.length);
+  assert.equal(spec.batchStepCommands.length, BATCH_STEP_COMMANDS.length);
+});
+
+test("v0.7.1 — 한쪽에만 명령이 있으면 계약 검사가 불일치를 검출한다", () => {
+  const spec = readContractSpec();
+  // Android에만 있는 명령(Worker 누락 시뮬레이션)
+  const missingInWorker = checkContract(spec, {
+    allowed: ALLOWED_COMMANDS.filter((cmd) => cmd !== "oled"),
+    batchStepCommands: BATCH_STEP_COMMANDS,
+    maxBatchSteps: MAX_BATCH_STEPS,
+    maxBatchTimeoutMs: MAX_BATCH_TIMEOUT_MS,
+  });
+  assert.ok(missingInWorker.some((p) => p.includes("oled")), missingInWorker.join(" / "));
+
+  // Worker에만 있는 명령(Android 누락 시뮬레이션)
+  const extraInWorker = checkContract(spec, {
+    allowed: [...ALLOWED_COMMANDS, "reboot"],
+    batchStepCommands: [...BATCH_STEP_COMMANDS, "reboot"],
+    maxBatchSteps: MAX_BATCH_STEPS,
+    maxBatchTimeoutMs: MAX_BATCH_TIMEOUT_MS,
+  });
+  assert.ok(extraInWorker.some((p) => p.includes("reboot")), extraInWorker.join(" / "));
+
+  // batch 스텝 목록·상한 불일치도 잡는다
+  const stepMismatch = checkContract(spec, {
+    allowed: ALLOWED_COMMANDS,
+    batchStepCommands: BATCH_STEP_COMMANDS.filter((cmd) => cmd !== "tap_selector"),
+    maxBatchSteps: 31,
+    maxBatchTimeoutMs: MAX_BATCH_TIMEOUT_MS,
+  });
+  assert.ok(stepMismatch.some((p) => p.includes("tap_selector")));
+  assert.ok(stepMismatch.some((p) => p.includes("maxBatchSteps")));
+});
+
+test("v0.7.1 — oled·tap_selector 허용, batch 스텝 oled 허용, 잘못된 인자는 400", async () => {
+  const { env } = makeEnv();
+  for (const [index, body] of [
+    { cmd: "oled", args: {} },
+    { cmd: "oled", args: { enabled: true } },
+    { cmd: "tap_selector", args: { selector: "#go" } },
+    { cmd: "batch", args: { steps: [{ type: "oled", enabled: true }] } },
+    { cmd: "batch", args: { steps: [{ type: "tap_selector", selector: "#go" }] } },
+  ].entries()) {
+    const response = await call(env, { method: "POST", path: "/cmd", body: { id: `v071-ok-${index}`, ...body } });
+    assert.equal(response.status, 202, `${JSON.stringify(body)} → ${response.status}`);
+  }
+  for (const [index, body] of [
+    { cmd: "oled", args: { enabled: "true" } },
+    { cmd: "oled", args: { enabled: 0 } },
+    { cmd: "tap_selector", args: {} },
+    { cmd: "tap_selector", args: { selector: "" } },
+    { cmd: "tap_selector", args: { selector: "#a", x: "1" } },
+    { cmd: "batch", args: { steps: [{ type: "oled", enabled: "yes" }] } },
+    { cmd: "batch", args: { steps: [{ type: "tap_selector", args: {} }] } },
+  ].entries()) {
+    const badEnv = makeEnv();
+    const response = await call(badEnv.env, { method: "POST", path: "/cmd", body: { id: `v071-bad-${index}`, ...body } });
+    assert.equal(response.status, 400, `${JSON.stringify(body)} → ${response.status}`);
+  }
+});
+
+test("v0.7.1 — batch의 autoOled 옵션과 스텝 옵션(skipIf·retries·retryDelayMs) 계약", async () => {
+  const { env } = makeEnv();
+  const ok = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: {
+      id: "v071-batch-opts",
+      cmd: "batch",
+      args: {
+        autoOled: false,
+        autoOledOnErrors: true,
+        steps: [
+          { type: "wait", ms: 10, skipIf: "#done", retries: 1, retryDelayMs: 250 },
+          { type: "state" },
+        ],
+      },
+    },
+  });
+  assert.equal(ok.status, 202);
+  for (const [index, args] of [
+    { autoOled: "yes", steps: [{ type: "state" }] },
+    { autoOledOnErrors: 1, steps: [{ type: "state" }] },
+    { steps: [{ type: "state", skipIf: "" }] },
+    { steps: [{ type: "state", skipIf: 3 }] },
+    { steps: [{ type: "state", retries: -1 }] },
+    { steps: [{ type: "state", retries: MAX_STEP_RETRIES + 1 }] },
+    { steps: [{ type: "state", retries: 1.5 }] },
+    { steps: [{ type: "state", retryDelayMs: -1 }] },
+    { steps: [{ type: "state", retryDelayMs: 5_001 }] },
+  ].entries()) {
+    const badEnv = makeEnv();
+    const response = await call(badEnv.env, { method: "POST", path: "/cmd", body: { id: `v071-opts-bad-${index}`, cmd: "batch", args } });
+    assert.equal(response.status, 400, `${JSON.stringify(args)} → ${response.status}`);
+  }
+});
+
+test("v0.7.1 — 같은 commandId를 두 번 넣어도 큐에는 한 번만 (duplicate:true, put 추가 0)", async () => {
+  const { env, cmdq } = makeEnv();
+  const first = await call(env, { method: "POST", path: "/cmd", body: { id: "dup-1", cmd: "state" } });
+  assert.equal(first.status, 202);
+  assert.equal((await jsonOf<{ duplicate?: boolean }>(first)).duplicate, undefined);
+  const putsAfterFirst = cmdq.counts.put;
+  const second = await call(env, { method: "POST", path: "/cmd", body: { id: "dup-1", cmd: "state" } });
+  assert.equal(second.status, 202);
+  assert.equal((await jsonOf<{ duplicate?: boolean }>(second)).duplicate, true);
+  assert.equal(cmdq.counts.put, putsAfterFirst, "중복 POST /cmd는 KV put을 더 하지 않는다");
+  const queued = queueOf(cmdq) as { id: string }[];
+  assert.deepEqual(queued.map((item) => item.id), ["dup-1"]);
+
+  // 같은 id로 다른 내용을 보내도 이미 대기 중인 원래 명령을 유지한다(재실행 금지).
+  const conflicting = await call(env, { method: "POST", path: "/cmd", body: { id: "dup-1", cmd: "open", args: { url: "https://a.example" } } });
+  assert.equal(conflicting.status, 202);
+  assert.equal((await jsonOf<{ duplicate?: boolean }>(conflicting)).duplicate, true);
+  assert.equal((queueOf(cmdq) as { cmd: string }[])[0].cmd, "state");
+});
+
+test("v0.7.1 — 결과의 batch 요약과 duplicate 표시를 검증·보존한다", async () => {
+  const { env, results } = makeEnv();
+  const summary = {
+    batchId: "b1",
+    status: "COMPLETED",
+    expectedCount: 12,
+    completedCount: 11,
+    failedCount: 0,
+    skippedCount: 1,
+    startedAt: 1_000,
+    completedAt: 2_000,
+    oledRequested: true,
+  };
+  const saved = await call(env, {
+    method: "POST",
+    path: "/result",
+    body: { id: "b1", cmd: "batch", ok: true, data: [], batch: summary },
+  });
+  assert.equal(saved.status, 201);
+  const stored = await jsonOf<any>(await call(env, { path: "/result/b1" }));
+  assert.deepEqual(stored.batch, summary);
+  assert.equal(stored.duplicate, undefined);
+
+  // duplicate:true 재전송은 내용 해시에서 duplicate를 빼므로 KV put 0회.
+  const putsBefore = results.counts.put;
+  const resent = await call(env, {
+    method: "POST",
+    path: "/result",
+    body: { id: "b1", cmd: "batch", ok: true, data: [], batch: summary, duplicate: true },
+  });
+  assert.equal(resent.status, 201);
+  assert.equal((await jsonOf<{ duplicate?: boolean }>(resent)).duplicate, true);
+  assert.equal(results.counts.put, putsBefore, "duplicate 재전송은 KV put 0회");
+  const reread = await jsonOf<any>(await call(env, { path: "/result/b1" }));
+  assert.deepEqual(reread.batch, summary, "저장된 결과 내용은 그대로다(재전송 표시는 응답에만)");
+
+  // 잘못된 batch 요약은 400
+  for (const [index, badBatch] of [
+    "nope",
+    { status: "DONE", expectedCount: 1, completedCount: 1, failedCount: 0, skippedCount: 0, startedAt: 1, completedAt: 2, oledRequested: false },
+    { ...summary, expectedCount: -1 },
+    { ...summary, completedCount: 1.5 },
+    { ...summary, oledRequested: "yes" },
+    { ...summary, batchId: "bad id!" },
+  ].entries()) {
+    const badEnv = makeEnv();
+    const response = await call(badEnv.env, {
+      method: "POST",
+      path: "/result",
+      body: { id: `bad-batch-${index}`, cmd: "batch", ok: false, data: [], batch: badBatch },
+    });
+    assert.equal(response.status, 400, `${JSON.stringify(badBatch)} → ${response.status}`);
+  }
+  const parsed = parseResultInput({ id: "x", cmd: "batch", ok: true, batch: summary }, 10);
+  assert.equal(parsed.ok, true);
+  assert.equal(BATCH_STATUS_VALUES.includes("OLED_ON"), true);
+  assert.equal(sanitizeBatchSummary(summary).ok, true);
 });

@@ -15,6 +15,8 @@ import com.kkabi.remoteweb.geometry.Point2
 import com.kkabi.remoteweb.geometry.ViewportCache
 import com.kkabi.remoteweb.state.LightModePolicy
 import com.kkabi.remoteweb.state.PlaybackProbe
+import com.kkabi.remoteweb.state.RemoteRingLog
+import com.kkabi.remoteweb.state.RingLogKind
 import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.torrent.TorrentLimits
 import com.kkabi.remoteweb.web.RemoteSettings
@@ -111,11 +113,21 @@ class WebCommandRunner(
     // ---- batch — 여러 스텝을 폰 안에서 순차 실행 ---------------------------------
 
     /**
-     * `batch` 실행기.
+     * `batch` 실행기(v0.7.1 — 완료 상태머신).
      *
      * 스텝 결과를 모아 **한 번의 콜백**(→ `POST /result` 1회)으로 돌려준다. 전체 타임아웃은
      * 최대 30초로 클램프되며, 시간이 다 되면 그 시점의 스텝을 실패로 기록하고 끝낸다.
      * `stopOnError`(기본 true)면 첫 실패 스텝에서 멈추고, false면 남은 스텝을 계속 실행한다.
+     *
+     * v0.7.1 추가:
+     * - [BatchStateMachine] — `IDLE → RUNNING → VERIFYING → COMPLETED / COMPLETED_WITH_ERRORS`(→ 자동 OLED `OLED_ON`),
+     *   일시 실패 재시도는 `PAUSED → RESUMING → RUNNING`, 중단·검증 실패는 `FAILED`.
+     * - 스텝 `skipIf` — 이미 완료된 표시 요소가 있으면 실행하지 않고 `skippedCount`로 센다.
+     * - 스텝 `retries`/`retryDelayMs` — 일시 실패를 제한적으로 다시 시도한다(PAUSED 동안 대기).
+     * - **자동 `oled:true`** — 모든 예정 스텝이 처리되고(`expected == completed+failed+skipped`), 대기 재시도 0,
+     *   결과 검증 완료, 상태가 `COMPLETED`(또는 `autoOledOnErrors`가 켜진 `COMPLETED_WITH_ERRORS`)일 때만
+     *   `DeviceControl.oled(true)`를 호출한다. `FAILED`·`PAUSED`에서는 절대 켜지 않는다(`autoOled:false`로 끔).
+     * - 결과 요약은 `CommandOutcome.Batch.summary` → `POST /result` 최상위 `batch` 필드로 실린다(기존 `data` 배열 유지).
      */
     private fun batch(command: RelayCommand, once: OnceCallback) {
         val request = when (val parsed = BatchPolicy.parse(command)) {
@@ -126,9 +138,20 @@ class WebCommandRunner(
             is BatchParse.Ok -> parsed.request
         }
         val budget = request.timeoutMs.coerceIn(1L, BatchPolicy.MAX_TIMEOUT_MS)
+        val startedAtWall = System.currentTimeMillis()
         val startedAt = SystemClock.uptimeMillis()
+        val machine = BatchStateMachine(
+            batchId = command.id,
+            expectedCount = request.steps.size,
+            startedAt = startedAtWall,
+            autoOled = request.autoOled,
+            autoOledOnErrors = request.autoOledOnErrors,
+        )
+        machine.start()
+        RemoteRingLog.ring.add(RingLogKind.BATCH_STATE, "${command.id}: RUNNING steps=${request.steps.size}")
         val results = ArrayList<Map<String, Any?>>()
         val pendingTimers = ArrayList<Runnable>()
+        val remainingRetries = HashMap<Int, Int>()
         var finished = false
         var currentIndex = -1
         var currentType = ""
@@ -146,14 +169,73 @@ class WebCommandRunner(
             if (finished) return
             finished = true
             clearTimers()
-            once.deliver(BatchPolicy.outcome(results))
+            val nowWall = System.currentTimeMillis()
+            if (machine.current == BatchState.RUNNING) {
+                machine.beginVerify()
+                val verification = BatchPolicy.verifyResults(results, request.steps.size)
+                val last = results.lastOrNull()
+                val lastConfirmed = verification.ok && last != null && last["ok"] is Boolean
+                var state = machine.verify(pendingCommands = 0, lastResultConfirmed = lastConfirmed, now = nowWall)
+                if (state == BatchState.COMPLETED || state == BatchState.COMPLETED_WITH_ERRORS) {
+                    // 완료 검증을 통과했을 때만 자동 oled:true — 실패·일시정지에서는 절대 켜지 않는다.
+                    val p = machine.progress()
+                    val allowed = BatchPolicy.shouldAutoOled(
+                        status = p.status,
+                        expectedCount = p.expectedCount,
+                        completedCount = p.completedCount,
+                        failedCount = p.failedCount,
+                        skippedCount = p.skippedCount,
+                        pendingCommands = 0,
+                        pendingRetries = machine.pendingRetryCount,
+                        verified = p.verified,
+                        autoOled = request.autoOled,
+                        autoOledOnErrors = request.autoOledOnErrors,
+                    )
+                    if (allowed) {
+                        val applied = runCatching { control?.oled(true) }.getOrNull()
+                        if (applied == null) {
+                            // 서비스 제어 창구가 없으면 실제로 덮지 못했으므로 성공을 주장하지 않는다.
+                            machine.fail(nowWall)
+                            state = machine.current
+                        } else if (machine.requestOled(nowWall)) {
+                            RemoteRingLog.ring.add(RingLogKind.OLED_ON, "batch ${command.id} 완료 검증 후 자동 BLACK_OVERLAY")
+                        }
+                    }
+                } else if (state == BatchState.PAUSED) {
+                    // 검증 시점에 대기 중 작업이 남아 있으면 완료로 보지 않는다.
+                    machine.fail(nowWall)
+                    state = machine.current
+                }
+            } else if (!machine.current.terminal) {
+                machine.fail(nowWall)
+            }
+            val outcome = BatchPolicy.outcome(results).copy(summary = machine.toResultMap())
+            RemoteRingLog.ring.add(
+                RingLogKind.BATCH_STATE,
+                "${command.id}: ${machine.current.wire} ok=${outcome.ok} " +
+                    "${machine.progress().completedCount}/${machine.progress().failedCount}/${machine.progress().skippedCount} of ${request.steps.size}",
+            )
+            once.deliver(outcome)
         }
 
-        fun completeStep(step: BatchStep, ok: Boolean, value: Any?, error: String?) {
+        fun recordStepResult(step: BatchStep, ok: Boolean, skipped: Boolean, value: Any?, error: String?) {
             if (finished) return
             val duration = (SystemClock.uptimeMillis() - currentStartedAt).coerceAtLeast(0L)
             results.add(BatchPolicy.stepResult(step.index, step.type, ok, duration, value, error))
             currentIndex = -1
+            remainingRetries.remove(step.index)
+            if (skipped) {
+                machine.onStepSkipped()
+            } else if (ok) {
+                machine.onStepCompleted()
+            } else {
+                machine.onStepFailed()
+            }
+        }
+
+        fun completeStep(step: BatchStep, ok: Boolean, value: Any?, error: String?) {
+            if (finished) return
+            recordStepResult(step, ok, skipped = false, value = value, error = error)
             if (!ok && request.stopOnError) {
                 deliverFinished()
                 return
@@ -176,14 +258,39 @@ class WebCommandRunner(
                         error = BatchPolicy.timeoutError(budget),
                     ),
                 )
+                machine.onStepFailed()
                 currentIndex = -1
             }
-            finished = true
-            clearTimers()
-            once.deliver(BatchPolicy.outcome(results))
+            machine.fail(System.currentTimeMillis())
+            deliverFinished()
         }
         overallTimeout = timeoutRunnable
         mainHandler.postDelayed(timeoutRunnable, budget)
+
+        /** `skipIf` selector가 이미 있으면 true(이미 완료 표시) — 없거나 오류면 false. */
+        fun shouldSkip(step: BatchStep, onDecision: (Boolean) -> Unit) {
+            val skipIf = step.skipIf ?: run {
+                onDecision(false)
+                return
+            }
+            val view = RemoteWebContainer.obtain()
+            val js = "(function(){try{return document.querySelector(" + WebScripts.quote(skipIf) + ")!=null;}" +
+                "catch(e){return false;}})()"
+            val decided = AtomicBoolean(false)
+            val guard = Runnable {
+                if (decided.compareAndSet(false, true)) onDecision(false)
+            }
+            mainHandler.postDelayed(guard, SKIP_CHECK_TIMEOUT_MILLIS)
+            runCatching {
+                view.evaluateJavascript(js) { raw ->
+                    mainHandler.removeCallbacks(guard)
+                    if (decided.compareAndSet(false, true)) onDecision(raw != null && raw.trim() == "true")
+                }
+            }.onFailure {
+                mainHandler.removeCallbacks(guard)
+                if (decided.compareAndSet(false, true)) onDecision(false)
+            }
+        }
 
         runStepRef = fun(position: Int) {
             if (finished) return
@@ -204,6 +311,7 @@ class WebCommandRunner(
                         error = BatchPolicy.timeoutError(budget),
                     ),
                 )
+                machine.onStepFailed()
                 deliverFinished()
                 return
             }
@@ -225,26 +333,66 @@ class WebCommandRunner(
                 return
             }
 
-            val stepCmd = step.cmd
-            if (stepCmd == null) {
-                completeStep(step, false, null, "스텝 명령이 없습니다")
-                return
-            }
-            val synthetic = RelayCommand(id = command.id, cmd = stepCmd, args = step.args, at = command.at)
-            // 스텝 콜백은 결과 배열을 메인 스레드에서만 만진다(타임아웃 스레드가 부르면 메인으로 옮긴다).
-            val stepOnce = OnceCallback({ outcome ->
-                if (!finished) {
-                    when (outcome) {
-                        is CommandOutcome.Success -> completeStep(step, true, outcome.data, null)
-                        is CommandOutcome.Failure -> completeStep(step, false, null, outcome.error)
-                        is CommandOutcome.Batch -> completeStep(step, outcome.ok, outcome.steps, outcome.error)
-                    }
+            shouldSkip(step) { skip ->
+                if (finished) return@shouldSkip
+                if (skip) {
+                    // 이미 완료 표시가 있어 이 스텝은 실행하지 않는다 — 결과는 ok=true, 카운트는 skipped.
+                    recordStepResult(
+                        step,
+                        ok = true,
+                        skipped = true,
+                        value = mapOf("skipped" to true, "skipIf" to step.skipIf),
+                        error = null,
+                    )
+                    mainHandler.post { runStepRef(step.index + 1) }
+                    return@shouldSkip
                 }
-            }, onMain = true, mainHandler = mainHandler)
-            try {
-                execute(synthetic, stepOnce, allowLightRetry = true)
-            } catch (t: Throwable) {
-                completeStep(step, false, null, "실행 오류(${t.javaClass.simpleName})")
+                val stepCmd = step.cmd
+                if (stepCmd == null) {
+                    completeStep(step, false, null, "스텝 명령이 없습니다")
+                    return@shouldSkip
+                }
+                val synthetic = RelayCommand(id = command.id, cmd = stepCmd, args = step.args, at = command.at)
+                // 스텝 콜백은 결과 배열을 메인 스레드에서만 만진다(타임아웃 스레드가 부르면 메인으로 옮긴다).
+                val stepOnce = OnceCallback({ outcome ->
+                    if (!finished) {
+                        when (outcome) {
+                            is CommandOutcome.Success -> completeStep(step, true, outcome.data, null)
+                            is CommandOutcome.Failure -> {
+                                // 일시 실패 — 남은 재시도가 있고 전체 예산이 남아 있으면 PAUSED로 잠깐 쉰다.
+                                val remaining = remainingRetries[step.index] ?: step.retries
+                                val elapsedNow = SystemClock.uptimeMillis() - startedAt
+                                if (remaining > 0 && elapsedNow < budget) {
+                                    remainingRetries[step.index] = remaining - 1
+                                    machine.onStepRetryScheduled("step ${step.index} retry")
+                                    val delay = step.retryDelayMs.coerceAtMost((budget - elapsedNow).coerceAtLeast(0L))
+                                    RemoteRingLog.ring.add(
+                                        RingLogKind.BATCH_STATE,
+                                        "${command.id}: PAUSED retry step=${step.index} left=${remaining - 1} delay=${delay}ms",
+                                    )
+                                    val retry = Runnable {
+                                        if (finished) return@Runnable
+                                        if (machine.onRetryStarting()) {
+                                            machine.onRetryStarted()
+                                            RemoteRingLog.ring.add(RingLogKind.BATCH_STATE, "${command.id}: RESUMING step=${step.index}")
+                                            runStepRef(step.index)
+                                        }
+                                    }
+                                    pendingTimers.add(retry)
+                                    mainHandler.postDelayed(retry, delay)
+                                } else {
+                                    completeStep(step, false, null, outcome.error)
+                                }
+                            }
+                            is CommandOutcome.Batch -> completeStep(step, outcome.ok, outcome.steps, outcome.error)
+                        }
+                    }
+                }, onMain = true, mainHandler = mainHandler)
+                try {
+                    execute(synthetic, stepOnce, allowLightRetry = true)
+                } catch (t: Throwable) {
+                    completeStep(step, false, null, "실행 오류(${t.javaClass.simpleName})")
+                }
             }
         }
         runStepRef(0)
@@ -330,7 +478,12 @@ class WebCommandRunner(
     private fun click(command: RelayCommand, once: OnceCallback, allowLightRetry: Boolean = true) {
         val selector = command.selector
         if (selector != null) {
-            tapSelector(selector, once, allowLightRetry)
+            val expectation = TapExpectation.parse(command.args)
+            if (expectation == null) {
+                once.fail("verify 인자가 올바르지 않습니다 (불리언 또는 {urlChanged,domChanged,appeared,disappeared,stateChanged,timeoutMs})")
+                return
+            }
+            tapSelector(selector, expectation, once, allowLightRetry)
             return
         }
         val x = command.x
@@ -349,20 +502,43 @@ class WebCommandRunner(
             once.fail("tap_selector에는 selector가 필요합니다")
             return
         }
-        tapSelector(selector, once, allowLightRetry)
+        val expectation = TapExpectation.parse(command.args)
+        if (expectation == null) {
+            once.fail("verify 인자가 올바르지 않습니다 (불리언 또는 {urlChanged,domChanged,appeared,disappeared,stateChanged,timeoutMs})")
+            return
+        }
+        tapSelector(selector, expectation, once, allowLightRetry)
     }
 
     /**
      * CSS selector → 뷰포트 가운데로 스크롤 → `elementFromPoint` 가림 검증 → 중앙 좌표 →
-     * [CoordinateMapper]로 WebView px 변환 → 네이티브 `MotionEvent` 탭.
-     * 실패는 표준 reason(`not_found`/`in_iframe`/`not_visible`/`offscreen`/`obscured_by`)을 붙여 돌려준다.
+     * [CoordinateMapper]로 WebView px 변환 → 네이티브 `MotionEvent` 탭 → **탭 후 변화 검증**(v0.7.1).
+     *
+     * 실행 단계는 `stages`로 남긴다: `resolved` → `visible` → `enabled` → `in_viewport` → `coordinates`
+     * → `dispatched` → `verified`. 실패는 표준 reason(`not_found`/`in_iframe`/`not_visible`/`offscreen`/
+     * `obscured_by`/`disabled`/`timeout`)을 붙여 돌려준다.
+     *
+     * v0.7.1 — MotionEvent를 보냈다는 이유만으로 성공 처리하지 않는다: 탭 전 스냅샷([TapSnapshot])과
+     * 탭 뒤 스냅샷을 비교해(`TapVerifier`) `url_changed`/`dom_changed`/`appeared`/`disappeared`/
+     * `state_changed` 중 하나(또는 명시 `verify` 기대)가 확인돼야 성공이다. 확인 못 하면 실패
+     * (`unverified`)다 — 끄려면 `verify:false`.
      */
-    private fun tapSelector(selector: String, once: OnceCallback, allowLightRetry: Boolean) {
+    private fun tapSelector(
+        selector: String,
+        expectation: TapExpectation,
+        once: OnceCallback,
+        allowLightRetry: Boolean,
+    ) {
         val view = RemoteWebContainer.obtain()
         ScreenCapture.ensureMeasured(view)
         updateViewportMetrics(view)
-        val script = WebScripts.tapSelectorScript(selector)
-        val cancel = withTimeout(EVAL_TIMEOUT_MILLIS, once) { "요소 탭 시간 초과" }
+        val script = WebScripts.tapSelectorScript(
+            selector = selector,
+            appeared = expectation.appeared,
+            disappeared = expectation.disappeared,
+            stateSelector = expectation.stateChanged,
+        )
+        val cancel = withTimeout(EVAL_TIMEOUT_MILLIS, once) { "요소 탭 시간 초과 (timeout)" }
         view.evaluateJavascript(script) { raw ->
             cancel()
             val parsed = StateProbe.parse(raw)
@@ -374,7 +550,7 @@ class WebCommandRunner(
                 val reason = parsed["reason"]?.toString()?.takeIf { it.isNotBlank() } ?: "요소를 탭하지 못했습니다"
                 val labeled = labelTapFailure(parsed, reason)
                 failOrRetryLight(selector, labeled, allowLightRetry, once) {
-                    tapSelector(selector, once, allowLightRetry = false)
+                    tapSelector(selector, expectation, once, allowLightRetry = false)
                 }
                 return@evaluateJavascript
             }
@@ -401,41 +577,132 @@ class WebCommandRunner(
             }
             val origin = viewLocationOnScreen(view)
             val screen = CoordinateMapper.webViewToScreen(web.x, web.y, origin[0], origin[1])
+            val stages = arrayListOf("resolved", "visible", "enabled", "in_viewport", "coordinates")
+            val before = TapSnapshot.fromMap(
+                (parsed["before"] as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value },
+            )
             dispatchPointTap(view, web.x, web.y) { accepted ->
                 RemoteWebContainer.flushCookies()
                 if (!accepted) {
                     once.fail("탭 이벤트를 WebView에 전달하지 못했습니다")
                     return@dispatchPointTap
                 }
-                once.succeed(
-                    mapOf(
-                        "coordinateSpace" to CoordinateSpace.WEBVIEW.wire,
-                        "x" to web.x.roundToInt(),
-                        "y" to web.y.roundToInt(),
-                        "css" to linkedMapOf<String, Any?>(
-                            "x" to round2(cssX),
-                            "y" to round2(cssY),
+                stages += "dispatched"
+                RemoteRingLog.ring.add(RingLogKind.TAP_SELECTOR, "dispatched tag=${parsed["tag"]}")
+                if (!expectation.enabled) {
+                    once.succeed(
+                        tapResultMap(
+                            parsed, selector, cssX, cssY, web, info, screen, stages + "verified",
+                            verified = false, signals = listOf("skipped"),
                         ),
-                        "screen" to linkedMapOf<String, Any?>(
-                            "x" to screen.x.roundToInt(),
-                            "y" to screen.y.roundToInt(),
-                        ),
-                        "viewport" to linkedMapOf<String, Any?>(
-                            "width" to info.viewportWidthCss.roundToInt(),
-                            "height" to info.viewportHeightCss.roundToInt(),
-                        ),
-                        "dpr" to info.dpr,
-                        "scrollX" to info.scrollX,
-                        "scrollY" to info.scrollY,
-                        "tag" to parsed["tag"],
-                        "text" to parsed["text"],
-                        "scrolled" to (parsed["scrolled"] == true),
-                        "clicked" to true,
-                    ),
-                )
+                    )
+                    return@dispatchPointTap
+                }
+                if (before == null) {
+                    once.fail("탭 전 스냅샷을 읽지 못했습니다 (unverified)")
+                    return@dispatchPointTap
+                }
+                verifyAfterTap(view, selector, before, expectation, once, stages) { signals ->
+                    tapResultMap(parsed, selector, cssX, cssY, web, info, screen, stages + "verified", verified = true, signals = signals)
+                }
             }
         }
     }
+
+    /** 탭 뒤 페이지 스냅샷을 [TapExpectation.timeoutMs] 동안 폴링해 변화 신호를 확인한다. */
+    private fun verifyAfterTap(
+        view: WebView,
+        selector: String,
+        before: TapSnapshot,
+        expectation: TapExpectation,
+        once: OnceCallback,
+        stages: List<String>,
+        onVerified: (List<String>) -> Map<String, Any?>,
+    ) {
+        val afterScript = TapVerifier.snapshotScript(expectation.appeared, expectation.disappeared, expectation.stateChanged)
+        val deadline = SystemClock.uptimeMillis() + expectation.timeoutMs
+        val settled = AtomicBoolean(false)
+        val cancelVerify = withTimeout(EVAL_TIMEOUT_MILLIS, once) { "요소 탭 검증 시간 초과 (timeout)" }
+        var lastSignals: List<String> = emptyList()
+
+        fun finishUnverified() {
+            if (!settled.compareAndSet(false, true)) return
+            cancelVerify()
+            RemoteRingLog.ring.add(RingLogKind.DOM_VERIFY, "unverified signals=${lastSignals.joinToString(",")}")
+            once.fail("탭 후 변화가 확인되지 않았습니다 (unverified: ${stages.joinToString(">")} → ${selector})")
+        }
+
+        fun attempt() {
+            if (settled.get()) return
+            runCatching {
+                view.evaluateJavascript(afterScript) { raw ->
+                    if (settled.get()) return@evaluateJavascript
+                    val after = TapSnapshot.fromMap(StateProbe.parse(raw))
+                    if (after != null) {
+                        val result = TapVerifier.evaluate(before, after, expectation)
+                        lastSignals = result.signals
+                        if (result.verified) {
+                            if (settled.compareAndSet(false, true)) {
+                                cancelVerify()
+                                RemoteRingLog.ring.add(RingLogKind.DOM_VERIFY, "verified signals=${result.signals.joinToString(",")}")
+                                once.succeed(onVerified(result.signals))
+                            }
+                            return@evaluateJavascript
+                        }
+                    }
+                    if (SystemClock.uptimeMillis() >= deadline) {
+                        finishUnverified()
+                    } else {
+                        mainHandler.postDelayed({ attempt() }, VERIFY_POLL_INTERVAL_MILLIS)
+                    }
+                }
+            }.onFailure {
+                if (SystemClock.uptimeMillis() >= deadline) finishUnverified()
+                else mainHandler.postDelayed({ attempt() }, VERIFY_POLL_INTERVAL_MILLIS)
+            }
+        }
+        attempt()
+    }
+
+    private fun tapResultMap(
+        parsed: Map<String, Any?>,
+        selector: String,
+        cssX: Float,
+        cssY: Float,
+        web: Point2,
+        info: com.kkabi.remoteweb.geometry.ViewportInfo,
+        screen: Point2,
+        stages: List<String>,
+        verified: Boolean,
+        signals: List<String>,
+    ): Map<String, Any?> = mapOf(
+        "coordinateSpace" to CoordinateSpace.WEBVIEW.wire,
+        "x" to web.x.roundToInt(),
+        "y" to web.y.roundToInt(),
+        "css" to linkedMapOf<String, Any?>(
+            "x" to round2(cssX),
+            "y" to round2(cssY),
+        ),
+        "screen" to linkedMapOf<String, Any?>(
+            "x" to screen.x.roundToInt(),
+            "y" to screen.y.roundToInt(),
+        ),
+        "viewport" to linkedMapOf<String, Any?>(
+            "width" to info.viewportWidthCss.roundToInt(),
+            "height" to info.viewportHeightCss.roundToInt(),
+        ),
+        "dpr" to info.dpr,
+        "scrollX" to info.scrollX,
+        "scrollY" to info.scrollY,
+        "tag" to parsed["tag"],
+        "text" to parsed["text"],
+        "scrolled" to (parsed["scrolled"] == true),
+        "clicked" to true,
+        "verified" to verified,
+        "verifySignals" to signals,
+        "stages" to stages,
+        "selector" to selector,
+    )
 
     private fun labelTapFailure(parsed: Map<String, Any?>, reason: String): String {
         val code = parsed["code"]?.toString()?.takeIf { it.isNotBlank() }
@@ -847,6 +1114,12 @@ class WebCommandRunner(
 
         /** `ACTION_DOWN` → `ACTION_UP` 간격(ms). 40~100ms 범위(P0-4). */
         const val TAP_HOLD_MILLIS = 50L
+
+        /** v0.7.1 — 탭 뒤 변화(DOM/URL/요소) 폴링 간격(ms). */
+        const val VERIFY_POLL_INTERVAL_MILLIS = 150L
+
+        /** v0.7.1 — batch 스텝 `skipIf` 확인의 대기 상한(ms). 넘기면 건너뛰지 않고 실행한다. */
+        const val SKIP_CHECK_TIMEOUT_MILLIS = 2_000L
 
         /**
          * 명령 타임아웃 전용 스레드 — 메인 핸들러·WebView 수명과 분리한다.

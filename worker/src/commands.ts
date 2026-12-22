@@ -71,6 +71,10 @@ export const MAX_BATCH_STEPS = 30;
 /** batch 전체 타임아웃 상한(ms). 앱도 같은 값으로 클램프한다. */
 export const MAX_BATCH_TIMEOUT_MS = 30_000;
 export const DEFAULT_BATCH_TIMEOUT_MS = 30_000;
+/** v0.7.1 — batch 스텝 하나가 일시 실패했을 때 다시 시도할 수 있는 최대 횟수. */
+export const MAX_STEP_RETRIES = 3;
+/** v0.7.1 — 스텝 재시도 전 대기 상한(ms). */
+export const MAX_STEP_RETRY_DELAY_MS = 5_000;
 
 /**
  * 원격 토렌트 명령(v0.5.0 PR A — 프로토콜·검증 계약).
@@ -134,6 +138,43 @@ export interface RelayResult {
   pickedUpAt?: number;
   executedAt?: number;
   reportedAt?: number;
+  /**
+   * v0.7.1 (선택) — 같은 commandId가 재배달돼 앱이 **다시 실행하지 않고 기존 결과를 재전송**한 것.
+   * `true`일 때만 싣는다(기존 결과와 같은 내용 — 결과 해시 비교에서는 제외한다).
+   */
+  duplicate?: boolean;
+  /**
+   * v0.7.1 (선택) — `batch` 완료 상태머신 요약(P0). 기존 `data`(스텝 배열) 계약은 그대로 두고
+   * 최상위 선택 필드로만 더한다. 모르는 소비자는 무시하면 된다.
+   */
+  batch?: BatchSummary;
+}
+
+/** `batch` 완료 상태머신 상태(v0.7.1 P0) — `app`의 BatchState와 같은 문자열. */
+export const BATCH_STATUS_VALUES = [
+  "IDLE",
+  "RUNNING",
+  "VERIFYING",
+  "COMPLETED",
+  "COMPLETED_WITH_ERRORS",
+  "FAILED",
+  "PAUSED",
+  "RESUMING",
+  "OLED_ON",
+] as const;
+export type BatchStatus = (typeof BATCH_STATUS_VALUES)[number];
+
+/** `batch` 결과 요약 — counts는 0 이상 정수, 시각은 epoch ms. */
+export interface BatchSummary {
+  batchId?: string;
+  status: BatchStatus;
+  expectedCount: number;
+  completedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  startedAt: number;
+  completedAt: number;
+  oledRequested: boolean;
 }
 
 /** 결과에 보존하는 v0.7.0 선택 타임스탬프 필드 이름. */
@@ -395,6 +436,14 @@ export function validateBatchArgs(args: Record<string, unknown>): string | null 
   ) {
     return "batch의 timeoutMs는 양수여야 합니다";
   }
+  // v0.7.1 — 완료 검증 뒤 자동 oled 전환 여부(기본 true)와 실패 항목이 있어도 COMPLETED_WITH_ERRORS에서
+  // 자동 전환할지(기본 false). 둘 다 있으면 불리언만 받는다.
+  if (args.autoOled !== undefined && typeof args.autoOled !== "boolean") {
+    return "batch의 autoOled는 true/false여야 합니다";
+  }
+  if (args.autoOledOnErrors !== undefined && typeof args.autoOledOnErrors !== "boolean") {
+    return "batch의 autoOledOnErrors는 true/false여야 합니다";
+  }
 
   for (let index = 0; index < steps.length; index += 1) {
     const error = validateBatchStep(steps[index], index);
@@ -430,6 +479,28 @@ export function validateBatchStep(raw: unknown, index: number): string | null {
   }
 
   const stepArgs = stepArgsOf(raw);
+  // v0.7.1 — 스텝 선택 옵션: skipIf(이미 완료된 요소면 건너뜀) · retries(일시 실패 재시도 0~3) · retryDelayMs(0~5000).
+  if (stepArgs.skipIf !== undefined) {
+    if (typeof stepArgs.skipIf !== "string" || stepArgs.skipIf.trim().length === 0) {
+      return `${label}의 skipIf는 비어 있지 않은 selector 문자열이어야 합니다`;
+    }
+    if (stepArgs.skipIf.length > 2_000) return `${label}의 skipIf가 너무 깁니다`;
+  }
+  if (stepArgs.retries !== undefined) {
+    if (typeof stepArgs.retries !== "number" || !Number.isInteger(stepArgs.retries) || stepArgs.retries < 0 || stepArgs.retries > MAX_STEP_RETRIES) {
+      return `${label}의 retries는 0~${MAX_STEP_RETRIES} 사이의 정수여야 합니다`;
+    }
+  }
+  if (stepArgs.retryDelayMs !== undefined) {
+    if (
+      typeof stepArgs.retryDelayMs !== "number" ||
+      !Number.isFinite(stepArgs.retryDelayMs) ||
+      stepArgs.retryDelayMs < 0 ||
+      stepArgs.retryDelayMs > MAX_STEP_RETRY_DELAY_MS
+    ) {
+      return `${label}의 retryDelayMs는 0~${MAX_STEP_RETRY_DELAY_MS} 사이의 숫자여야 합니다`;
+    }
+  }
   if (rawType === "wait") {
     const ms = stepArgs.ms;
     if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0 || ms > MAX_BATCH_TIMEOUT_MS) {
@@ -597,6 +668,19 @@ export function parseResultInput(body: unknown, now: number, maxDataChars = 8_00
     timestamps[field] = raw;
   }
 
+  // v0.7.1 (선택) — 중복 commandId 재전송 표시.
+  if (body.duplicate !== undefined && typeof body.duplicate !== "boolean") {
+    return bad("duplicate는 true/false여야 합니다");
+  }
+
+  // v0.7.1 (선택) — batch 완료 상태 요약.
+  let batchSummary: BatchSummary | undefined;
+  if (body.batch !== undefined && body.batch !== null) {
+    const parsedBatch = sanitizeBatchSummary(body.batch);
+    if (!parsedBatch.ok) return parsedBatch;
+    batchSummary = parsedBatch.value;
+  }
+
   return {
     ok: true,
     value: {
@@ -607,6 +691,50 @@ export function parseResultInput(body: unknown, now: number, maxDataChars = 8_00
       error: rawError,
       at: now,
       ...timestamps,
+      ...(body.duplicate === true ? { duplicate: true } : {}),
+      ...(batchSummary !== undefined ? { batch: batchSummary } : {}),
+    },
+  };
+}
+
+/** `POST /result`의 선택 `batch` 요약 검증(0 이상 정수·알려진 상태만). */
+export function sanitizeBatchSummary(raw: unknown): Parsed<BatchSummary> {
+  if (!isPlainObject(raw)) return bad("batch는 JSON 객체여야 합니다");
+  const status = pickEnum(raw.status, BATCH_STATUS_VALUES);
+  if (status === undefined) return bad(`batch.status는 ${BATCH_STATUS_VALUES.join(", ")} 중 하나여야 합니다`);
+  const counts: Record<"expectedCount" | "completedCount" | "failedCount" | "skippedCount", number> = {
+    expectedCount: 0,
+    completedCount: 0,
+    failedCount: 0,
+    skippedCount: 0,
+  };
+  for (const field of ["expectedCount", "completedCount", "failedCount", "skippedCount"] as const) {
+    const value = raw[field];
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+      return bad(`batch.${field}는 0 이상의 정수여야 합니다`);
+    }
+    counts[field] = value;
+  }
+  const times: Record<"startedAt" | "completedAt", number> = { startedAt: 0, completedAt: 0 };
+  for (const field of ["startedAt", "completedAt"] as const) {
+    const value = raw[field];
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      return bad(`batch.${field}는 0 이상의 epoch ms 숫자여야 합니다`);
+    }
+    times[field] = value;
+  }
+  if (typeof raw.oledRequested !== "boolean") return bad("batch.oledRequested는 true/false여야 합니다");
+  if (raw.batchId !== undefined && (typeof raw.batchId !== "string" || !ID_PATTERN.test(raw.batchId))) {
+    return bad("batch.batchId는 영문·숫자·-·_ 1~64자여야 합니다");
+  }
+  return {
+    ok: true,
+    value: {
+      ...(typeof raw.batchId === "string" ? { batchId: raw.batchId } : {}),
+      status,
+      ...counts,
+      ...times,
+      oledRequested: raw.oledRequested,
     },
   };
 }

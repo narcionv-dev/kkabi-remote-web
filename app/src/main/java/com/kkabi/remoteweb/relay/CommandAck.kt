@@ -53,6 +53,16 @@ data class CommandAckRecord(
     val reportedAtMillis: Long = 0L,
     val expiresAtMillis: Long = 0L,
     val error: String? = null,
+    /** v0.7.1 — 끝난 결과의 ok(아직 결과 전이면 null). 중복 commandId 재전송에 쓴다. */
+    val resultOk: Boolean? = null,
+    /** v0.7.1 — 끝난 결과의 error(성공이면 null). */
+    val resultError: String? = null,
+    /**
+     * v0.7.1 — 끝난 결과 본문(JSON). 크기가 [MAX_STORED_RESULT_CHARS] 이하일 때만 저장한다
+     * (스크린샷 base64 같은 큰 결과로 메모리가 불어나지 않게). 초과하면 null이고 재전송은
+     * [resultOk]·[resultError]만 담은 압축 본문으로 나간다.
+     */
+    val resultJson: String? = null,
 ) {
     /** `state` 응답의 `commandAck` 값. 토큰·페이지 내용 등 비밀은 담지 않는다. */
     fun toStateMap(): Map<String, Any?> = linkedMapOf(
@@ -136,6 +146,7 @@ class CommandAckTracker(
         state: AckState,
         error: String? = null,
         now: Long = clock(),
+        resultOk: Boolean? = null,
     ): CommandAckRecord? {
         val current = records[id] ?: return null
         if (current.state.terminal) return current
@@ -144,6 +155,12 @@ class CommandAckTracker(
             state = state,
             error = error,
             reportedAtMillis = now,
+            resultOk = resultOk ?: when (state) {
+                AckState.SUCCEEDED -> true
+                AckState.FAILED, AckState.TIMEOUT -> false
+                else -> current.resultOk
+            },
+            resultError = error,
             // 아직 실행 표시가 없는데 끝났다면 실행 시각을 지금으로 남긴다(타임라인 일관성).
             executedAtMillis = if (current.executedAtMillis > 0L) current.executedAtMillis else if (state == AckState.SUCCEEDED || state == AckState.FAILED || state == AckState.TIMEOUT) now else current.executedAtMillis,
         )
@@ -165,8 +182,35 @@ class CommandAckTracker(
             is CommandOutcome.Batch -> outcome.error
             is CommandOutcome.Failure -> outcome.error
         }
-        return onFinished(id, target, error, now)
+        val resultOk = when (outcome) {
+            is CommandOutcome.Success -> true
+            is CommandOutcome.Batch -> outcome.ok
+            is CommandOutcome.Failure -> false
+        }
+        return onFinished(id, target, error, now, resultOk = resultOk)
     }
+
+    /**
+     * v0.7.1 — 끝난 명령의 결과 본문을 기억한다(중복 commandId 재전송용).
+     * [MAX_STORED_RESULT_CHARS]보다 큰 본문은 저장하지 않는다(메모리 상한 유지).
+     */
+    @Synchronized
+    fun recordResultBody(id: String, body: String, ok: Boolean?, error: String?): CommandAckRecord? {
+        val current = records[id] ?: return null
+        val stored = body.takeIf { it.length <= MAX_STORED_RESULT_CHARS }
+        val updated = current.copy(
+            resultOk = ok ?: current.resultOk,
+            resultError = error ?: current.resultError,
+            resultJson = stored,
+        )
+        records[id] = updated
+        lastId = id
+        return updated
+    }
+
+    /** 같은 id의 이미 끝난 기록이면 돌려준다(중복 재배달 → 재실행 대신 기존 결과 재전송). */
+    @Synchronized
+    fun terminalFor(id: String): CommandAckRecord? = records[id]?.takeIf { it.state.terminal }
 
     /** 실행 전에 취소(CANCELLED). */
     @Synchronized
@@ -224,6 +268,9 @@ class CommandAckTracker(
 
     companion object {
         const val DEFAULT_CAPACITY = 200
+
+        /** 끝난 결과 본문을 기억하는 상한(문자). 200건 × 32K = 최대 약 6.4MB로 묶인다. */
+        const val MAX_STORED_RESULT_CHARS = 32_768
 
         /** 앱이 받은 뒤 이 시간 안에 끝내지 못하면 EXPIRED로 닫는다(10분). */
         const val DEFAULT_TTL_MILLIS = 10 * 60 * 1000L

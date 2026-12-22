@@ -6,6 +6,8 @@ import com.kkabi.remoteweb.state.DynamicPollPolicy
 import com.kkabi.remoteweb.state.PollPhase
 import com.kkabi.remoteweb.state.PollReport
 import com.kkabi.remoteweb.state.RemoteMode
+import com.kkabi.remoteweb.state.RemoteRingLog
+import com.kkabi.remoteweb.state.RingLogKind
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -122,6 +124,8 @@ class RelayPoller(
     private val ackTracker: CommandAckTracker = CommandAckTracker(),
     private val hints: () -> DeviceHints = { DeviceHints.UNKNOWN },
     private val commandGuardTimeoutMillis: Long = MAX_COMMAND_EXECUTION_MILLIS,
+    /** v0.7.1 — 결과 전송 실패 대비 로컬 대기열(상한 200, 비밀값 없음). */
+    private val resultQueue: ResultQueue = ResultQueue(),
 ) {
 
     private var thread: HandlerThread? = null
@@ -142,6 +146,13 @@ class RelayPoller(
     @Volatile
     private var standby: Boolean = false
 
+    /** v0.7.1 — 마지막으로 Worker에 성공(2xx) 응답을 받은 시각(epoch ms, 0이면 없음). ANDROID 연결 축에 쓴다. */
+    @Volatile
+    private var lastHttpOkAtMillis: Long = 0L
+
+    /** v0.7.1 — 링버퍼 폴링 기록을 상태 변화 때만 남기기 위한 마지막 폴링 결과. */
+    private var lastPollOutcome: String = ""
+
     val isRunning: Boolean get() = running.get()
 
     /** 유예 창 종료 시각(epoch ms). */
@@ -152,6 +163,12 @@ class RelayPoller(
 
     /** ACK 기록 스냅샷(테스트·진단용 — 비밀값 없음). */
     fun ackSnapshot(): List<CommandAckRecord> = ackTracker.snapshot()
+
+    /** v0.7.1 — 마지막 Worker 성공 응답 시각(ms, 0이면 아직 없음). */
+    fun lastHttpOkAtMillis(): Long = lastHttpOkAtMillis
+
+    /** v0.7.1 — 아직 못 보낸 결과 대기열 개수. */
+    fun queuedResultCount(): Int = resultQueue.size()
 
     /**
      * 지금 모드에서 실제로 다음 확인까지 기다릴 간격(ms).
@@ -217,9 +234,34 @@ class RelayPoller(
         // 오래된 RECEIVED/RUNNING 레코드는 EXPIRED로 정리(로컬만).
         ackTracker.expireStale(clock())
 
-        val response = clientFor(config).fetchNext(buildHints())
+        val client = clientFor(config)
+        // v0.7.1 — 못 보낸 결과가 있으면 먼저 재전송한다(성공한 것만 지우고, 실패하면 백오프 후 다시).
+        if (!resultQueue.isEmpty()) {
+            val flushed = flushResultQueue(client, config)
+            if (!flushed) {
+                val delayMillis = backoff.nextDelayMillis()
+                onStatus(
+                    RelayStatus.Error(
+                        reason = "결과 대기열 재전송 실패(${resultQueue.size()}건 남음)",
+                        atMillis = System.currentTimeMillis(),
+                        failures = backoff.attempt.coerceAtLeast(1),
+                        httpStatus = 0,
+                        nextDelayMillis = delayMillis,
+                    ),
+                )
+                schedule(delayMillis)
+                return
+            }
+        }
+
+        val response = client.fetchNext(buildHints())
         val httpStatus = httpStatusOf(response)
         val interval = intervalFor(config)
+        if (response is RelayResponse.Ok) {
+            markHttpOk()
+        } else if (response is RelayResponse.Failed && response.retryable) {
+            RemoteRingLog.ring.add(RingLogKind.NETWORK_OFFLINE, "poll failed: ${response.reason}")
+        }
         when (val step = PollPlanner.plan(response, recentIds)) {
             PollStep.Idle -> {
                 backoff.reset()
@@ -235,7 +277,17 @@ class RelayPoller(
 
             is PollStep.Skip -> {
                 backoff.reset()
-                // 이미 처리한 명령이 다시 왔을 때 — 다음 간격 규칙을 그대로 따른다.
+                // v0.7.1 — 이미 끝낸 commandId가 다시 내려오면 **재실행하지 않고 기존 결과를 재전송**한다(duplicate:true).
+                val duplicate = step.command
+                val record = duplicate?.let { ackTracker.terminalFor(it.id) }
+                if (duplicate != null && record != null) {
+                    backoff.reset()
+                    val body = ResultPayload.encodeDuplicate(record, duplicate, clock())
+                    RemoteRingLog.ring.add(RingLogKind.COMMAND_DUPLICATE, "resend result for ${duplicate.cmd.wire} id=${duplicate.id}")
+                    deliverResult(client, body, httpStatus, config)
+                    return
+                }
+                logPollOutcome("SKIP")
                 onStatus(
                     RelayStatus.Idle(
                         atMillis = System.currentTimeMillis(),
@@ -269,6 +321,14 @@ class RelayPoller(
                 val expiresAt = command.expiresAt ?: 0L
                 // idempotency: 이미 받은/처리한 commandId면 다시 실행하지 않는다.
                 if (!ackTracker.onReceived(command.id, command.cmd, issuedAt, expiresAt, now)) {
+                    // 이미 끝난 명령이면 기존 결과를 재전송한다(재실행 X). 아직 실행 중이면 그냥 건너뛴다.
+                    val record = ackTracker.terminalFor(command.id)
+                    if (record != null) {
+                        val body = ResultPayload.encodeDuplicate(record, command, now)
+                        RemoteRingLog.ring.add(RingLogKind.COMMAND_DUPLICATE, "resend result for ${command.cmd.wire} id=${command.id}")
+                        deliverResult(client, body, httpStatus, config)
+                        return
+                    }
                     onStatus(
                         RelayStatus.Idle(
                             atMillis = System.currentTimeMillis(),
@@ -279,6 +339,8 @@ class RelayPoller(
                     schedule(interval)
                     return
                 }
+                logPollOutcome("CMD")
+                RemoteRingLog.ring.add(RingLogKind.COMMAND_PICKUP, "${command.cmd.wire} id=${command.id}")
                 if (expiresAt > 0L && now > expiresAt) {
                     // 만료 명령 — 실행하지 않고 EXPIRED로 한 번만 보고한다.
                     val outcome = CommandOutcome.Failure("명령이 만료되었습니다 (EXPIRED)")
@@ -369,34 +431,124 @@ class RelayPoller(
             ack = ack,
             deviceStatus = buildHints().toResultFields(),
         )
+        // v0.7.1 — 같은 commandId 재배달 때 다시 실행 없이 재전송할 수 있게 결과 본문을 기억한다(상한 있음).
+        val outcomeOk = when (outcome) {
+            is CommandOutcome.Success -> true
+            is CommandOutcome.Batch -> outcome.ok
+            is CommandOutcome.Failure -> false
+        }
+        val outcomeError = when (outcome) {
+            is CommandOutcome.Success -> null
+            is CommandOutcome.Batch -> outcome.error
+            is CommandOutcome.Failure -> outcome.error
+        }
+        ackTracker.recordResultBody(command.id, body, outcomeOk, outcomeError)
+        deliverResult(client, body, httpStatus, latest, command.cmd, outcomeOk)
+    }
+
+    /**
+     * 결과 본문을 보낸다. 성공하면 지금 규칙대로 다음 폴링을 예약하고, 일시 실패면 버리지 않고
+     * [resultQueue]에 넣어 두었다가 다음 tick에서 먼저 재전송한다(v0.7.1).
+     */
+    private fun deliverResult(
+        client: RelayClient,
+        body: String,
+        httpStatus: Int,
+        config: RelayPollSettings? = settings(),
+        cmd: CommandName? = null,
+        ok: Boolean? = null,
+    ) {
         val response = client.postResult(body)
         if (response is RelayResponse.Failed) {
-            val delayMillis = if (response.retryable) {
-                backoff.nextDelayMillis()
+            if (response.retryable) {
+                val added = resultQueue.enqueue(body)
+                RemoteRingLog.ring.add(
+                    RingLogKind.RESULT_QUEUED,
+                    "${cmd?.wire ?: "result"} queued=${resultQueue.size()} added=$added",
+                )
+                RemoteRingLog.ring.add(RingLogKind.NETWORK_OFFLINE, "result post failed: ${response.reason}")
+                val delayMillis = backoff.nextDelayMillis()
+                onStatus(
+                    RelayStatus.Error(
+                        reason = "결과 전송 실패(대기열 보관 ${resultQueue.size()}건): ${response.reason}",
+                        atMillis = System.currentTimeMillis(),
+                        failures = backoff.attempt.coerceAtLeast(1),
+                        httpStatus = response.status,
+                        nextDelayMillis = delayMillis,
+                    ),
+                )
+                schedule(delayMillis)
             } else {
-                latest?.let { intervalFor(it) } ?: IDLE_INTERVAL_MILLIS
+                RemoteRingLog.ring.add(RingLogKind.RESULT_FAILED, "${cmd?.wire ?: "result"}: ${response.reason}")
+                val delayMillis = config?.let { intervalFor(it) } ?: IDLE_INTERVAL_MILLIS
+                onStatus(
+                    RelayStatus.Error(
+                        reason = "결과 전송 실패: ${response.reason}",
+                        atMillis = System.currentTimeMillis(),
+                        failures = backoff.attempt.coerceAtLeast(1),
+                        httpStatus = response.status,
+                        nextDelayMillis = delayMillis,
+                    ),
+                )
+                schedule(delayMillis)
             }
-            onStatus(
-                RelayStatus.Error(
-                    reason = "결과 전송 실패: ${response.reason}",
-                    atMillis = System.currentTimeMillis(),
-                    failures = backoff.attempt.coerceAtLeast(1),
-                    httpStatus = response.status,
-                    nextDelayMillis = delayMillis,
-                ),
-            )
-            schedule(delayMillis)
-        } else {
-            val delayMillis = latest?.let { intervalFor(it) } ?: IDLE_INTERVAL_MILLIS
-            onStatus(
-                RelayStatus.Idle(
-                    atMillis = System.currentTimeMillis(),
-                    httpStatus = httpStatusOf(response),
-                    nextDelayMillis = delayMillis,
-                ),
-            )
-            schedule(delayMillis)
+            return
         }
+        val status = httpStatusOf(response)
+        markHttpOk()
+        RemoteRingLog.ring.add(
+            RingLogKind.RESULT_SUCCESS,
+            "${cmd?.wire ?: "result"} ok=${ok ?: "?"} http=$status",
+        )
+        val delayMillis = config?.let { intervalFor(it) } ?: IDLE_INTERVAL_MILLIS
+        onStatus(
+            RelayStatus.Idle(
+                atMillis = System.currentTimeMillis(),
+                httpStatus = status,
+                nextDelayMillis = delayMillis,
+            ),
+        )
+        schedule(delayMillis)
+    }
+
+    /**
+     * 대기열의 못 보낸 결과를 FIFO로 재전송한다.
+     * 성공·재시도 불가(4xx)면 지우고 계속, 일시 실패면 거기서 멈추고 `false`를 돌려준다.
+     */
+    private fun flushResultQueue(client: RelayClient, config: RelayPollSettings): Boolean {
+        var sent = 0
+        while (!resultQueue.isEmpty() && sent < MAX_FLUSH_PER_TICK) {
+            val body = resultQueue.peek() ?: break
+            val response = client.postResult(body)
+            if (response is RelayResponse.Failed) {
+                if (response.retryable) return false
+                // 4xx(잘못된 본문·인증 오류)는 다시 보내도 같으므로 버린다.
+                resultQueue.removeFirst()
+                RemoteRingLog.ring.add(RingLogKind.RESULT_FAILED, "queued result dropped: ${response.reason}")
+                continue
+            }
+            resultQueue.removeFirst()
+            sent += 1
+            markHttpOk()
+            RemoteRingLog.ring.add(RingLogKind.RESULT_SUCCESS, "queued result resent (left=${resultQueue.size()})")
+        }
+        if (!resultQueue.isEmpty()) {
+            // 이번 tick에서 다 못 보냈으면 다음 tick에 이어서 보낸다.
+            return true
+        }
+        return true
+    }
+
+    private fun markHttpOk() {
+        val wasOffline = lastHttpOkAtMillis == 0L || clock() - lastHttpOkAtMillis > 30_000L
+        lastHttpOkAtMillis = clock()
+        if (wasOffline) RemoteRingLog.ring.add(RingLogKind.NETWORK_ONLINE, "worker reachable")
+    }
+
+    private fun logPollOutcome(outcome: String) {
+        if (outcome == lastPollOutcome) return
+        lastPollOutcome = outcome
+        RemoteRingLog.ring.add(RingLogKind.POLL, "poll $outcome")
     }
 
     /** 지금 설정(모드)과 유예 창·실행 여부로 정한 다음 확인 간격. */
@@ -442,5 +594,7 @@ class RelayPoller(
         const val POLL_INTERVAL_MILLIS = IDLE_INTERVAL_MILLIS
         /** 한 명령이 poller 안에서 붙잡힐 수 있는 최대 시간 — 넘기면 TIMEOUT으로 닫는다(batch 30초 상한 + 여유). */
         const val MAX_COMMAND_EXECUTION_MILLIS = 45_000L
+        /** v0.7.1 — 한 tick에서 대기열 결과를 재전송하는 최대 건수(긴 막힘 방지). */
+        const val MAX_FLUSH_PER_TICK = 5
     }
 }

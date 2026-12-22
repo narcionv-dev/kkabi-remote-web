@@ -35,6 +35,24 @@ object RemotePowerPlan {
         settings.copy(blackOverlay = enabled)
 
     /**
+     * v0.7.1 — `oled:true`를 목표 상태(BLACK_OVERLAY)로 만드는 idempotent 전이.
+     * 이미 목표 상태면 설정을 바꾸지 않고 `changed=false`를 돌려준다(실제 UI 조작 반복 금지).
+     */
+    data class OledTransition(val settings: ScreenAwakeSettings, val changed: Boolean)
+
+    fun oledTransition(settings: ScreenAwakeSettings, enabled: Boolean): OledTransition {
+        if (settings.blackOverlay == enabled) return OledTransition(settings, changed = false)
+        return OledTransition(settings.copy(blackOverlay = enabled), changed = true)
+    }
+
+    /**
+     * v0.7.1 — 서비스 정지(cleanup/onDestroy) 때 저장값에서 BLACK_OVERLAY를 지운다.
+     * 다시 Activity를 열었을 때 검은 화면이 남지 않게 한다(stale overlay 방지).
+     */
+    fun onServiceStop(settings: ScreenAwakeSettings): ScreenAwakeSettings =
+        if (settings.blackOverlay) settings.copy(blackOverlay = false) else settings
+
+    /**
      * `sleep` 뒤의 모드. [standby]가 true(기본값)면 저전력 대기, false면 지금 모드를 유지한다
      * (화면만 덮고 활성 폴링은 그대로).
      */
@@ -68,6 +86,11 @@ object RemotePowerPlan {
         commandAck: Map<String, Any?>? = null,
         watchdog: Map<String, Any?>? = null,
         secretBackend: String? = null,
+        screenState: ScreenState? = null,
+        health: Map<String, Any?>? = null,
+        ringLog: List<Map<String, Any?>>? = null,
+        traffic: Map<String, Any?>? = null,
+        powerGuard: Map<String, Any?>? = null,
     ): Map<String, Any?> {
         val data = linkedMapOf<String, Any?>(
             "serviceRunning" to serviceRunning,
@@ -86,6 +109,12 @@ object RemotePowerPlan {
         if (commandAck != null) data["commandAck"] = commandAck
         if (watchdog != null) data["watchdog"] = watchdog
         if (secretBackend != null) data["secretBackend"] = secretBackend
+        // v0.7.1 — 화면 축(ACTIVE/DIMMED/BLACK_OVERLAY/SCREEN_OFF)과 네 축 분리 health.
+        if (screenState != null) data["screenState"] = screenState.wire
+        if (health != null) data["health"] = health
+        if (ringLog != null) data["ringLog"] = ringLog
+        if (traffic != null) data["traffic"] = traffic
+        if (powerGuard != null) data["powerGuard"] = powerGuard
         // 토렌트 요약은 전달됐을 때만 싣는다(기존 호출부·테스트의 키 집합 유지).
         // 엔진이 없는 경우의 0 요약은 StateProbe.merge가 채운다.
         if (torrent != null) data["torrent"] = torrent.toStateMap()

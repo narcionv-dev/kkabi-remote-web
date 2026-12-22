@@ -33,13 +33,25 @@ import com.kkabi.remoteweb.relay.RelayPoller
 import com.kkabi.remoteweb.relay.RelaySettings
 import com.kkabi.remoteweb.relay.RelayStatus
 import com.kkabi.remoteweb.relay.RecentCommandIds
+import com.kkabi.remoteweb.relay.ResultQueue
 import com.kkabi.remoteweb.relay.SecretStoreFactory
+import com.kkabi.remoteweb.relay.SharedPrefsResultQueueStore
 import com.kkabi.remoteweb.relay.ServiceStartAction
 import com.kkabi.remoteweb.relay.ServiceStartPlan
 import com.kkabi.remoteweb.relay.WebCommandRunner
 import com.kkabi.remoteweb.state.FgsMode
 import com.kkabi.remoteweb.state.FgsTypePlan
 import com.kkabi.remoteweb.state.ActivityVisibility
+import com.kkabi.remoteweb.state.AndroidLink
+import com.kkabi.remoteweb.state.HealthPolicy
+import com.kkabi.remoteweb.state.PowerGuardPolicy
+import com.kkabi.remoteweb.state.PowerSample
+import com.kkabi.remoteweb.state.RemoteRingLog
+import com.kkabi.remoteweb.state.RingLogKind
+import com.kkabi.remoteweb.state.ScreenState
+import com.kkabi.remoteweb.state.TrafficPolicy
+import com.kkabi.remoteweb.state.WebViewHealth
+import com.kkabi.remoteweb.state.WorkerHealth
 import com.kkabi.remoteweb.state.DynamicPollPolicy
 import com.kkabi.remoteweb.state.NotificationThrottle
 import com.kkabi.remoteweb.state.PlaybackProbe
@@ -73,7 +85,14 @@ import com.kkabi.remoteweb.web.RemoteWebContainer
 import com.kkabi.remoteweb.web.ScreenAwakeStore
 import com.kkabi.remoteweb.web.ScreenCapture
 import com.kkabi.remoteweb.web.TorrentSettingsStore
+import android.content.IntentFilter
+import android.net.TrafficStats
+import android.os.BatteryManager
+import android.os.Process
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * 앱 범위 WebView를 붙잡고 화면이 꺼져도 재생·폴링이 이어지게 하는 Foreground Service.
@@ -166,6 +185,16 @@ class RemoteService : Service() {
     /** v0.7.0 P0-3 — commandId ACK 추적기(폴러보다 오래 살아 재시작 뒤에도 이력 유지). */
     private val commandAckTracker = CommandAckTracker()
 
+    /** v0.7.1 — 결과 전송 실패 대비 로컬 대기열(SharedPreferences, 상한 200, 비밀값 없음). */
+    private val resultQueue: ResultQueue by lazy { ResultQueue(SharedPrefsResultQueueStore(applicationContext)) }
+
+    /** v0.7.1 — watchdog 단계 변화를 링버퍼에 한 번만 남기기 위한 마지막 단계. */
+    private var lastWatchdogPhase: WatchdogPhase = WatchdogPhase.OK
+
+    /** v0.7.1 — TrafficStats 기준선(서비스 세션 시작 시점). -1이면 아직 없음. */
+    private var trafficSessionBaseRx: Long = -1L
+    private var trafficSessionBaseTx: Long = -1L
+
     /** 지금 동작 모드(활성 동적 0.75~7초 / 저전력 대기 30초). 저장값은 [RemoteModeStore]에 있다. */
     private var mode: RemoteMode = RemoteMode.DEFAULT
 
@@ -227,6 +256,12 @@ class RemoteService : Service() {
         stateListener = listener
         RemoteWebState.store.addListener(listener)
         publishPowerState()
+        // v0.7.1 — 세션 데이터 사용량 기준선. TrafficStats는 권한 없이 자기 UID 사용량을 준다.
+        runCatching {
+            trafficSessionBaseRx = TrafficStats.getUidRxBytes(Process.myUid())
+            trafficSessionBaseTx = TrafficStats.getUidTxBytes(Process.myUid())
+        }
+        RemoteRingLog.ring.add(RingLogKind.SERVICE_START, "service created")
         // watchdog 알림 배선 — Activity·Window 참조 없이 람다만 넘긴다(onDestroy에서 해제).
         RemoteWebContainer.setPageFinishedObserver {
             watchdogHandler?.post { watchdog.onPingOk(System.currentTimeMillis()) }
@@ -379,7 +414,13 @@ class RemoteService : Service() {
         torrentStopDispatcher.dispatch(torrentManager)
         RemoteWebContainer.destroy()
         releaseLocks()
-        val screen = ScreenAwakeStore.load(this)
+        // v0.7.1 — 서비스 정지 시 BLACK_OVERLAY 저장값을 반드시 지운다(stale overlay 방지).
+        // 이게 없으면 서비스를 멈춘 뒤 Activity를 열었을 때 저장된 blackOverlay=true 때문에 검은 화면이 남았다.
+        val screenBefore = ScreenAwakeStore.load(this)
+        val screen = RemotePowerPlan.onServiceStop(screenBefore)
+        if (screen != screenBefore) ScreenAwakeStore.save(this, screen)
+        lastWatchdogPhase = WatchdogPhase.OK
+        RemoteRingLog.ring.add(RingLogKind.SERVICE_STOP, "service cleanup")
         RemoteWebState.store.update {
             it.copy(
                 phase = ServicePhase.IDLE,
@@ -391,9 +432,10 @@ class RemoteService : Service() {
                 pageError = "",
                 torrentSummary = null,
                 // 화면 꺼짐 방지·모드 저장값은 남기고 표시만 현재 값으로 맞춘다(밝기는 다음 render에서 -1f).
+                // blackOverlay는 서비스 정지와 함께 내린다.
                 screenAwake = screen.keepScreenOn,
                 dimScreen = screen.dimScreen,
-                blackOverlay = screen.blackOverlay,
+                blackOverlay = false,
                 mode = mode,
             )
         }
@@ -470,6 +512,7 @@ class RemoteService : Service() {
             onStatus = { status -> publishRelayStatus(status) },
             ackTracker = commandAckTracker,
             hints = { currentDeviceHints() },
+            resultQueue = resultQueue,
         )
         poller = created
         created.start()
@@ -549,18 +592,42 @@ class RemoteService : Service() {
         return currentStatus()
     }
 
-    /** `oled`: BLACK_OVERLAY만 켜고/끈다(폴링 모드·화면 꺼짐 방지 설정은 유지). */
+    /**
+     * `oled`: BLACK_OVERLAY만 켜고/끈다(폴링 모드·화면 꺼짐 방지 설정은 유지).
+     *
+     * v0.7.1 — **idempotent**: 목표 상태가 이미 BLACK_OVERLAY(또는 이미 꺼짐)면 설정을 다시 쓰거나
+     * UI를 다시 건드리지 않고 성공으로 돌려준다(`idempotent:true`, `alreadyInState:true`).
+     * `oled:true`가 여러 번·재연결 뒤에 다시 와도 안전하다.
+     */
     private fun applyOled(enabled: Boolean): Map<String, Any?> {
-        val next = RemotePowerPlan.onOled(ScreenAwakeStore.load(this), enabled)
-        ScreenAwakeStore.save(this, next)
+        val current = ScreenAwakeStore.load(this)
+        val transition = RemotePowerPlan.oledTransition(current, enabled)
+        val targetState = HealthPolicy.screenState(
+            active = ActivityVisibility.visible,
+            running = lifecycle.phase != ServicePhase.IDLE && lifecycle.phase != ServicePhase.STOPPING,
+            settings = transition.settings,
+        )
+        if (!transition.changed) {
+            return linkedMapOf<String, Any?>(
+                "idempotent" to true,
+                "alreadyInState" to true,
+                "screenState" to targetState.wire,
+            ).also { it.putAll(currentStatus()) }
+        }
+        ScreenAwakeStore.save(this, transition.settings)
         RemoteWebState.store.update {
             it.copy(
-                dimScreen = next.dimScreen,
-                blackOverlay = next.blackOverlay,
+                dimScreen = transition.settings.dimScreen,
+                blackOverlay = transition.settings.blackOverlay,
                 lastCommand = if (enabled) "원격 BLACK_OVERLAY ON" else "원격 BLACK_OVERLAY OFF",
             )
         }
-        return currentStatus()
+        RemoteRingLog.ring.add(if (enabled) RingLogKind.OLED_ON else RingLogKind.OLED_OFF, "oled enabled=$enabled")
+        return linkedMapOf<String, Any?>(
+            "idempotent" to true,
+            "alreadyInState" to false,
+            "screenState" to targetState.wire,
+        ).also { it.putAll(currentStatus()) }
     }
 
     /** `standby`·`resume`: 화면 설정은 그대로 두고 폴링 간격만 바꾼다. */
@@ -589,8 +656,20 @@ class RemoteService : Service() {
             ?: DynamicPollPolicy.intervalMillis(System.currentTimeMillis(), 0L, false, mode.standby)
         val screen = ScreenAwakeStore.load(this)
         val snapshot = RemoteWebState.store.snapshot()
+        val running = lifecycle.phase != ServicePhase.IDLE && lifecycle.phase != ServicePhase.STOPPING
+        val now = System.currentTimeMillis()
+        val screenState = HealthPolicy.screenState(ActivityVisibility.visible, running, screen)
+        val watchdogPhase = watchdog.status().phase
+        val webviewHealth = HealthPolicy.webViewHealth(RemoteWebContainer.isAlive(), watchdogPhase)
+        val lastOkAt = activePoller?.lastHttpOkAtMillis()?.takeIf { it > 0L }
+        val health = HealthPolicy.healthMap(
+            worker = HealthPolicy.workerHealth(lastOkAt, now),
+            android = HealthPolicy.androidLink(lastOkAt, now),
+            webview = webviewHealth,
+            screen = screenState,
+        )
         return RemotePowerPlan.statusData(
-            serviceRunning = lifecycle.phase != ServicePhase.IDLE && lifecycle.phase != ServicePhase.STOPPING,
+            serviceRunning = running,
             screenAwake = screen.keepScreenOn,
             mode = mode,
             activityVisible = ActivityVisibility.visible,
@@ -604,28 +683,73 @@ class RemoteService : Service() {
             commandAck = commandAckTracker.last()?.toStateMap(),
             watchdog = watchdog.status().toStateMap(),
             secretBackend = runCatching { SecretStoreFactory.get(this).backend }.getOrNull(),
+            screenState = screenState,
+            health = health,
+            ringLog = RemoteRingLog.ring.toStateList(),
+            traffic = trafficStatus(),
+            powerGuard = powerGuardStatus(),
         )
     }
 
-    /** `GET /next`·`POST /result`에 싣는 선택 기기 상태 힌트(v0.7.0 Worker `/status`용 — KV 쓰기 0). */
+    /** v0.7.1 P2 최소 — UID 데이터 사용량(세션·오늘 RX/TX, 바이트). 권한 없음. */
+    private fun trafficStatus(): Map<String, Any?>? = runCatching {
+        val rx = TrafficStats.getUidRxBytes(Process.myUid())
+        val tx = TrafficStats.getUidTxBytes(Process.myUid())
+        if (rx < 0 || tx < 0) return null
+        if (trafficSessionBaseRx < 0 || trafficSessionBaseTx < 0) {
+            trafficSessionBaseRx = rx
+            trafficSessionBaseTx = tx
+        }
+        val prefs = applicationContext.getSharedPreferences("device_telemetry", Context.MODE_PRIVATE)
+        val todayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        if (prefs.getString("traffic_day", null) != todayKey) {
+            prefs.edit()
+                .putString("traffic_day", todayKey)
+                .putLong("today_base_rx", rx)
+                .putLong("today_base_tx", tx)
+                .apply()
+        }
+        val baseRx = prefs.getLong("today_base_rx", rx)
+        val baseTx = prefs.getLong("today_base_tx", tx)
+        TrafficPolicy.snapshot(
+            totalRx = rx,
+            totalTx = tx,
+            sessionBaseRx = trafficSessionBaseRx,
+            sessionBaseTx = trafficSessionBaseTx,
+            todayBaseRx = baseRx,
+            todayBaseTx = baseTx,
+        ).toStateMap()
+    }.getOrNull()
+
+    /** v0.7.1 P2 최소 — 배터리·충전·발열 참고값(동작 개입 없음, 관찰만). */
+    private fun powerGuardStatus(): Map<String, Any?>? = runCatching {
+        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        val percent = if (level >= 0 && scale > 0) level * 100 / scale else 100
+        val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { getSystemService(PowerManager::class.java)?.currentThermalStatus }.getOrNull() ?: 0
+        } else {
+            0
+        }
+        PowerGuardPolicy.evaluate(PowerSample(batteryPercent = percent, charging = charging, thermalStatus = thermal))
+    }.getOrNull()
+
+    /**
+     * `GET /next`·`POST /result`에 싣는 선택 기기 상태 힌트(v0.7.0 Worker `/status`용 — KV 쓰기 0).
+     * v0.7.1 — WEBVIEW·SCREEN 축을 [HealthPolicy]로 분리해 계산한다(서로를 대신하지 않는다).
+     */
     private fun currentDeviceHints(): DeviceHints {
         val running = lifecycle.phase == ServicePhase.RUNNING || lifecycle.phase == ServicePhase.STARTING
-        val webview = when {
-            !RemoteWebContainer.isAlive() -> "UNKNOWN"
-            else -> when (watchdog.status().phase) {
-                WatchdogPhase.OK, WatchdogPhase.RECOVERED, WatchdogPhase.PING -> "READY"
-                WatchdogPhase.RELOAD, WatchdogPhase.RECREATE, WatchdogPhase.HUNG -> "HUNG"
-            }
-        }
-        val screen = when {
-            ScreenAwakeStore.load(this).blackOverlay -> "BLACK_OVERLAY"
-            ActivityVisibility.visible -> "VISIBLE"
-            else -> "OFF"
-        }
+        val webviewHealth = HealthPolicy.webViewHealth(RemoteWebContainer.isAlive(), watchdog.status().phase)
+        val webview = if (!RemoteWebContainer.isAlive()) "UNKNOWN" else HealthPolicy.webViewHint(webviewHealth)
+        val screenState = HealthPolicy.screenState(ActivityVisibility.visible, running, ScreenAwakeStore.load(this))
         return DeviceHints(
             process = if (running) "RUNNING" else "STOPPED",
             webview = webview,
-            screen = screen,
+            screen = HealthPolicy.screenHint(screenState),
         )
     }
 
@@ -658,6 +782,7 @@ class RemoteService : Service() {
                 val running = lifecycle.phase == ServicePhase.RUNNING
                 val now = System.currentTimeMillis()
                 val action = watchdog.onTick(now, running = running, webViewAlive = RemoteWebContainer.isAlive())
+                logWatchdogTransition(watchdog.status().phase)
                 when (action) {
                     WatchdogAction.SEND_PING -> {
                         watchdog.onPingSent(now)
@@ -689,6 +814,19 @@ class RemoteService : Service() {
         watchdogThread?.quitSafely()
         watchdogThread = null
         watchdog.reset()
+        lastWatchdogPhase = WatchdogPhase.OK
+    }
+
+    /** v0.7.1 — watchdog 단계가 HUNG/PAUSED/RECOVERED로 바뀔 때만 링버퍼에 남긴다. */
+    private fun logWatchdogTransition(phase: WatchdogPhase) {
+        if (phase == lastWatchdogPhase) return
+        when (phase) {
+            WatchdogPhase.HUNG -> RemoteRingLog.ring.add(RingLogKind.WATCHDOG_HUNG, "watchdog HUNG (streak=${watchdog.status().recoveryStreak})")
+            WatchdogPhase.PAUSED -> RemoteRingLog.ring.add(RingLogKind.WATCHDOG_PAUSED, "watchdog PAUSED — 수동 복귀 필요(서비스 재시작·resume)")
+            WatchdogPhase.RECOVERED -> RemoteRingLog.ring.add(RingLogKind.WATCHDOG_RECOVERED, "watchdog RECOVERED")
+            else -> Unit
+        }
+        lastWatchdogPhase = phase
     }
 
     /** JS ping 한 줄 — 응답(콜백)이 오면 watchdog 스레드에 onPingOk를 알린다. */

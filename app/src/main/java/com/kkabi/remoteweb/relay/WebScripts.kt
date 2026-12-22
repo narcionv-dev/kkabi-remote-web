@@ -89,16 +89,44 @@ object WebScripts {
      *
      * 실패는 표준 reason(`code`)으로 돌려준다:
      * `not_found`(없음·형식 오류) · `in_iframe`(상위 문서에 없고 iframe 존재) · `not_visible`(크기 0·숨김) ·
-     * `offscreen`(뷰포트 밖) · `obscured_by`(다른 요소가 덮음 — `coveredBy`에 덮은 태그).
+     * `offscreen`(뷰포트 밖) · `obscured_by`(다른 요소가 덮음 — `coveredBy`에 덮은 태그) ·
+     * `disabled`(v0.7.1 — `el.disabled` 또는 `aria-disabled="true"`).
+     *
+     * v0.7.1 — 탭 **전** 페이지 스냅샷(`before`)도 함께 돌려준다(클릭 검증용 — `TapVerifier`가 탭 뒤
+     * 스냅샷과 비교한다). 선택 인자 appeared·disappeared·stateSelector는 스냅샷에서 볼 요소다.
      */
-    fun tapSelectorScript(selector: String): String =
-        "(function(){" +
+    fun tapSelectorScript(
+        selector: String,
+        appeared: String? = null,
+        disappeared: String? = null,
+        stateSelector: String? = null,
+    ): String {
+        val appearedLit = appeared?.let { quote(it) } ?: "null"
+        val disappearedLit = disappeared?.let { quote(it) } ?: "null"
+        val stateLit = stateSelector?.let { quote(it) } ?: "null"
+        return "(function(){" +
             "var sel=" + quote(selector) + ";" +
             "var el=null;try{el=document.querySelector(sel);}catch(e){return JSON.stringify({ok:false,code:'not_found',reason:'selector 형식 오류',selectorError:true});}" +
             "if(!el){" +
             "var hasFrame=false;try{hasFrame=document.querySelectorAll('iframe,frame').length>0;}catch(e){}" +
             "if(hasFrame){return JSON.stringify({ok:false,code:'in_iframe',reason:'요소가 iframe 안에 있을 수 있습니다(상위 문서에서 찾지 못했습니다)'});}" +
             "return JSON.stringify({ok:false,code:'not_found',reason:'요소를 찾지 못했습니다'});}" +
+            "var dis=false;try{dis=(el.disabled===true)||(String(el.getAttribute('aria-disabled')||'').toLowerCase()==='true');}catch(e){}" +
+            "if(dis){return JSON.stringify({ok:false,code:'disabled',reason:'요소가 비활성화 상태입니다'});}" +
+            "function q(s){if(!s)return null;try{return document.querySelector(s);}catch(e){return null;}}" +
+            "function st(x){if(!x)return '';return [String(x.tagName||''),x.disabled?'1':'0',x.checked?'1':'0'," +
+            "String(x.getAttribute&&x.getAttribute('aria-disabled')||'')," +
+            "String(x.getAttribute&&x.getAttribute('aria-expanded')||'')," +
+            "String(x.className||''),String(x.innerText||'').length].join('|');}" +
+            "var body0=document.body?String(document.body.innerText||''):'';" +
+            "var sample0=body0.slice(0,4000);var h0=2166136261;" +
+            "for(var i0=0;i0<sample0.length;i0++){h0^=sample0.charCodeAt(i0);h0=Math.imul(h0,16777619)>>>0;}" +
+            "var ae0=document.activeElement||null;var chk0=0;" +
+            "try{chk0=document.querySelectorAll('input:checked').length;}catch(e){}" +
+            "var before={url:String(location.href||''),title:String(document.title||''),textLen:body0.length," +
+            "domHash:(h0>>>0).toString(16),active:ae0?String(ae0.tagName||'')+'#'+String(ae0.id||''):'',checked:chk0," +
+            "scrollX:Math.round(window.scrollX||0),scrollY:Math.round(window.scrollY||0)," +
+            "appeared:!!q(" + appearedLit + "),disappeared:!q(" + disappearedLit + "),state:st(q(" + stateLit + "))};" +
             "var bx=Number(window.scrollX)||0,by=Number(window.scrollY)||0;" +
             "try{el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});}catch(e){try{el.scrollIntoView({block:'center',inline:'center'});}catch(e2){}}" +
             "var scrolled=(Math.abs((Number(window.scrollX)||0)-bx)>0.5)||(Math.abs((Number(window.scrollY)||0)-by)>0.5);" +
@@ -120,7 +148,9 @@ object WebScripts {
             "x:cx,y:cy,scrolled:scrolled," +
             "viewport:{width:(Number(window.innerWidth)||0),height:(Number(window.innerHeight)||0)}," +
             "visualViewport:vv?{width:vw,height:vh,offsetLeft:ox,offsetTop:oy,scale:(Number(vv.scale)||0)}:null," +
-            "dpr:(Number(window.devicePixelRatio)||0),scrollX:(Number(window.scrollX)||0),scrollY:(Number(window.scrollY)||0)});})()"
+            "dpr:(Number(window.devicePixelRatio)||0),scrollX:(Number(window.scrollX)||0),scrollY:(Number(window.scrollY)||0)," +
+            "before:before});})()"
+    }
 
     /**
      * `scroll` 명령 스크립트. [selector]가 있으면 그 요소를 화면 가운데로 가져오고,

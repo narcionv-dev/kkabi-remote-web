@@ -2,6 +2,88 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-22 · v0.7.1 무인 안정화 (`0.7.1` / `versionCode 9`) · `feat/v071-unattended-stability`
+
+**범위**: `kkabi-remote-web v0.7.1 무인 안정화 개발 프롬프트`(1,062줄) — P0(필수) + P1(핵심) 구현, P2는 관찰 유틸·테스트 계획만. `main` `4c002b7`(`v0.7.0`) 기준.
+`AndroidManifest.xml` 변경 0줄(권한 7종 유지, `SYSTEM_ALERT_WINDOW` 추가 없음), Bearer/SecretStore/비밀값 로그 0건 유지, `/status` KV write 0회 정책 유지.
+기존 `tap_selector`·`click`·`BLACK_OVERLAY`·`WebViewWatchdog`·`CommandAckTracker` 삭제 없이 확장만 했다.
+
+### P0
+
+- **Batch 완료 상태머신 (`relay/BatchState.kt` 신규)** — `IDLE → RUNNING → VERIFYING → COMPLETED / COMPLETED_WITH_ERRORS`, 일시 실패 재시도는 `PAUSED → RESUMING → RUNNING`, 중단·시간 초과·검증 실패는 `FAILED`, 완료 뒤 자동 덮개는 `OLED_ON`. `verify()`가 *예정 == 완료+실패+건너뜀*, 대기 재시도·대기 명령 0, 마지막 결과 확인을 모두 요구한다. 결과 요약은 `POST /result`의 선택 최상위 필드 `batch` = `{ batchId, status, expectedCount, completedCount, failedCount, skippedCount, startedAt, completedAt, oledRequested }`(기존 `data` 스텝 배열 계약 유지). `BatchPolicy`에 `verifyResults()`, `shouldAutoOled()`, 스텝 옵션 `skipIf`·`retries`(0~3)·`retryDelayMs`(0~5000), batch 옵션 `autoOled`(기본 true)·`autoOledOnErrors`(기본 false) 파싱 추가. `WebCommandRunner.batch()`가 실제로 이 상태머신을 구동한다.
+- **완료 검증 후에만 자동 `oled:true`** — `BatchPolicy.shouldAutoOled`: `COMPLETED`(또는 `autoOledOnErrors`가 켜진 `COMPLETED_WITH_ERRORS`) AND `expected == completed+failed+skipped` AND `pendingCommands == 0` AND `pendingRetries == 0` AND `verified`. `FAILED`·`PAUSED`에서는 호출하지 않는다. 실제 `DeviceControl.oled(true)` 호출은 검증 통과 뒤 한 번뿐이며, 제어 창구가 없으면 성공을 주장하지 않고 `FAILED`로 닫는다.
+- **OLED idempotency (`RemotePowerPlan.oledTransition`)** — `oled:true`는 목표 상태 `BLACK_OVERLAY`로 만드는 idempotent 연산. 이미 목표 상태면 `changed=false`로 저장·스냅샷 갱신을 생략하고 `idempotent:true`·`alreadyInState:true`·`screenState`를 붙여 성공을 돌려준다. `oled:false`도 동일.
+- **BLACK_OVERLAY 생명주기 수정** — `ScreenAwakePolicy.plan()`이 서비스가 실행 중이 아닐 때(`running=false`) `blackOverlay` 저장값과 무관하게 덮개를 내리고 밝기를 `-1f`로 원복한다. `RemoteService.cleanup()`이 `RemotePowerPlan.onServiceStop()`으로 저장값 `blackOverlay`를 지우고 스냅샷도 `false`로 맞춘다 — “Service stop → Activity 표시 → 검은 화면”이 남지 않는다. `MainActivity.onPause()`에서도 창 상태를 재적용한다(기존 `onCreate/onStart/onResume/onStop/onDestroy/recreate` 경로와 함께).
+- **화면 상태 분리 (`state/HealthState.kt` 신규)** — `ScreenState` `ACTIVE` / `DIMMED` / `BLACK_OVERLAY` / `SCREEN_OFF`. `BLACK_OVERLAY`여도 `keepScreenOn=true`(Activity 유지, `visibilityState=visible`)라 실제 화면 OFF와 섞지 않는다. `state` 응답에 `screenState`를 추가.
+- **Command idempotency** — `CommandAckTracker`에 `resultOk`·`resultError`·`resultJson`(항목당 32,768자 상한, 상한 200건 유지) 추가, `terminalFor(id)`, `recordResultBody()`. `RelayPoller`가 끝난 `commandId`의 재배달(`PollStep.Skip.command` 또는 `onReceived=false`+끝 상태)을 받으면 재실행 없이 `ResultPayload.encodeDuplicate()`로 기존 결과를 `duplicate:true`와 함께 재전송한다(너무 큰 결과는 `ok`·`error`·`state` 압축 본문). `PollPlanner.Skip`이 명령을 함께 싣는다. Worker `POST /cmd`는 같은 id가 이미 대기 중이면 `duplicate:true`로 한 번만 넣고(put 추가 0), `POST /result`는 `duplicate:true`를 응답에 돌려준다(내용 해시에서 `duplicate` 제외 → KV put 0).
+- **명령 계약 단일화** — `contracts/commands.json`(allowed 20·batchStepCommands 15·maxBatchSteps 30·maxBatchTimeoutMs 30000) 신규. Worker `src/contract.ts`의 `checkContract` + `worker.test.ts`, Android `relay/CommandContract.kt` + `CommandContractTest`가 같은 JSON을 읽어 양방향 불일치(한쪽에만 있는 명령·스텝·상한 차이)를 테스트 실패로 잡는다. Worker `validateArgs`/`validateBatchArgs`가 `autoOled`·`autoOledOnErrors`·스텝 옵션과 결과 `batch` 요약을 검증한다.
+
+### P1
+
+- **네트워크 Result Queue (`relay/ResultQueue.kt` 신규)** — `ResultQueue(store)` 상한 200건·전체 2,000,000자·항목 1,000,000자(초과 시 `data=null` 요약으로 보관), FIFO. `SharedPrefsResultQueueStore`로 앱 전용 SharedPreferences(`result_queue`)에 저장. `RelayPoller`가 `POST /result` 일시 실패(재시도 가능) 시 버리지 않고 넣어 두었다가 다음 tick에서 먼저 최대 5건씩 재전송하고 성공·4xx만 지운다. 비밀값은 담지 않고 로그도 남기지 않는다.
+- **WebView Watchdog 복구 백오프** — `WebViewWatchdog`에 `WatchdogPhase.PAUSED`, `backoffDelays`(기본 `[0, 10초, 30초, 2분]`), `stableResetMillis`(5분), `resume()`, `recoveryStreak`. 연속 복구 1회차 즉시 → 2회차 10초 → 3회차 30초 → 4회차 2분 대기 → 5회차 `PAUSED`(무한 recreate 방지). `onRenderProcessGone`도 매 크래시를 streak으로 세어 반복 crash → `PAUSED`. 5분 정상이면 counter 초기화. `HUNG → RECOVERED` 구조와 `reload 1회 → recreate 1회` 순서 유지.
+- **`tap_selector` 단계 세분화·클릭 검증 (`relay/TapVerify.kt` 신규)** — 스크립트에 `disabled` 표준 reason과 탭 전 스냅샷(`before`) 추가. `WebCommandRunner.tapSelector()`가 `stages`(`resolved→visible→enabled→in_viewport→coordinates→dispatched→verified`)를 남기고, 탭 뒤 `TapVerifier.snapshotScript`를 150ms 간격으로 폴링해 `url_changed`/`dom_changed`/`appeared`/`disappeared`/`state_changed` 중 하나(auto, 기본 `verifyTimeoutMs` 1500) 또는 명시 `verify:{…}` 기대를 확인해야 성공한다. 확인 못 하면 `unverified` 실패(`verify:false`로만 끔). 좌표 계산은 기존 `geometry/Viewport.kt`(`CoordinateMapper`·`ViewportCache`)를 그대로 단일 진실 공급원으로 쓴다.
+- **Ring Buffer 로그 (`state/RingLog.kt` 신규)** — 메모리 링버퍼(기본 200·디스크 누적 없음), 종류 `POLL`·`COMMAND_PICKUP`·`COMMAND_DUPLICATE`·`TAP_SELECTOR`·`DOM_VERIFY`·`RESULT_SUCCESS`·`RESULT_FAILED`·`RESULT_QUEUED`·`BATCH_STATE`·`WATCHDOG_HUNG`·`WATCHDOG_RECOVERED`·`WATCHDOG_PAUSED`·`OLED_ON`·`OLED_OFF`·`NETWORK_OFFLINE`·`NETWORK_ONLINE`·`SERVICE_START`·`SERVICE_STOP`. `sanitize()`가 Bearer/Basic·토큰·쿠키·세션·비밀번호 꼴을 지우고 160자로 자른다. `state.ringLog`로 최근 200개를 싣는다.
+- **Health 축 분리 (`HealthPolicy`)** — `WORKER ONLINE/STALE/OFFLINE`, `ANDROID CONNECTED/DISCONNECTED`, `WEBVIEW HEALTHY/HUNG/RECOVERING`, `SCREEN ACTIVE/DIMMED/BLACK_OVERLAY/SCREEN_OFF`를 따로 계산해 `state.health`로 싣고, `GET /next`·`POST /result` 힌트도 이 축에서 파생한다. “Worker ONLINE이면 WebView도 건강하다”처럼 한 축을 다른 축으로 가정하지 않는다.
+
+### P2 (이번 버전은 최소 유틸·계획만)
+
+- `state/DeviceTelemetry.kt` — `TrafficPolicy`(세션·오늘 RX/TX 델타, 날짜 바뀜 시 기준선 재설정, 음수 금지)와 `PowerGuardPolicy`(배터리·충전·발열 참고 등급 `OK/WARN/CRITICAL`). 서비스가 `state.traffic`·`state.powerGuard`로 **관찰만** 한다(동작 개입 없음).
+- 장시간 메모리 테스트 계획(v0.7.1 후속 실기기 절차): 기존 10회 open/close `dumpsys meminfo`에 더해, 무인 실행 5분·30분·1시간·3시간·6시간+ 시점마다 `Pss Total`·`Private Dirty`·`Native Heap`·`Dalvik Heap`·`WebView Renderer`를 기록한다. 수치가 일정 수준에서 평탄화되면 정상 캐시 증가로 보고, 계속 상승하는 경우에만 누수로 판정한다. 결과는 실기기 검증 뒤 이 파일에 기록한다.
+- Durable Objects 전환은 v0.8.x 검토 사항으로 남긴다(`/status`는 지금처럼 isolate-memory·`volatile:true`·`observationSource:"isolate_memory"`, KV write 0회).
+
+### 변경 파일
+
+- Android 신규: `relay/BatchState.kt`, `relay/CommandContract.kt`, `relay/ResultQueue.kt`, `relay/TapVerify.kt`, `state/HealthState.kt`, `state/RingLog.kt`, `state/DeviceTelemetry.kt`
+- Android 수정: `relay/BatchPolicy.kt`, `relay/CommandAck.kt`, `relay/CommandOutcome.kt`, `relay/PollPlanner.kt`, `relay/RelayPoller.kt`, `relay/WebCommandRunner.kt`, `relay/WebScripts.kt`, `service/RemoteService.kt`, `state/RemotePowerPlan.kt`, `state/ScreenAwake.kt`, `state/WebViewWatchdog.kt`, `ui/MainActivity.kt`, `app/build.gradle.kts`(`versionCode 9`·`versionName "0.7.1"`)
+- Android 테스트 신규: `CommandContractTest`, `BatchStateMachineTest`, `CommandDuplicateTest`, `ResultQueueTest`, `TapVerifyTest`, `WatchdogBackoffTest`, `ScreenOverlayLifecycleTest`, `HealthPolicyTest`, `RingLogTest`, `DeviceTelemetryTest`, `OledIdempotencyTest` / 수정: `RemotePowerPlanTest`(v0.7.1 stale overlay 방지 기대값으로 갱신)
+- Worker 신규: `contracts/commands.json`(저장소 루트), `worker/src/contract.ts` / 수정: `worker/src/commands.ts`, `worker/src/store.ts`, `worker/src/index.ts`, `worker/test/worker.test.ts`, `worker/package.json`(0.7.1)
+
+### 실기기 실측 피드백 반영 (2026-12-22 · 주민균 님 측 `v0.7.0` 테스트)
+
+- **확인된 동작**: `tap_selector` 20건 연속 클릭 성공. `oled {"enabled":true}` → `ok:true`·`blackOverlay:true`·`lightMode:true`·`dimScreen:true`·`brightnessApplied:0.004`·`activityVisible:true`·`screenAwake:true`·`pollIntervalMillis:750`·`watchdog.phase:"OK"`.
+- **`GET /status` isolate 분산 실측**: `/next` 처리 isolate와 `/status` 조회 isolate가 달라 기기 정상인데 `observed:false` / `health:"OFFLINE"` / `screen:"UNKNOWN"` / 스테일 `queueLen:2` 응답. **안 A(isolate-memory·KV write 0) 유지** — `worker/src/store.ts` `OBSERVATION_NOTE`에 이 한계를 적어 `/status.observationNote`로 내려보내고, `v0.8.x` SQLite Durable Objects(안 B) 전환 검토 근거로 본문·README에 남겼다. 정확한 상태는 `state` 명령으로 확인한다.
+- **KV 최종일관성 실측**: 명령→실행 약 9초, 결과 KV 반영 **45~105초** 지연. 연속 3건 배치 투입 시 뒤 2건 결과가 누락처럼 보여 재실행이 발생할 수 있음 → ① 같은 `commandId` 재배달 시 재실행 없이 기존 결과 `duplicate:true` 재전송(실행 결과는 상한 안에서만 기억), ② 실패 결과를 보관·재전송하는 `ResultQueue`, ③ 마지막 tap 성공만으로 완료하지 않는 `BatchStateMachine`(검증·타임아웃·제한 재시도)으로 대응한다. Worker 404 hint에도 45~105초 지연과 “같은 commandId로 재시도” 안내를 넣었다. 소비자는 결과가 안 보여도 새 id로 다시 보내지 말고 같은 id로 재조회(최대 약 120초)하거나 같은 `commandId`로 `POST /cmd` 재시도해야 한다.
+
+### 검증 결과 (검증된 항목)
+
+| 항목 | 결과 |
+| --- | --- |
+| Worker `npm run typecheck` | 통과 — `tsc --noEmit`(src·test) |
+| Worker `npm test` | 통과 — **87개**(기준 81 + 신규 6: 계약 일치·불일치 검출, oled/tap_selector/batch 허용·400, batch 옵션 계약, POST /cmd 중복 idempotency, 결과 batch/duplicate 검증·보존) |
+| `./gradlew testDebugUnitTest` (Gradle 8.9 / JDK 17 오프라인) | 통과 — **461개**(기준 412 + 신규 49) |
+| `./gradlew lintDebug` | 통과 — **오류 0**(경고 5, 기준과 동일) |
+| `./gradlew compileDebugKotlin` | 통과 |
+| 권한·버전 정적 확인 | `AndroidManifest.xml` 변경 0줄 — 권한 7종 유지, `SYSTEM_ALERT_WINDOW`·`AccessibilityService`·`READ_SMS` 없음. `versionCode 9` / `versionName "0.7.1"` |
+| `/status` KV write 0 정책 | Worker `/status`·`/next` 메모리 관측 경로 변경 없음(기존 테스트 1310·1332 통과), 신규 로직도 KV 쓰기 추가 없음 |
+| 비밀값 로그 0 정적 점검 | 신규 로그(링버퍼 상세)에 토큰·Authorization·Cookie·세션 값을 넘기지 않음. `RingLogTest`가 Bearer/토큰/쿠키/세션/비밀번호 제거를 확인, `CommandDuplicateTest`·`ResultQueueTest`가 재전송·대기열 본문에 비밀 키 없음을 확인 |
+| RAM 누수 정적 점검 | `RingLog` 상한 200(항목 ≤160자), `ResultQueue` 상한 200건·2M자(요약 보관), `CommandAckTracker` 상한 200·결과 본문 항목당 32,768자, watchdog `HandlerThread` `quitSafely`+관찰자 해제 유지, `WebView.destroy()` 한 곳 경로 유지, Activity·Window 참조를 새로 저장하지 않음(`MainActivity`의 덮개 뷰는 Activity 콘텐츠 자식·`onDestroy`에서 참조 null) |
+| `assembleDebug` | 미실행 — PR 단계에서는 APK를 빌드·전달하지 않는 운영 규칙(§3)에 따름 |
+
+### 실기기 미검증 항목 (§29·30 — 무루팅 공기계 필요)
+
+- Batch 상태머신 실전 흐름(12스텝 → 1개 skipIf 완료 → 10개 처리 → 1개 네트워크 오류 재시도 → COMPLETED → 자동 `oled:true` → BLACK_OVERLAY)과 `COMPLETED_WITH_ERRORS`(autoOledOnErrors) 정책
+- `oled:true` 반복·재연결 뒤 중복 수신 시 실제 UI 무변화(idempotent) 확인
+- BLACK_OVERLAY 생명주기 실기기: `onResume` 밝기, `onStop`/`onDestroy` 원복, Activity 재생성 후 정상 복귀, Service 종료 뒤 stale overlay 없음, 덮개 중 `visibilityState=visible`·DOM/클릭 지속·터치/롱프레스 오작동 없음
+- `tap_selector` 클릭 검증: 실제 VOD/시험 페이지에서 auto·명시 `verify` 동작과 `unverified` 판정의 오탐/누락 여부, `disabled` reason
+- 중복 command 재전송 시 Worker 결과·`duplicate:true` 왕복, ResultQueue의 실제 Wi‑Fi 끊김→재연결 재전송·중복 실행 없음
+- Watchdog 반복 crash 백오프(10초·30초·2분·PAUSED)와 5분 안정 뒤 counter 초기화, PAUSED에서 서비스 재시작으로 복귀
+- 배터리/발열 Guard·TrafficStats 수치의 실제 기기 값과 `state.health`·`state.ringLog` 표시(소형 화면에서 payload 크기 포함)
+- 장시간 메모리 테스트(5분·30분·1시간·3시간·6시간+) — 아직 측정하지 않음
+
+### 남은 위험
+
+1. `tap_selector`의 auto 검증(1500ms)은 탭 직후 DOM·URL 변화만 본다. 서버 응답이 늦거나 변화가 비동기로 2초 이상 뒤에 오는 사이트는 정상 클릭도 `unverified`로 실패할 수 있다 — 그런 사이트는 `verifyTimeoutMs` 상향(최대 5000) 또는 `verify:{…}`로 기대를 명시해야 한다.
+2. 배포된 Worker 2대보다 구 터널·구 앱이 섞여 돌 때, Android v0.7.1은 `POST /result`에 `batch`·`duplicate` 선택 필드를 더하지만 Worker `parseResultInput`이 이를 모르는 구버전이면 두 필드가 저장에서 버려진다(명령·결과 기본 계약은 깨지지 않음). Worker 2대 재배포가 먼저 끝나야 `batch` 요약·`duplicate` 응답이 보존된다.
+3. `oled:true` 자동 전환 기본값이 `true`라 기존에 완료 뒤 화면을 켜 두던 batch 작업도 이제 완료 검증을 통과하면 BLACK_OVERLAY로 덮인다. 원하지 않는 호출자는 `autoOled:false`를 보내야 한다.
+4. `ResultQueue`는 SharedPreferences에 최대 2M자까지 저장한다. 스크린샷이 대량으로 실패 대기열에 쌓이면 요약 보관으로 줄지만, SharedPreferences 파일 크기가 일시적으로 커질 수 있다(상한 안에서 묶여 있음).
+
+### 다음 작업 (v0.7.2 후보)
+
+1. 실기기 §29·§30 Acceptance Test 실행·기록과 위 남은 위험 1·3의 현장 임계값(기본 `verifyTimeoutMs`·`autoOled` 기본값) 조정
+2. 배터리/발열 Guard를 참고값에서 실제 개입(발열 심각 시 자동 `PAUSED`·저전력 전환)으로 승격, TrafficStats 일일 한도 알림
+3. `/status`·`/next`의 Durable Objects 검토(v0.8.x)와 결과 `batch` 요약을 `/status`·`/result` 소비자(까비) 쪽 대시보드에 표시
+
 ## 2026-12-22 · v0.7.0 PR A — 무인 생존성·좌표 탭·최저 밝기/`BLACK_OVERLAY` (`0.7.0` / `versionCode 8`) · `feat/v070-android-brightness-oled-tap`
 
 **범위**: 2026-12-22 `v0.7.0 최종 P0 실행 명세`(까비·주민균 님 피클 회신) — `app/` Android 전담, `worker/` 변경 0줄(PR B #11 `32d77c2` 계약에 맞춤).
