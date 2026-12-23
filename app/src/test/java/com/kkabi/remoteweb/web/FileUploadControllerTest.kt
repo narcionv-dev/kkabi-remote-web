@@ -231,6 +231,47 @@ class FileUploadControllerTest {
     }
 
     @Test
+    fun `arm 타이밍 — 장전한 뒤 정확히 timeoutMs가 되는 순간까지는 선택기를 열 수 있고 1ms 지나면 만료된다`() {
+        val controller = controller()
+        val finishes = ArrayList<FileUploadController.Finish>()
+        val arm = controller.arm(id, "photo.png", staged.absolutePath, 15_000L) { finishes += it }
+        val pending = (arm as FileUploadController.ArmResult.Armed).pending
+
+        // 실제 터치 직전에 장전하므로 마감 시각(arm + timeoutMs)까지는 onShowFileChooser가 파일을 받는다.
+        now += 15_000L
+        val decision = controller.onShowFileChooser()
+        assertEquals(pending, (decision as FileUploadController.ChooserDecision.Deliver).pending)
+        controller.onDeliveryResult(id, succeeded = true)
+        assertTrue(finishes[0] is FileUploadController.Finish.Delivered)
+
+        // 마감 시각을 1ms 넘기면 ReleaseNull로 해제하고 시간 초과로 정리한다.
+        val staged2 = UploadFilePolicy.stageFile(cacheDir, id2, "second.png", "x".toByteArray())!!
+        val finishes2 = ArrayList<FileUploadController.Finish>()
+        val arm2 = controller.arm(id2, "second.png", staged2.absolutePath, 15_000L) { finishes2 += it }
+        assertEquals(now + 15_000L, (arm2 as FileUploadController.ArmResult.Armed).pending.deadlineAtMs)
+        now += 15_000L + 1
+        assertEquals(FileUploadController.ChooserDecision.ReleaseNull, controller.onShowFileChooser())
+        assertEquals(1, finishes2.size)
+        assertTrue(finishes2[0] is FileUploadController.Finish.Failed)
+        assertTrue((finishes2[0] as FileUploadController.Finish.Failed).reason.contains("시간 초과"))
+        assertFalse(staged2.exists())
+    }
+
+    @Test
+    fun `실제 터치 트리거 — 장전 전 선택기 요청은 null로 해제하고 장전 뒤 터치가 만든 요청만 전달한다`() {
+        val controller = controller()
+        // 장전 전에 터치가 먼저 나가면 onShowFileChooser가 빈손으로 불려 선택기가 닫힌다 — 반드시 ReleaseNull.
+        assertEquals(FileUploadController.ChooserDecision.ReleaseNull, controller.onShowFileChooser())
+
+        val arm = controller.arm(id, "photo.png", staged.absolutePath, 15_000L) {}
+        assertTrue(arm is FileUploadController.ArmResult.Armed)
+        // 장전 뒤 실제 터치(ACTION_DOWN → ACTION_UP)가 요청하면 장전된 파일을 Deliver.
+        assertTrue(controller.onShowFileChooser() is FileUploadController.ChooserDecision.Deliver)
+        controller.onDeliveryResult(id, succeeded = true)
+        assertEquals("한 번 전달한 뒤에는 다시 ReleaseNull", FileUploadController.ChooserDecision.ReleaseNull, controller.onShowFileChooser())
+    }
+
+    @Test
     fun `timeoutMs는 허용 범위 1초에서 30초로 맞춘다`() {
         val controller = controller()
         val low = controller.arm(id, "photo.png", staged.absolutePath, 50L) {} as FileUploadController.ArmResult.Armed

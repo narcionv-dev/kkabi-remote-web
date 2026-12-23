@@ -2,6 +2,41 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-24 · v0.8.3 `upload_file` 실제 터치 트리거 (`0.8.3` / `versionCode 13`) · `fix/v083-upload-chooser-tap`
+
+**범위**: `main` `865031c`(v0.8.2) 기준 **`upload_file` 파일 선택기 타임아웃 결함** 수정 — v0.8.0~0.8.2가 JS `el.click()`으로 `input[type=file]`을 열던 트리거를 `tap_selector`와 같은 **실제 터치**(`dispatchPointTap`, `MotionEvent` DOWN/UP)로 바꾼다.
+**실기기 증거(2026-12-24, 주민균 님 측 까비 공유)**: `POST /upload` → 기기 `GET /file/:id`(KV 단발 소비)는 정상. 파일 선택기 열기 단계에서 2회 모두 `시간 초과: 15000ms 안에 파일 선택기가 열리지 않았습니다` 실패 — Chromium WebView가 **user activation 없는 JS 클릭**으로는 파일 선택기를 열지 않는 제약으로 추정. 같은 페이지(`input[type=file][accept="image/*"]`)에 `DataTransfer`로 `File` 주입 + `change` 이벤트는 사진 2장 첨부·저장 정상 성공(우회 확인용 — 앱 기능으로 채택하지 않음).
+**유지 제약(검증됨)**: `AndroidManifest.xml`(권한 7종)·`worker/`·`contracts/commands.json` **0줄 변경**, 결과 `data` 계약 `{ file_id, filename, mime, size, attached:true }` 동일, `UploadFilePolicy.kt`·`RelayPoller.kt`·`FgsTypePlan.kt` 0줄, APK 첨부 없음(PR 단계).
+
+### ① 실제 터치 트리거 — `WebScripts.fileChooserTapScript` · `FileChooserTriggerPlan` · `WebCommandRunner`
+
+- **`relay/WebScripts.kt` `fileChooserTapScript(selector?)` 신규** — `tapSelectorScript`와 같은 방식으로 대상을 뷰포트 가운데로 `scrollIntoView({block:'center',inline:'center',behavior:'instant'})`하고 CSS px 중앙 좌표·`viewport`·`visualViewport`·`dpr`·`scrollX/Y`를 돌려준다. `selector`가 없으면 문서의 첫 `input[type=file]`. 숨겨진 `input[type=file]`(display:none·0 크기)이면 연결된 `<label>`(`el.labels` 또는 `label[for=id]`)을 대신 누르고(`mode:'label'`), 직접 누르려는 자리를 label(또는 그 자식)이 덮고 있어도 label로 다시 시도한다. `disabled`·`not_found`·`in_iframe`·`not_visible`·`offscreen`·`obscured_by`(+`coveredBy`)를 표준 reason으로 돌려준다. **스크립트에 `el.click()` 없음** — JS 클릭은 user activation이 없어 선택기를 열지 못한다.
+- **`relay/FileChooserTriggerPlan.kt` 신규(순수 Kotlin)** — ① `resolveTarget(parsed, info, originX, originY)`이 JS 결과를 `CoordinateMapper.cssToWebView` → `isInsideWebView` → `webViewToScreen`으로 CSS→WEBVIEW→SCREEN 좌표로 바꾸고 실패면 사유 문자열을 만든다(`obscured_by`는 `coveredBy` 포함). ② `Sequence`가 트리거 순서 **장전(ARMED) → 대상·좌표 확인(RESOLVED) → 실제 터치(DISPATCHED) → 전달(DELIVERED)** 를 강제한다(장전 전 좌표 확인·터치·전달, 좌표 확인 전 터치, 되돌리기·중복 거부. JS 클릭 폴백만 예외로 `ARMED → RESOLVED → DELIVERED`/`ARMED → DELIVERED` 허용).
+- **`relay/WebCommandRunner.kt`** — `uploadFile`의 다운로드·임시 파일 저장·`arm`·`expire` 흐름은 그대로 두고, 장전 뒤 트리거를 `triggerFileChooserByTap`으로 교체: ① `ScreenCapture.ensureMeasured` + `updateViewportMetrics` + `evaluateJavascript(fileChooserTapScript)` ② `ViewportCache.updateFromPage` + `CoordinateMapper` 경로(`resolveTarget`) ③ `sequence.advanceTo(RESOLVED)`·`advanceTo(DISPATCHED)` 뒤 기존 **`dispatchPointTap(view, web.x, web.y)`**(`InputDevice.SOURCE_TOUCHSCREEN` `ACTION_DOWN` → 50ms → `ACTION_UP`, `recycle()`) ④ `onShowFileChooser`가 장전 파일을 전달하면 `Delivered`(DELIVERED 단계)·성공 결과, 실패·취소·타임아웃·`accepted=false`는 기존 `cancelActive`/`expire`로 임시 파일 즉시 삭제·늦은 선택기 `onReceiveValue(null)` 해제. ⑤ `not_visible`(보이는 입력도 label도 없음)일 때만 v0.8.0~0.8.2의 `fileChooserTriggerScript`(JS `el.click()`)를 `fallbackFileChooserClick`으로 마지막 시도한다(장전은 이미 끝난 상태).
+
+### ② 문서·버전
+
+- `AI/CHECKLIST-upload.md` — v0.8.3 기준(대상·관련 코드) 갱신, §3에 실제 터치 트리거·숨김 입력+label·실패 reason 확인 항목 추가, §4 "선택기가 안 열림" 메모 갱신, §5 기록표에 **2026-12-24 실기기 결과**(KV 소비 OK, JS `el.click()` 15초 타임아웃 2회, `DataTransfer` 우회 2장 성공)와 v0.8.3 실기기 재확인(미확인) 행 추가.
+- `README.md` — `upload_file` 명령 표·기능 소개에 v0.8.3 실제 터치 트리거 반영.
+- `app/build.gradle.kts` `versionCode 12 → 13`, `versionName "0.8.2" → "0.8.3"`.
+
+### 검증 결과
+
+| 항목 | 결과 |
+| --- | --- |
+| `./gradlew --no-daemon testDebugUnitTest` (Gradle 8.9 / JDK 17, offline) | 통과 — **551/551**, 실패 0 (기준 538 + 신규 13: `FileChooserTriggerPlanTest` 10 · `WebScriptsTest` +1 · `FileUploadControllerTest` +2) |
+| `./gradlew --no-daemon lintDebug` | 통과 — **0 errors**, 8 warnings(기준과 동일: GradleDependency 3·DiscouragedApi·ChromeOsAbiSupport·SetJavaScriptEnabled·DataExtractionRules·ObsoleteSdkInt) |
+| `./gradlew --no-daemon assembleDebug` | 성공 — 35,386,265 bytes, `versionCode 13` / `versionName 0.8.3`(로컬 검증용 — 전달 없음) |
+| `aapt2 dump badging` | `versionCode='13' versionName='0.8.3'` · 앱 권한 **7종 유지**(INTERNET·ACCESS_NETWORK_STATE·FOREGROUND_SERVICE·FOREGROUND_SERVICE_DATA_SYNC·FOREGROUND_SERVICE_MEDIA_PLAYBACK·POST_NOTIFICATIONS·WAKE_LOCK), 위험 권한 0 |
+| 금지 파일 | `worker/`·`contracts/`·`AndroidManifest.xml`·`UploadFilePolicy.kt`·`RelayPoller.kt`·`FgsTypePlan.kt` **0줄 변경** |
+| JS 스크립트 점검 | `fileChooserTapScript` 생성 결과(selector/없음 두 버전)를 Node 22 `--check`로 문법 확인 + mock DOM 10건(보이는 입력·첫 입력·숨김+label·`label[for]`·label 자식이 덮음·숨김+label 없음→`not_visible`·`obscured_by`·`disabled`·`offscreen`·`in_iframe`) 모두 통과 |
+
+### 남은 미확인 (실기기 — 모두 `미확인`)
+
+- v0.8.3 실제 터치 트리거로 파일 선택기 열림·`onShowFileChooser` 호출·`Uri.fromFile`(`allowFileAccess=false`) 전달·이미지 미리보기·저장 — 2026-12-24 실패했던 같은 페이지에서 재확인 필요.
+- 숨겨진 `input[type=file]` + `<label>` 패턴, 보이지 않는 입력에서 `selector`로 업로드 버튼 지정.
+- 95초 가드 안 성공·타임아웃/취소 시 임시 파일 삭제·늦은 선택기 `null` 해제의 실기기 재확인(단위 테스트는 `FileUploadController`·`FileChooserTriggerPlan`로 검증).
+
 ## 2026-12-24 · v0.8.2 UI/UX 다듬기 (`0.8.2` / `versionCode 12`) · `feat/v082-ui-ux-polish`
 
 **범위**: `main` `39ec33a`(v0.8.1) 기준 **UI/UX 전용** 개선 — ① 첫 화면 WebView 넓히기(상세 패널 기본 접힘), ② 릴레이 설정 창(연결 테스트·토큰 보기/숨기기), ③ 상태 칩 색 구분·최근 명령 5줄 타임라인, ④ 원탭 전체화면, ⑤ 앱 화면 전용 일시정지/재개 · Wi‑Fi/모바일/오프라인 칩 · `needs_login` 배너 골격(노션 「리모트웹」 UI/UX 안전 항목 반영).

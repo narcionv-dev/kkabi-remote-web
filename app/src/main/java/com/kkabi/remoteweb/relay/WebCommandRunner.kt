@@ -151,7 +151,7 @@ class WebCommandRunner(
         }
     }
 
-    // ---- 원격 파일 업로드(v0.8.0) ------------------------------------------------
+    // ---- 원격 파일 업로드(v0.8.0 · v0.8.3 실제 터치 트리거) -------------------------
 
     /**
      * `upload_file`(별칭 `set_file_input`) — Worker에 올라간 파일을 받아 WebView 파일 선택기에 건넨다.
@@ -161,10 +161,20 @@ class WebCommandRunner(
      *    최대 8회 시도하며, 다운로드 상한([DOWNLOAD_TIMEOUT_MILLIS] 60초)이 그 창을 덮는다.
      *    타임아웃이 나면 작업 스레드를 인터럽트해 `Thread.sleep` 백오프도 즉시 중단한다.
      * 2. `cacheDir/remote_upload/<file_id>/<정제된 이름>`에 저장(앱 전용 캐시 — 저장소 권한 0).
-     * 3. [RemoteWebContainer.fileUploads]에 장전(arm)하고 JS로 selector 요소(또는 첫 `input[type=file]`)를 클릭.
+     * 3. [RemoteWebContainer.fileUploads]에 장전(arm)하고 타임아웃(`timeout_ms`)을 건다.
+     * 4. v0.8.3 — 파일 선택기를 **실제 터치**로 연다: `tap_selector`와 같은 경로로
+     *    [WebScripts.fileChooserTapScript]가 요소(숨겨진 `input[type=file]`이면 연결된 `<label>`)를 뷰포트
+     *    가운데로 스크롤해 CSS 좌표를 돌려주면 [CoordinateMapper]로 바꿔 [dispatchPointTap]
+     *    (`MotionEvent` DOWN/UP)으로 누른다. Chromium WebView는 user activation 없는 JS `el.click()`으로는
+     *    파일 선택기를 열지 않는다(실기기 2회 `15,000ms` 타임아웃 — v0.8.0~0.8.2의 `fileChooserTriggerScript`).
+     *    화면에 보이는 파일 입력도 label도 없을 때만 JS `el.click()`을 마지막 수단으로 시도한다.
      *    → `onShowFileChooser`가 파일 Uri로 콜백을 채우고 성공 결과를 돌려준다.
-     * 4. 실패·취소·시간 초과·예외 경로는 임시 파일을 즉시 지운다. 성공 시에는 WebView가 파일을 읽어 갈 시간을
+     * 5. 실패·취소·시간 초과·예외 경로는 임시 파일을 즉시 지운다. 성공 시에는 WebView가 파일을 읽어 갈 시간을
      *    남기고 60초 뒤 `FileUploadController.purgeDueCleanups`가 지운다.
+     *
+     * 트리거 순서는 [FileChooserTriggerPlan.Sequence]로 강제한다 — **장전(ARMED) → 대상·좌표 확인(RESOLVED)
+     * → 실제 터치(DISPATCHED) → 전달(DELIVERED)**. 장전 전에 터치하면 `onShowFileChooser`가 빈손으로 불려
+     * `onReceiveValue(null)`로 닫히고, 좌표 확인 전에 터치하면 엉뚱한 곳을 누르게 된다.
      *
      * 결과 `data`: `{ file_id, filename, mime, size, attached:true }` — 파일 본문은 돌려주지 않는다.
      */
@@ -249,27 +259,37 @@ class WebCommandRunner(
                             UploadFilePolicy.deleteStagedFile(cacheRoot, staged)
                             return@post
                         }
+                        val sequence = FileChooserTriggerPlan.Sequence()
+                        val finishCallback: (FileUploadController.Finish) -> Unit = { finish ->
+                            mainHandler.post {
+                                when (finish) {
+                                    is FileUploadController.Finish.Delivered -> {
+                                        // 장전·트리거를 거쳐 파일이 전달됐을 때만 성공으로 닫는다.
+                                        if (!sequence.advanceTo(FileChooserTriggerPlan.Stage.DELIVERED)) {
+                                            once.fail("업로드 트리거 순서 오류")
+                                            return@post
+                                        }
+                                        once.succeed(
+                                            mapOf(
+                                                "file_id" to finish.pending.fileId,
+                                                "filename" to finish.pending.filename,
+                                                "mime" to requestedMime,
+                                                "size" to result.bytes.size,
+                                                "attached" to true,
+                                            ),
+                                        )
+                                    }
+                                    is FileUploadController.Finish.Failed -> once.fail(finish.reason)
+                                }
+                            }
+                        }
                         val arm = uploads.arm(
                             fileId = fileId,
                             filename = sanitized,
                             path = staged.absolutePath,
                             timeoutMs = timeoutMs,
-                        ) { finish ->
-                            mainHandler.post {
-                                when (finish) {
-                                    is FileUploadController.Finish.Delivered -> once.succeed(
-                                        mapOf(
-                                            "file_id" to finish.pending.fileId,
-                                            "filename" to finish.pending.filename,
-                                            "mime" to requestedMime,
-                                            "size" to result.bytes.size,
-                                            "attached" to true,
-                                        ),
-                                    )
-                                    is FileUploadController.Finish.Failed -> once.fail(finish.reason)
-                                }
-                            }
-                        }
+                            onFinish = finishCallback,
+                        )
                         when (arm) {
                             is FileUploadController.ArmResult.Busy -> {
                                 UploadFilePolicy.deleteStagedFile(cacheRoot, staged)
@@ -277,31 +297,120 @@ class WebCommandRunner(
                             }
                             is FileUploadController.ArmResult.Armed -> {
                                 val armed = arm.pending
-                                // 파일 선택기가 열리지 않으면 장전을 취소하고 실패로 닫는다(임시 파일도 지운다).
-                                mainHandler.postDelayed({ uploads.expire(armed.fileId) }, timeoutMs)
-                                val script = WebScripts.fileChooserTriggerScript(selector)
-                                runCatching {
-                                    val view = RemoteWebContainer.obtain()
-                                    view.evaluateJavascript(script) { raw ->
-                                        val parsed = StateProbe.parse(raw)
-                                        if (parsed == null || parsed["ok"] != true) {
-                                            val reason = parsed?.get("reason")?.toString()?.takeIf { it.isNotBlank() }
-                                                ?: "업로드 요소를 클릭하지 못했습니다"
-                                            // cancelActive가 onFinish(Failed)를 불러 once를 닫고 파일을 지운다.
-                                            uploads.cancelActive(armed.fileId, reason)
-                                        }
-                                    }
-                                }.onFailure { error ->
-                                    uploads.cancelActive(
-                                        armed.fileId,
-                                        "업로드 요소 클릭 오류(${error.javaClass.simpleName})",
-                                    )
+                                if (!sequence.advanceTo(FileChooserTriggerPlan.Stage.ARMED)) {
+                                    uploads.cancelActive(armed.fileId, "업로드 트리거 순서 오류")
+                                    return@post
                                 }
+                                // 파일 선택기가 열리지 않으면 장전을 취소하고 실패로 닫는다(임시 파일도 지운다).
+                                mainHandler.postDelayed({ uploads.expire(armed.fileId) }, armed.timeoutMs)
+                                triggerFileChooserByTap(armed, selector, uploads, sequence, once)
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * v0.8.3 — 장전된 `upload_file`의 파일 선택기를 **실제 터치**로 연다.
+     *
+     * 1. [WebScripts.fileChooserTapScript]로 요소(숨겨진 file input이면 연결된 label)의 스크롤 후 CSS 좌표를 받는다.
+     * 2. [FileChooserTriggerPlan.resolveTarget]으로 CSS → WEBVIEW → SCREEN 좌표를 계산한다.
+     * 3. 성공하면 `RESOLVED`·`DISPATCHED` 단계를 기록하고 [dispatchPointTap](`MotionEvent` DOWN → 50ms → UP)을 보낸다.
+     *    `ACTION_UP` 때 Chromium이 click을 합성하며 `onShowFileChooser`가 장전된 파일을 콜백에 채운다.
+     * 4. 실패(요소 없음·숨김·비활성·가림·화면 밖·좌표 변환 실패)는 `cancelActive`로 장전을 취소하고 즉시 실패로 닫는다.
+     *    `NOT_VISIBLE`(보이는 파일 입력도 label도 없음)일 때만 v0.8.0~0.8.2의 JS `el.click()`을 마지막 수단으로 시도한다.
+     */
+    private fun triggerFileChooserByTap(
+        armed: FileUploadController.Pending,
+        selector: String?,
+        uploads: FileUploadController,
+        sequence: FileChooserTriggerPlan.Sequence,
+        once: OnceCallback,
+    ) {
+        runCatching {
+            val view = RemoteWebContainer.obtain()
+            ScreenCapture.ensureMeasured(view)
+            updateViewportMetrics(view)
+            val script = WebScripts.fileChooserTapScript(selector)
+            view.evaluateJavascript(script) { raw ->
+                if (once.isDelivered()) return@evaluateJavascript
+                val parsed = StateProbe.parse(raw)
+                if (parsed == null) {
+                    uploads.cancelActive(armed.fileId, "업로드 요소 좌표를 읽지 못했습니다")
+                    return@evaluateJavascript
+                }
+                if (parsed["ok"] != true) {
+                    val failed = FileChooserTriggerPlan.resolveTarget(parsed, ViewportCache.snapshot())
+                        as FileChooserTriggerPlan.Target.Failed
+                    if (failed.code == FileChooserTriggerPlan.CODE_NOT_VISIBLE) {
+                        fallbackFileChooserClick(view, selector, uploads, armed, sequence, once)
+                    } else {
+                        uploads.cancelActive(armed.fileId, failed.reason)
+                    }
+                    return@evaluateJavascript
+                }
+                // tap_selector와 같은 순서: 페이지 메타데이터를 캐시에 반영한 뒤 좌표를 변환한다.
+                ViewportCache.updateFromPage(parsed)
+                updateViewportMetrics(view)
+                val origin = viewLocationOnScreen(view)
+                val info = ViewportCache.snapshot()
+                when (val target = FileChooserTriggerPlan.resolveTarget(parsed, info, origin[0], origin[1])) {
+                    is FileChooserTriggerPlan.Target.Failed -> uploads.cancelActive(armed.fileId, target.reason)
+                    is FileChooserTriggerPlan.Target.Ready -> {
+                        if (!sequence.advanceTo(FileChooserTriggerPlan.Stage.RESOLVED) ||
+                            !sequence.advanceTo(FileChooserTriggerPlan.Stage.DISPATCHED)
+                        ) {
+                            uploads.cancelActive(armed.fileId, "업로드 트리거 순서 오류")
+                            return@evaluateJavascript
+                        }
+                        dispatchPointTap(view, target.point.web.x, target.point.web.y) { accepted ->
+                            if (!accepted) {
+                                uploads.cancelActive(armed.fileId, "탭 이벤트를 WebView에 전달하지 못했습니다")
+                            }
+                            // accepted면 onShowFileChooser가 파일을 전달할 때까지(또는 expire까지) 기다린다.
+                        }
+                    }
+                }
+            }
+        }.onFailure { error ->
+            uploads.cancelActive(armed.fileId, "업로드 요소 클릭 오류(${error.javaClass.simpleName})")
+        }
+    }
+
+    /**
+     * v0.8.3 마지막 수단 — 화면에 보이는 파일 입력도 연결된 label도 없을 때만 v0.8.0~0.8.2의
+     * JS `el.click()`을 시도한다. Chromium WebView는 user activation 없는 스크립트 클릭으로 선택기를 열지
+     * 않으므로(실기기 15초 타임아웃) 대개는 `timeout_ms` 뒤 실패한다 — 업로드 버튼을 `selector`로 지정해야 한다.
+     * 장전(arm)은 이미 끝나 있어 스크립트가 선택기를 열면 `onShowFileChooser`가 바로 파일을 전달한다.
+     */
+    private fun fallbackFileChooserClick(
+        view: WebView,
+        selector: String?,
+        uploads: FileUploadController,
+        armed: FileUploadController.Pending,
+        sequence: FileChooserTriggerPlan.Sequence,
+        once: OnceCallback,
+    ) {
+        val script = WebScripts.fileChooserTriggerScript(selector)
+        runCatching {
+            view.evaluateJavascript(script) { raw ->
+                if (once.isDelivered()) return@evaluateJavascript
+                val parsed = StateProbe.parse(raw)
+                if (parsed == null || parsed["ok"] != true) {
+                    val reason = parsed?.get("reason")?.toString()?.takeIf { it.isNotBlank() }
+                        ?: "업로드 요소를 클릭하지 못했습니다"
+                    uploads.cancelActive(armed.fileId, reason)
+                    return@evaluateJavascript
+                }
+                // JS 클릭 폴백은 터치가 없으므로 RESOLVED 다음 곧바로 DELIVERED가 될 수 있다(Sequence 허용 전이).
+                if (!sequence.advanceTo(FileChooserTriggerPlan.Stage.RESOLVED)) {
+                    uploads.cancelActive(armed.fileId, "업로드 트리거 순서 오류")
+                }
+            }
+        }.onFailure { error ->
+            uploads.cancelActive(armed.fileId, "업로드 요소 클릭 오류(${error.javaClass.simpleName})")
         }
     }
 
