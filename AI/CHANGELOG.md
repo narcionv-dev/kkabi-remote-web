@@ -2,6 +2,53 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-23 · v0.8.1 비차단 가드 3건 (`0.8.1` / `versionCode 11`) · `fix/v081-upload-guards`
+
+**범위**: 노션 「리모트웹」 `[까비]`(주민균 님 확정)·`[Muse]` 회신에 따른 2순위(v0.8.0 비차단 가드 3건) + 통합 개발 지시서 PR 1 기준. `main` `9cff71b`(v0.8.0) 기준, `v0.9.0` SQLite Durable Objects 전환과 독립.
+**유지 제약(검증됨)**: 기존 API 계약·명령 형식 무변경(`contracts/commands.json` 0.8.0 그대로), `worker/src/store.ts` 0줄, KV 삭제 0건, `AndroidManifest.xml` 변경 0줄(권한 7종·위험 권한 0건), Android 15 `dataSync` 제한 우회용 `mediaPlayback` 재분류 없음. PR 단계이므로 APK 전달 없음.
+
+### ① 45초 실행 가드 정합 — `RelayPoller`·`CommandGuardPolicy`·`CommandRunner.cancel`
+
+- **`relay/CommandGuardPolicy.kt` 신규(순수 Kotlin)** — 일반 명령은 기존 45초(`RelayPoller.MAX_COMMAND_EXECUTION_MILLIS`) 그대로, `upload_file`·`set_file_input`은 다운로드 상한 **60초**(`WebCommandRunner.DOWNLOAD_TIMEOUT_MILLIS`) + 파일 선택기 대기 최대 **30초**(`UploadFilePolicy.MAX_TIMEOUT_MS`) + 준비·왕복 여유 **5초** = **95초**. Worker 기본 명령 TTL **120초** 안이며, 명령에 `expiresAt`이 있으면 남은 시간(`expiresAt - now`)을 넘지 않도록 줄이고(이미 지났으면 1ms), 항상 1ms 이상.
+- **`relay/RelayPoller.kt`** — 명령 처리 흐름을 `명령 수신(onReceived) → 인자 검증(CommandParser.validate, upload_file은 UploadFilePolicy.validateCommandArgs까지) → 실행 가능 확인(중복 id 재실행 금지·expiresAt 만료 EXPIRED) → 타임아웃 설정(명령별 CommandGuardPolicy) → 실행(CommandRunner.run) → 성공/실패/타임아웃 → 상태 기록(CommandAckTracker + POST /result 1회)`으로 명확화했다. 인자 검증은 RUNNING·가드 설정 전에 하므로 잘못된 `upload_file` 인자는 실행 없이 FAILED로 닫힌다. 가드 타임아웃 때는 `runner.cancel(command.id)`로 실행기 작업도 취소한 뒤 TIMEOUT을 기록하고, `stop()`에서도 실행 중 명령을 취소하며 중지 뒤 늦은 콜백은 결과를 보내지 않는다(`!running` 가드).
+- **`relay/WebCommandRunner.kt`** — `CommandRunner.cancel(commandId: String): Boolean` 기본 메서드 추가 + `CancelSlot`(스레드 안전). `uploadFile`은 취소 시 다운로드 스레드 인터럽트·60초 다운로드 타임아웃 취소·스테이징 파일 즉시 삭제·`FileUploadController.cancelActive`(장전 해제·임시 파일 삭제)를 수행한다. 늦게 도착한 `onShowFileChooser`는 `ReleaseNull`→`onReceiveValue(null)`로 해제되고, 취소 뒤 다운로드 결과·스테이징은 `cancelled` 확인으로 무시·삭제된다.
+
+### ② `validateUploadCommandArgs` 입력 검증 강화 — `worker/src/upload.ts` (+ Android `UploadFilePolicy` 동일 규칙)
+
+- args 키 화이트리스트(`file_id`·`filename`·`mime`·`selector`·`timeout_ms`·`timeoutMs`·`size`)와 파일 본문 `data` 명시 거부 — 파일 본문이 명령 큐에 들어가지 못하게 한다.
+- `file_id` 32자리 소문자 16진수, `filename` 1~255자·제어문자/짝 없는 UTF-16 서로게이트 거부(경로 조각 정제는 유지), `selector` 비어 있지 않은 문자열·2,000자 이하·제어문자/짝 없는 서로게이트 거부.
+- `mime`: 화이트리스트 소문자·파라미터 제거 비교는 유지하되, 혼합 MIME(`image/png, text/html`)·제어문자(CR/LF·NUL)·짝 없는 서로게이트·빈/형식 오류 파라미터(`image/png;`, `image/png; charset`)·128자 초과(`MAX_UPLOAD_MIME_LENGTH`) 거부. `POST /upload`도 같은 `normalizeUploadMime`을 쓴다.
+- 선택 `size`: 1~4MiB(`MAX_UPLOAD_FILE_BYTES`) 정수만 허용. `timeout_ms`·`timeoutMs`는 각각 1,000~30,000 정수이고 둘 다 있으면 같은 값이어야 한다. 위반은 모두 `400`.
+- Android `UploadFilePolicy.normalizeMime`·`validateCommandArgs`도 같은 규칙으로 2차 검증(Worker와 동일한 거부 메시지·경계).
+
+### ③ 실기기 첨부 검증 체크리스트·검증표
+
+- **`AI/CHECKLIST-upload.md` 신규** — Android 8.0~15·WebView 버전별 `upload_file → onShowFileChooser → Uri.fromFile`(`allowFileAccess=false`·`allowContentAccess=false`) 체크리스트, 준비 명령·테스트 페이지 예시, 실패 시 `FileProvider` + `content://` 대안 매니페스트·`file_paths.xml`·코드 조각(권한 추가 0).
+- **`AI/CHECKLIST-v081-device.md` 신규** — 지시서 §6 실기기 **14항목**(최소 밝기·화면 꺼짐·OLED 장시간 동작·watchdog·업로드·`dataSync` FGS·6시간 제한 생존성·`onTimeout`·네트워크 재연결·앱 강제 재시작·Worker 재연결·명령 중복 방지·명령 유실 방지·`needs_login`) 상태 전부 **`미확인`**, §3 `dataSync` FGS 생명주기 기록표(시작/종료 시각·`onTimeout` 호출·종료 원인·마지막 polling/수신/실행·재연결·watchdog·배터리 최적화·화면 꺼짐·최소 밝기·OLED), 업로드 첨부 체크리스트·`FileProvider` 대안 메모.
+
+### 버전·문서
+
+- `app/build.gradle.kts` `versionCode 10 → 11`, `versionName "0.8.0" → "0.8.1"` · `worker/package.json` `0.8.1` · `README.md` v0.8.1 항목·검증 규칙 갱신 · `AI/TASKS.md` ⑫ 섹션·진행 기록 추가.
+- `AndroidManifest.xml` 변경 0줄 — 권한 7종(INTERNET·ACCESS_NETWORK_STATE·FOREGROUND_SERVICE·FOREGROUND_SERVICE_DATA_SYNC·FOREGROUND_SERVICE_MEDIA_PLAYBACK·POST_NOTIFICATIONS·WAKE_LOCK) 유지, 위험 권한 0건, 저장소 권한 0.
+
+### 검증 결과
+
+| 항목 | 결과 |
+| --- | --- |
+| Worker `npm run typecheck` | 통과 — `tsc --noEmit`(src·test) |
+| Worker `npm test` | 통과 — **106/106**(기준 103 + 신규 3: MIME 정규화·인자 검증·`/cmd` 400 라우트) |
+| `./gradlew testDebugUnitTest` (Gradle 8.9 / JDK 17) | 통과 — **506/506**(0 실패: 신규 `CommandGuardPolicyTest` 5·`UploadFilePolicyTest` +1·`FileUploadControllerTest` +1) |
+| `./gradlew lintDebug` | 통과 — **0 errors**, 8 warnings(GradleDependency 3·DiscouragedApi·ChromeOsAbiSupport·SetJavaScriptEnabled·DataExtractionRules·ObsoleteSdkInt) |
+| `./gradlew assembleDebug` | 통과 — 35,501,198 bytes, `versionCode 11` / `versionName 0.8.1`(로컬 검증용 — 전달 없음) |
+| 권한·매니페스트 | `aapt2 dump permissions`: 앱 권한 7종 그대로(위험 권한 0), `AndroidManifest.xml` 변경 0줄 |
+| `worker/src/store.ts`·명령 계약 | `store.ts` 0줄 변경, `contracts/commands.json` 0.8.0 그대로(명령 22종·batch 스텝 목록 동일) |
+
+### 남은 미확인 (실기기 — 모두 `미확인`)
+
+- `AI/CHECKLIST-v081-device.md` §1 14항목 전부 `미확인`(실기기 검수 전 코드만으로는 확인 처리하지 않음).
+- `AI/CHECKLIST-upload.md`·`AI/CHECKLIST-v081-device.md` §3: Android 8~15/WebView별 `Uri.fromFile` + `allowFileAccess=false` 실제 첨부, 45초 가드 없이 95초 안 완료, 취소·중지 뒤 `onReceiveValue(null)` 해제, `FileProvider` 전환 필요 여부.
+- Worker 2대(relay·kkaba) 재배포는 이 PR 병합 뒤(이번 PR은 Worker 검증 강화 포함 — 구 Worker에서도 앱은 2차 검증으로 동일 규칙 거부).
+
 ## 2026-12-23 · v0.8.0 원격 파일 업로드 (`0.8.0` / `versionCode 10`) · `feat/v080-remote-file-upload`
 
 **범위**: 주민균(`@joomingyun7`) 님 피클 요청 — 원격 파일 업로드 기능. `main` `c72b0e4`(v0.7.1) 기준.

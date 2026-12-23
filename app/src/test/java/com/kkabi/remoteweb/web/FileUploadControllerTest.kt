@@ -201,6 +201,36 @@ class FileUploadControllerTest {
     }
 
     @Test
+    fun `v0_8_1 — poller 가드 타임아웃 취소 뒤 늦게 온 파일 선택기 요청도 null로 해제하고 임시 파일을 지운다`() {
+        val controller = controller()
+        val finishes = ArrayList<FileUploadController.Finish>()
+        val arm = controller.arm(id, "photo.png", staged.absolutePath, 30_000L) { finishes += it }
+        assertTrue(arm is FileUploadController.ArmResult.Armed)
+
+        // poller 안전 타임아웃이 CommandRunner.cancel을 부르면 실행기가 cancelActive로 정리한다.
+        assertTrue(controller.cancelActive(id, "명령 실행이 취소되었습니다"))
+        assertNull(controller.pending)
+        assertEquals(1, finishes.size)
+        val failed = finishes[0] as FileUploadController.Finish.Failed
+        assertEquals(id, failed.fileId)
+        assertEquals("명령 실행이 취소되었습니다", failed.reason)
+        assertFalse("장전 파일을 즉시 지운다", staged.exists())
+        assertEquals(0, controller.pendingCleanupCount)
+
+        // 취소 뒤 WebView가 파일 선택기를 열면 반드시 ReleaseNull → 컨테이너가 onReceiveValue(null)을 부른다.
+        assertEquals(FileUploadController.ChooserDecision.ReleaseNull, controller.onShowFileChooser())
+        // 같은 파일을 다시 장전할 수 있다(선택기 먹통 없음).
+        val again = UploadFilePolicy.stageFile(cacheDir, id2, "again.png", "x".toByteArray())!!
+        assertTrue(controller.arm(id2, "again.png", again.absolutePath, 15_000L) {} is FileUploadController.ArmResult.Armed)
+        assertTrue(controller.onShowFileChooser() is FileUploadController.ChooserDecision.Deliver)
+        controller.onDeliveryResult(id2, true)
+        assertTrue(controller.purgeDueCleanups() == 0)
+        now += UploadFilePolicy.TEMP_DELETE_DELAY_MS
+        assertEquals(1, controller.purgeDueCleanups())
+        assertFalse(again.exists())
+    }
+
+    @Test
     fun `timeoutMs는 허용 범위 1초에서 30초로 맞춘다`() {
         val controller = controller()
         val low = controller.arm(id, "photo.png", staged.absolutePath, 50L) {} as FileUploadController.ArmResult.Armed

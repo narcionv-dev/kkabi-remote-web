@@ -209,6 +209,19 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 
 **DoD**: 파일 본문이 명령 큐를 통해 다니지 않고 별도 임시 키(600초 TTL·단발 소비)로만 전달되며, 앱이 `onShowFileChooser`로 파일을 건네고 모든 실패 경로에서 콜백을 `null`로 해제·임시 파일을 정리한다. 기존 명령·계약·권한 7종·`KV.list()` 0회 유지.
 
+### ⑫ v0.8.0 비차단 가드 3건 — 45초 가드 정합·업로드 검증 강화·첨부 실기기 체크리스트 (`v0.8.1`, `versionCode 11`, `fix/v081-upload-guards`)
+
+노션 「리모트웹」 `[까비]`(주민균 님 확정)·`[Muse]` 회신에 따른 2순위 가드 PR. `main` `9cff71b`(v0.8.0) 기준, `v0.9.0` SQLite Durable Objects 전환과 독립(`worker/src/store.ts` 구조·DO 바인딩 무변경).
+
+- [x] **① `RelayPoller` 가드 정합** — `relay/CommandGuardPolicy.kt` 신규: 일반 명령은 45초(`RelayPoller.MAX_COMMAND_EXECUTION_MILLIS`) 그대로, `upload_file`·`set_file_input`은 다운로드 상한 60초 + 파일 선택기 대기 최대 30초 + 여유 5초 = **95초**(Worker 기본 명령 TTL 120초 안). `expiresAt`이 있으면 남은 시간을 넘지 않음(지났으면 1ms). `RelayPoller`가 명령별 가드로 TIMEOUT을 닫을 때 `CommandRunner.cancel(commandId)`로 실행기 작업을 취소하고, `stop()`에서도 실행 중 명령을 취소·중지 뒤 늦은 결과 보고 차단. `WebCommandRunner`는 `CancelSlot`로 업로드 다운로드 스레드 인터럽트·다운로드 타임아웃 취소·장전 파일(`cancelActive`)과 스테이징 파일 즉시 삭제를 수행해 늦게 온 `onShowFileChooser`는 `onReceiveValue(null)`로 해제된다.
+- [x] **② `validateUploadCommandArgs` 강화** (`worker/src/upload.ts`, Android `UploadFilePolicy.validateCommandArgs`도 같은 규칙) — 허용 키 화이트리스트(파일 본문 `data` 명시 거부), `file_id` 형식, `filename` 제어문자·짝 없는 서로게이트 거부, `mime` 혼합(`image/png, text/html`)·빈/오류 파라미터·제어문자·128자 초과 거부, `selector` 제어문자·짝 없는 서로게이트 거부, 선택 `size` 1~4MiB 정수 검증, `timeout_ms`·`timeoutMs` 불일치 거부 — 모두 `400`, 기존 정상 계약(`contracts/commands.json` 0.8.0) 호환 유지.
+- [x] **③ 실기기 첨부 검증 체크리스트** — [`AI/CHECKLIST-upload.md`](CHECKLIST-upload.md) 신규: Android 8.0~15·WebView 버전별 체크리스트, `upload_file`→`onShowFileChooser`→`Uri.fromFile`(`allowFileAccess=false`) 확인 항목, 실패 시 `FileProvider`+`content://` 대안(`file_paths.xml`·권한 추가 0) 메모. 지시서 §6 실기기 14항목(전부 상태 `미확인`)·`dataSync` FGS 생명주기 기록표·첨부 체크리스트는 [`AI/CHECKLIST-v081-device.md`](CHECKLIST-v081-device.md)에 모았다.
+- [x] **버전** — `versionCode 10 → 11`, `versionName "0.8.0" → "0.8.1"`(Worker `package.json` 0.8.1), `AndroidManifest.xml` 변경 0줄·권한 7종·위험 권한 0건 유지.
+- [x] **테스트** — Worker **106/106**(+3: v0.8.1 MIME 정규화·인자 검증·`/cmd` 400 라우트) · Android **506개**(+7: `CommandGuardPolicyTest` 5·`UploadFilePolicyTest` +1·`FileUploadControllerTest` +1) · `lintDebug` 0 errors · `assembleDebug` 확인(로컬 검증용 — PR 단계 APK 전달 없음).
+- [ ] 실기기 확인(까비 검수): [`AI/CHECKLIST-upload.md`](CHECKLIST-upload.md) 3항 공통 절차(특히 `Uri.fromFile` + `allowFileAccess=false` 첨부·45초 가드 없이 95초 안 성공·취소 뒤 선택기 `null` 해제).
+
+**DoD**: `upload_file` 정상 경로(최대 90초)가 45초 poller 가드에서 잘리지 않고 95초 안에 결과를 보내며, 타임아웃·중지 시 실행기 작업이 취소되어 선택기 콜백 `null`·임시 파일 정리가 보장되고, 잘못된 `upload_file` 인자는 명확한 400으로 거부되며, 실기기 검증 체크리스트가 저장소 문서로 남는다. `AndroidManifest.xml`·권한 7종·`worker/src/store.ts`·명령 계약 유지.
+
 ## 3. 진행 기록
 
 | 날짜 | 내용 | 상태 |
@@ -226,6 +239,7 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 | 2026-12-22 | ⑩ v0.7.0 PR B (Worker) — `GET /status`(아이솔레이트 메모리 관측, KV 쓰기 0회, `volatile`/`observationSource`, `alive`/`health`/`lastPollAt`/`lastCommandAt`/`lastCommandFinishedAt`/`lastErrorAt`/`mode`/`queueLen`/기기 상태/`kvEstimate`)·`commandId`/`issuedAt`/`expiresAt`/`attempt`·결과 타임라인 보존·404 재조회 헤더·`batch` 1회 KV 테스트 (`feat/v0.7.0-pr-b-worker-status`) — Worker 테스트 78개·typecheck 통과 | PR 검수 대기(병합·배포 보류) |
 | 2026-12-22 | ⑩ v0.7.0 PR A — 최저 밝기·슬립 버그 수정+OLED `BLACK_OVERLAY`·WebView watchdog(`onRenderProcessGone`·JS 대화상자 자동 닫기)·`state` 타임아웃 fallback+viewport 메타·`commandId` ACK 타임라인(Worker PR B #11 계약)·`click`/`tap_selector` 실제 좌표 통일 (`feat/v070-android-brightness-oled-tap`, `main` `9f03901` 기준) — 앱 테스트 412개·`lintDebug` 오류 0·`versionCode 8`/`0.7.0`·권한 7종 유지·`worker/` 0줄 | PR 검수 대기 |
 | 2026-12-23 | ⑪ 원격 파일 업로드(`v0.8.0`/`versionCode 10`, `feat/v080-remote-file-upload`, `main` `c72b0e4` 기준) — Worker `POST /upload`·`GET /file/:id`(단발 소비·`file:<id>` 임시 키 TTL 600초·claim 경합 방어)·명령 22종(`upload_file`/`set_file_input`)·`contracts/commands.json` 0.8.0·Android `UploadFilePolicy`/`UploadFileDownloader`/`FileUploadController`/`onShowFileChooser`(필수 `null` 해제·60초 뒤/즉시/24시간 고아 정리) — Worker 100개·앱 492개·`lintDebug` 오류 0(경고 5)·`assembleDebug` 35,343,564 bytes·권한 7종 유지(매니페스트 0줄) | PR 검수 대기 |
+| 2026-12-23 | ⑫ v0.8.1 가드 3건(`versionCode 11`/`0.8.1`, `fix/v081-upload-guards`, `main` `9cff71b` 기준) — `CommandGuardPolicy`(일반 45초·업로드 95초·`expiresAt` 상한)+poller 취소(`CommandRunner.cancel`)·`validateUploadCommandArgs` 강화(혼합 MIME·제어문자·키 화이트리스트·`size`·timeout 불일치 400)·`AI/CHECKLIST-upload.md`(`FileProvider` 대안 메모) — Worker **106/106**·앱 **506개**·`lintDebug` 0 errors·권한 7종 유지·`worker/src/store.ts` 0줄 | PR 검수 대기 |
 
 ## 4. 참고
 

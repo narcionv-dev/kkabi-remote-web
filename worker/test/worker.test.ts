@@ -36,6 +36,7 @@ import {
   MAX_UPLOAD_BODY_BYTES,
   MAX_UPLOAD_FILE_BYTES,
   MAX_UPLOAD_FILENAME_LENGTH,
+  MAX_UPLOAD_MIME_LENGTH,
   base64DecodedSize,
   normalizeUploadMime,
   parseUploadInput,
@@ -2361,3 +2362,161 @@ test("v0.8.0 — consumeFile 직접 호출: 저장→소비→소비 후 재호�
   assert.equal(results.counts.get, getsAfter, "이미 소비한 id는 KV get 0회로 거부");
   assert.equal(results.counts.list, 0);
 });
+
+// ---- v0.8.1 — upload_file 가드·검증 강화 ------------------------------------------------
+
+test("v0.8.1 — normalizeUploadMime: 혼합 MIME·제어문자·빈/오류 파라미터·과도한 길이를 거부한다", () => {
+  // 정상(파라미터 허용)
+  assert.equal(normalizeUploadMime("IMAGE/PNG; charset=utf-8"), "image/png");
+  assert.equal(normalizeUploadMime("application/pdf; x=1"), "application/pdf");
+  assert.equal(normalizeUploadMime('text/plain; charset="utf-8"'), "text/plain");
+
+  const bad: unknown[] = [
+    "image/png, image/jpeg", // 혼합 MIME
+    "image/png text/plain",
+    "image/png; charset=utf-8, text/html",
+    "image/png;", // 빈 파라미터
+    "image/png;;charset=utf-8",
+    "image/png; charset", // '=' 없음
+    "image/png; =utf-8",
+    "image/png; charset=utf;8",
+    "image/png; charset=",
+    "image/png;\r\nX-Injected: 1", // 제어문자
+    "image/png; charset=ut\u0000f-8",
+    "image/png; charset=ut\ud800-8", // 짝 없는 서로게이트
+    "image/gif",
+    "text/html",
+    "",
+    "   ",
+    null,
+    42,
+    "image/png; x=" + "a".repeat(MAX_UPLOAD_MIME_LENGTH),
+  ];
+  for (const raw of bad) {
+    assert.equal(normalizeUploadMime(raw), null, `거부돼야 한다: ${JSON.stringify(raw)}`);
+  }
+  assert.ok("image/png; x=".length + MAX_UPLOAD_MIME_LENGTH > MAX_UPLOAD_MIME_LENGTH);
+});
+
+test("v0.8.1 — validateUploadCommandArgs: 빈 값·형식 오류·제어문자·혼합 MIME·크기 상한·본문 포함을 400으로 거부한다", () => {
+  const valid = {
+    file_id: UPLOAD_FILE_ID,
+    filename: "사진.png",
+    mime: "image/png",
+    selector: "#file-input",
+    timeout_ms: 15_000,
+    size: 1_234,
+  };
+  assert.equal(validateUploadCommandArgs(valid), null);
+  // 경계값은 통과한다.
+  assert.equal(validateUploadCommandArgs({ ...valid, filename: "a".repeat(MAX_UPLOAD_FILENAME_LENGTH) }), null);
+  assert.equal(validateUploadCommandArgs({ ...valid, selector: "a".repeat(2_000) }), null);
+  assert.equal(validateUploadCommandArgs({ ...valid, timeout_ms: 1_000 }), null);
+  assert.equal(validateUploadCommandArgs({ ...valid, timeout_ms: 30_000 }), null);
+  assert.equal(validateUploadCommandArgs({ ...valid, timeout_ms: undefined, timeoutMs: 15_000 }), null);
+  assert.equal(validateUploadCommandArgs({ ...valid, timeoutMs: 15_000 }), null); // 둘 다 같은 값
+  assert.equal(validateUploadCommandArgs({ ...valid, size: 1 }), null);
+  assert.equal(validateUploadCommandArgs({ ...valid, size: MAX_UPLOAD_FILE_BYTES }), null);
+
+  const bad: Record<string, unknown>[] = [
+    // args 자체
+    null as unknown as Record<string, unknown>,
+    [] as unknown as Record<string, unknown>,
+    "args" as unknown as Record<string, unknown>,
+    // file_id
+    { ...valid, file_id: "ABCDEF0123456789abcdef0123456789" },
+    { ...valid, file_id: "0123456789abcdef0123456789abcde" },
+    { ...valid, file_id: ` ${UPLOAD_FILE_ID}` },
+    { ...valid, file_id: `${UPLOAD_FILE_ID}\n` },
+    { ...valid, file_id: "0123456789abcdef0123456789abcdeg" },
+    { ...valid, file_id: 123 },
+    { ...valid, file_id: null },
+    { ...valid, file_id: undefined },
+    // filename
+    { ...valid, filename: "" },
+    { ...valid, filename: "   " },
+    { ...valid, filename: "a".repeat(MAX_UPLOAD_FILENAME_LENGTH + 1) },
+    { ...valid, filename: "a\nb.txt" },
+    { ...valid, filename: "a\u0000b.txt" },
+    { ...valid, filename: "a\u007fb.txt" },
+    { ...valid, filename: "a\ud800.txt" },
+    { ...valid, filename: 42 },
+    { ...valid, filename: null },
+    { ...valid, filename: undefined },
+    // mime
+    { ...valid, mime: "image/gif" },
+    { ...valid, mime: "image/png, image/jpeg" },
+    { ...valid, mime: "image/png; charset=utf-8\r\nX: y" },
+    { ...valid, mime: "image/png;" },
+    { ...valid, mime: "image/png; charset" },
+    { ...valid, mime: "" },
+    { ...valid, mime: 42 },
+    { ...valid, mime: undefined },
+    // selector
+    { ...valid, selector: "" },
+    { ...valid, selector: "   " },
+    { ...valid, selector: "a".repeat(2_001) },
+    { ...valid, selector: "#a\u0000b" },
+    { ...valid, selector: "#a\nb" },
+    { ...valid, selector: "#a\udc00b" },
+    { ...valid, selector: 42 },
+    { ...valid, selector: null },
+    // size
+    { ...valid, size: 0 },
+    { ...valid, size: -1 },
+    { ...valid, size: MAX_UPLOAD_FILE_BYTES + 1 },
+    { ...valid, size: 1.5 },
+    { ...valid, size: "1024" },
+    { ...valid, size: null },
+    // timeout
+    { ...valid, timeout_ms: 999 },
+    { ...valid, timeout_ms: 30_001 },
+    { ...valid, timeout_ms: 15_000.5 },
+    { ...valid, timeout_ms: Number.NaN },
+    { ...valid, timeout_ms: Number.POSITIVE_INFINITY },
+    { ...valid, timeout_ms: "15000" },
+    { ...valid, timeoutMs: 0 },
+    { ...valid, timeout_ms: 15_000, timeoutMs: 20_000 }, // 서로 다른 값
+    // 파일 본문·허용되지 않은 키
+    { ...valid, data: btoa("x") },
+    { ...valid, data: "" },
+    { ...valid, content: "x" },
+    { ...valid, ...JSON.parse('{"__proto__":{"polluted":true}}') } as Record<string, unknown>,
+  ];
+  for (const [index, args] of bad.entries()) {
+    const error = validateUploadCommandArgs(args);
+    assert.ok(error !== null, `#$index 400으로 거부돼야 한다: ${JSON.stringify(args)}`);
+  }
+});
+
+test("v0.8.1 — POST /cmd: 강화된 upload_file 검증이 실제 라우트에서 400을 돌려준다", async () => {
+  const { env } = makeEnv();
+  const baseArgs = { file_id: UPLOAD_FILE_ID, filename: "사진.png", mime: "image/png", selector: ".upload", timeout_ms: 15_000 };
+  assert.equal(
+    (await call(env, { method: "POST", path: "/cmd", body: { id: "up-v081-ok", cmd: "upload_file", args: baseArgs } })).status,
+    202,
+  );
+  const badCases: Record<string, unknown>[] = [
+    { ...baseArgs, mime: "image/png, application/pdf" },
+    { ...baseArgs, mime: "image/png; charset" },
+    { ...baseArgs, filename: "report.pdf\r\n" },
+    { ...baseArgs, filename: "\ud800.txt" },
+    { ...baseArgs, selector: "#file\u0000" },
+    { ...baseArgs, size: MAX_UPLOAD_FILE_BYTES + 1 },
+    { ...baseArgs, timeout_ms: 15_000, timeoutMs: 20_000 },
+    { ...baseArgs, data: "QUJD" },
+    { ...baseArgs, extra: "nope" },
+  ];
+  for (const [index, args] of badCases.entries()) {
+    const response = await call(env, { method: "POST", path: "/cmd", body: { id: `up-v081-bad-${index}`, cmd: "upload_file", args } });
+    assert.equal(response.status, 400, `#${index} → ${response.status}: ${JSON.stringify(args)}`);
+  }
+  // POST /upload도 같은 MIME 규칙을 쓴다.
+  const badMime = await call(env, {
+    method: "POST",
+    path: "/upload",
+    body: { filename: "a.png", mime: "image/png; charset", data: base64Of("x") },
+  });
+  assert.equal(badMime.status, 400);
+});
+
