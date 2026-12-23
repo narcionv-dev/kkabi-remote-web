@@ -25,6 +25,13 @@ class StatusTextUiTest {
     }
 
     @Test
+    fun `일시정지 중에는 폴링 줄이 일시정지됨을 알린다`() {
+        val snapshot = RemoteSnapshot(relayConfigured = true, paused = true)
+        assertEquals("폴링 · 일시정지됨(명령 수행 안 함)", StatusText.pollSummary(snapshot, zone))
+        assertTrue(StatusText.pollLine(snapshot, zone).contains("일시정지됨"))
+    }
+
+    @Test
     fun `폴링 요약은 기록이 없을 때 안내로 바뀐다`() {
         assertEquals("폴링 · 릴레이 미설정", StatusText.pollSummary(RemoteSnapshot(), zone))
         assertEquals(

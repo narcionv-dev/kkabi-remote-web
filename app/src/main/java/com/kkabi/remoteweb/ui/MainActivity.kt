@@ -4,14 +4,19 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
+import android.text.InputType
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -22,21 +27,34 @@ import com.kkabi.remoteweb.R
 import com.kkabi.remoteweb.databinding.ActivityMainBinding
 import com.kkabi.remoteweb.databinding.DialogRelaySettingsBinding
 import com.kkabi.remoteweb.relay.RelayCheck
+import com.kkabi.remoteweb.relay.RelayClient
 import com.kkabi.remoteweb.relay.RelayConfigValidator
+import com.kkabi.remoteweb.relay.RelayConnectionCheck
+import com.kkabi.remoteweb.relay.RelayResponse
 import com.kkabi.remoteweb.relay.RelaySettings
+import com.kkabi.remoteweb.relay.RelayTestPrecheck
+import com.kkabi.remoteweb.relay.RelayTestResult
+import com.kkabi.remoteweb.relay.RelayTestTone
 import com.kkabi.remoteweb.relay.SecretMasking
 import com.kkabi.remoteweb.relay.SecretStoreFactory
 import com.kkabi.remoteweb.service.RemoteService
 import com.kkabi.remoteweb.state.ActivityVisibility
 import com.kkabi.remoteweb.state.BadgeTone
+import com.kkabi.remoteweb.state.ChipTone
+import com.kkabi.remoteweb.state.NetworkLink
+import com.kkabi.remoteweb.state.NetworkLinkPlan
 import com.kkabi.remoteweb.state.PanelPlan
+import com.kkabi.remoteweb.state.RecentCommandTimeline
 import com.kkabi.remoteweb.state.RemotePowerPlan
+import com.kkabi.remoteweb.state.RemoteRingLog
 import com.kkabi.remoteweb.state.RemoteSnapshot
 import com.kkabi.remoteweb.state.RemoteWebState
 import com.kkabi.remoteweb.state.ScreenAwakePolicy
 import com.kkabi.remoteweb.state.ScreenAwakeSettings
 import com.kkabi.remoteweb.state.ServicePhase
 import com.kkabi.remoteweb.state.StatusBadgePlan
+import com.kkabi.remoteweb.state.StatusChip
+import com.kkabi.remoteweb.state.StatusChipPlan
 import com.kkabi.remoteweb.state.StatusText
 import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.state.UrlDisplay
@@ -49,6 +67,8 @@ import com.kkabi.remoteweb.web.RemoteWebContainer
 import com.kkabi.remoteweb.web.ScreenAwakeStore
 import com.kkabi.remoteweb.web.TorrentSettingsStore
 import com.kkabi.remoteweb.web.UiPanelStore
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * 상태 표시 + 수동 조작 + 중계 설정 화면.
@@ -64,6 +84,13 @@ import com.kkabi.remoteweb.web.UiPanelStore
  *   "원격 대기 중 — 명령이 오면 여기에 페이지가 열립니다"와 연결 상태·마지막 명령 시각을 겹쳐 보여 준다.
  * - **접는 설정**: 릴레이 URL·토큰(과 화면 토글)은 실행 중이면 기본으로 접혀 웹 화면을 넓힌다.
  *   사용자가 접거나 편 선택은 [UiPanelStore]에 남아 회전·재시작 뒤에도 유지된다.
+ *
+ * ## v0.8.2 UI/UX 다듬기(동작·계약 변경 없음)
+ * - 상세 패널(`detailsPanel`)도 **기본 접힘**이라 첫 화면이 배지 + 상태 칩 + 요약 2줄만 남는다.
+ * - 상태 칩은 릴레이 · 화면 · 모드 · 네트워크(Wi‑Fi/모바일/오프라인)로 색을 나눠 보여 준다.
+ * - `일시정지`/`재개` 는 앱 화면 전용 버튼으로, 서비스·재생은 두고 명령 폴링만 멈추거나 다시 켠다.
+ * - `전체화면` 은 상단 컨트롤 ①~④를 숨기고 웹 영역 우상단의 `컨트롤 보기` 칩으로 되돌아온다.
+ * - 릴레이 설정 창에는 토큰 보기/숨기기와 저장 전 `연결 테스트`(GET /status)가 있다.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -108,7 +135,15 @@ class MainActivity : AppCompatActivity() {
 
     /** 지금 화면에 적용된 패널 상태(버튼 문구·가시성). */
     private var settingsCollapsed = false
-    private var detailsCollapsed = false
+    private var detailsCollapsed = true
+
+    /** v0.8.2 — 전체화면(상단 컨트롤 ①~④ 숨김, 웹 영역 가득). 회전에는 번들로, 앱 재시작에는 일반으로 돌아온다. */
+    private var fullscreen = false
+    private var webAreaBaseTopMargin = 0
+
+    /** v0.8.2 — 연결 테스트 한 번에 하나만 돌게 하는 단일 스레드와 세대 번호(닫힌 창 결과 무시). */
+    private var relayTestExecutor: ExecutorService? = null
+    private var relayTestGeneration = 0
 
     private val stateListener: (RemoteSnapshot) -> Unit = { snapshot ->
         // 상태는 폴링 스레드에서도 바뀌므로 화면 갱신은 항상 메인 스레드로 모은다.
@@ -119,6 +154,9 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        fullscreen = savedInstanceState?.getBoolean(KEY_FULLSCREEN) ?: false
+        webAreaBaseTopMargin = (binding.webArea.layoutParams as ViewGroup.MarginLayoutParams).topMargin
 
         settingsCollapsedChoice = UiPanelStore.settingsCollapsed(this)
         detailsCollapsedChoice = UiPanelStore.detailsCollapsed(this)
@@ -142,6 +180,9 @@ class MainActivity : AppCompatActivity() {
         binding.settingsToggle.setOnClickListener { toggleSettingsPanel() }
         binding.detailsToggle.setOnClickListener { toggleDetailsPanel() }
         binding.relaySettingsButton.setOnClickListener { showRelaySettings() }
+        binding.fullscreenButton.setOnClickListener { setFullscreen(true) }
+        binding.controlsChip.setOnClickListener { setFullscreen(false) }
+        binding.pauseButton.setOnClickListener { togglePauseFromScreen() }
         binding.urlInput.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_GO) {
                 openFromInput()
@@ -182,6 +223,23 @@ class MainActivity : AppCompatActivity() {
         render(RemoteWebState.store.snapshot())
         setUpScreenAwakeToggles()
         ensureNotificationPermission()
+
+        // v0.8.2 — 전체화면에서 뒤로가기를 누르면 앱을 닫지 않고 상단 컨트롤만 되살린다.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (fullscreen) {
+                    setFullscreen(false)
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_FULLSCREEN, fullscreen)
     }
 
     override fun onResume() {
@@ -225,6 +283,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         dismissRelayDialog()
+        relayTestExecutor?.shutdownNow()
+        relayTestExecutor = null
         // 창이 사라지기 전에 화면 켜 둠·밝기 override를 기기 기본값(-1f)으로 정확히 돌린다.
         releaseScreenAwake()
         // 전역 싱글톤에 Activity 뷰 참조를 남기지 않는다.
@@ -238,6 +298,9 @@ class MainActivity : AppCompatActivity() {
     private fun dismissRelayDialog() {
         val dialog = relayDialog ?: return
         relayDialog = null
+        relayTestGeneration += 1
+        relayTestExecutor?.shutdown()
+        relayTestExecutor = null
         runCatching { if (dialog.isShowing) dialog.dismiss() }
     }
 
@@ -247,12 +310,15 @@ class MainActivity : AppCompatActivity() {
         // 화면에 실제로 열려 있는 주소를 우선 쓴다(상태의 url은 늦게 올 수 있다).
         val liveUrl = RemoteWebContainer.currentUrl() ?: snapshot.url
 
-        // ① 배지 + 요약: 상태·모드 / 마지막 폴링 / 마지막 명령
+        // ① 배지 + 상태 칩 + 요약: 상태·모드 / 마지막 폴링 / 마지막 명령
         val badge = StatusBadgePlan.badge(snapshot)
         binding.badgeStatus.text = badge.label
         binding.badgeStatus.backgroundTintList =
             ColorStateList.valueOf(ContextCompat.getColor(this, colorOf(badge.tone)))
-        binding.chipState.text = StatusText.stateChips(snapshot)
+        applyChip(binding.chipState, StatusChipPlan.relay(snapshot))
+        applyChip(binding.chipScreen, StatusChipPlan.screen(snapshot))
+        applyChip(binding.chipMode, StatusChipPlan.mode(snapshot))
+        applyNetworkChip()
         binding.summaryPollLine.text = StatusText.pollSummary(snapshot)
         binding.summaryCommandLine.text = StatusText.commandSummary(snapshot, System.currentTimeMillis())
 
@@ -267,13 +333,24 @@ class MainActivity : AppCompatActivity() {
         binding.pollLine.text = StatusText.pollLine(snapshot)
         binding.modeLine.text = StatusText.modeLine(snapshot)
         binding.torrentLine.text = StatusText.torrentLine(snapshot)
+        // 최근 명령 5줄(명령 이름 + 결과 상태만 — 토큰·인자 미표시)
+        binding.recentCommandsText.text = RecentCommandTimeline.text(RemoteRingLog.ring.snapshot())
 
         binding.uaButton.text = getString(R.string.ua_button_format, snapshot.uaMode.label)
         binding.startButton.isEnabled = !snapshot.running
         binding.stopButton.isEnabled = snapshot.phase != ServicePhase.IDLE
 
+        // v0.8.2 — 일시정지/재개 버튼: 실행 중일 때만 동작하고, 상태에 따라 문구가 바뀐다.
+        binding.pauseButton.text = getString(
+            if (snapshot.paused) R.string.action_pause_resume else R.string.action_pause,
+        )
+        binding.pauseButton.isEnabled = snapshot.running
+        binding.pauseButton.alpha = if (snapshot.running) 1f else 0.4f
+
         // 토큰 저장소가 메모리 폴백이면 화면에 경고한다(v0.7.0 — secretBackend="memory").
-        binding.secretWarning.visibility = if (snapshot.secretBackend == "memory") View.VISIBLE else View.GONE
+        // 전체화면에서는 상단 컨트롤과 함께 경고도 숨긴다(컨트롤 보기로 돌아오면 다시 보인다).
+        binding.secretWarning.visibility =
+            if (!fullscreen && snapshot.secretBackend == "memory") View.VISIBLE else View.GONE
 
         syncPlaceholder(snapshot, liveUrl)
         syncPanels(snapshot)
@@ -290,6 +367,40 @@ class MainActivity : AppCompatActivity() {
         BadgeTone.RUNNING -> R.color.badge_running
         BadgeTone.STANDBY -> R.color.badge_standby
         BadgeTone.ERROR -> R.color.badge_error
+        BadgeTone.PAUSED -> R.color.badge_paused
+    }
+
+    /** 상태 칩 색조 → 색 리소스. */
+    private fun chipColorOf(tone: ChipTone): Int = when (tone) {
+        ChipTone.OK -> R.color.chip_ok
+        ChipTone.INFO -> R.color.chip_info
+        ChipTone.WARN -> R.color.chip_warn
+        ChipTone.MUTED -> R.color.chip_muted
+    }
+
+    private fun applyChip(view: TextView, chip: StatusChip) {
+        view.text = chip.label
+        view.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, chipColorOf(chip.tone)))
+    }
+
+    /**
+     * 지금 기기의 네트워크 유형 — 기존 `ACCESS_NETWORK_STATE`만 쓴다(새 권한·리스너 없음).
+     * 화면 갱신(render) 때마다 짧게 읽어 칩에 반영한다.
+     */
+    private fun applyNetworkChip() {
+        val link = runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return@runCatching NetworkLink.UNKNOWN
+            val network = cm.activeNetwork ?: return@runCatching NetworkLinkPlan.classify(false, false, false)
+            val caps = cm.getNetworkCapabilities(network) ?: return@runCatching NetworkLinkPlan.classify(false, false, false)
+            NetworkLinkPlan.classify(
+                connected = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                cellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+            )
+        }.getOrDefault(NetworkLink.UNKNOWN)
+        binding.chipNetwork.text = link.label
+        binding.chipNetwork.backgroundTintList =
+            ColorStateList.valueOf(ContextCompat.getColor(this, chipColorOf(link.tone)))
     }
 
     /**
@@ -318,18 +429,48 @@ class MainActivity : AppCompatActivity() {
         binding.placeholderDetail.visibility = if (ui.detail.isBlank()) View.GONE else View.VISIBLE
     }
 
-    /** 패널 접힘 적용. 사용자 선택이 없으면 실행 중일 때 설정만 접는다([PanelPlan]). */
+    /** 패널 접힘·전체화면 적용. 사용자 선택이 없으면 실행 중일 때 설정만 접고, 상세는 접는다([PanelPlan]). */
     private fun syncPanels(snapshot: RemoteSnapshot) {
         settingsCollapsed = PanelPlan.settingsCollapsed(settingsCollapsedChoice, snapshot.running)
         detailsCollapsed = PanelPlan.detailsCollapsed(detailsCollapsedChoice)
-        binding.settingsPanel.visibility = if (settingsCollapsed) View.GONE else View.VISIBLE
-        binding.settingsToggle.text = getString(
-            if (settingsCollapsed) R.string.action_settings_show else R.string.action_settings_hide,
-        )
-        binding.detailsPanel.visibility = if (detailsCollapsed) View.GONE else View.VISIBLE
+        val chrome = PanelPlan.chrome(fullscreen, settingsCollapsed, detailsCollapsed)
+        binding.statusCard.visibility = if (chrome.statusCardVisible) View.VISIBLE else View.GONE
+        binding.urlRow.visibility = if (chrome.urlRowVisible) View.VISIBLE else View.GONE
+        binding.actionRow.visibility = if (chrome.actionRowVisible) View.VISIBLE else View.GONE
+        binding.settingsPanel.visibility = if (chrome.settingsPanelVisible) View.VISIBLE else View.GONE
+        binding.detailsPanel.visibility = if (chrome.detailsPanelVisible) View.VISIBLE else View.GONE
+        binding.controlsChip.visibility = if (chrome.controlsChipVisible) View.VISIBLE else View.GONE
         binding.detailsToggle.text = getString(
             if (detailsCollapsed) R.string.action_details_show else R.string.action_details_hide,
         )
+        binding.settingsToggle.text = getString(
+            if (settingsCollapsed) R.string.action_settings_show else R.string.action_settings_hide,
+        )
+        // 전체화면이면 웹 영역 위쪽 여백을 없애 화면을 더 넓게 쓴다(복귀 때 원래 값으로 되돌림).
+        val topMargin = if (fullscreen) 0 else webAreaBaseTopMargin
+        val lp = binding.webArea.layoutParams as? ViewGroup.MarginLayoutParams
+        if (lp != null && lp.topMargin != topMargin) {
+            lp.topMargin = topMargin
+            binding.webArea.layoutParams = lp
+        }
+    }
+
+    // ---- 전체화면 · 앱 화면 전용 일시정지/재개(v0.8.2) -------------------------------
+
+    private fun setFullscreen(enabled: Boolean) {
+        if (fullscreen == enabled) return
+        fullscreen = enabled
+        render(RemoteWebState.store.snapshot())
+    }
+
+    /**
+     * 앱 화면 전용 일시정지/재개. 서비스·WebView·재생은 그대로 두고 명령 폴링만 멈추거나
+     * 다시 켠다. 원격 명령으로는 풀리지 않는다 — 이 화면의 버튼이 안전 키다.
+     */
+    private fun togglePauseFromScreen() {
+        val snapshot = RemoteWebState.store.snapshot()
+        if (!snapshot.running) return
+        if (snapshot.paused) RemoteService.resumePolling(this) else RemoteService.pausePolling(this)
     }
 
     /**
@@ -616,6 +757,21 @@ class MainActivity : AppCompatActivity() {
             SecretMasking.mask(SecretStoreFactory.get(this).getToken()),
         )
 
+        // v0.8.2 — 토큰 보기/숨기기 토글(붙여넣기 오타 확인용, 기본은 숨김)
+        var tokenVisible = false
+        view.tokenVisibilityToggle.setOnClickListener {
+            tokenVisible = !tokenVisible
+            view.relayTokenInput.inputType = InputType.TYPE_CLASS_TEXT or
+                if (tokenVisible) InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD else InputType.TYPE_TEXT_VARIATION_PASSWORD
+            view.relayTokenInput.setSelection(view.relayTokenInput.text?.length ?: 0)
+            view.tokenVisibilityToggle.text = getString(
+                if (tokenVisible) R.string.relay_token_hide else R.string.relay_token_show,
+            )
+            view.tokenVisibilityToggle.contentDescription = getString(
+                if (tokenVisible) R.string.relay_token_hide else R.string.relay_token_show,
+            )
+        }
+
         val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.relay_dialog_title)
             .setView(view.root)
@@ -624,7 +780,68 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton(R.string.action_cancel, null)
             .create()
 
+        val showTestResult = { result: RelayTestResult ->
+            view.relayTestResult.visibility = View.VISIBLE
+            view.relayTestResult.text = result.message
+            view.relayTestResult.setTextColor(
+                ContextCompat.getColor(
+                    this,
+                    if (result.tone == RelayTestTone.OK) R.color.test_ok else R.color.test_fail,
+                ),
+            )
+        }
+
         dialog.setOnShowListener {
+            // v0.8.2 — 저장 전 연결 테스트: 현재 입력(토큰을 비웠으면 저장된 토큰)으로 GET /status만 단발 확인.
+            view.testConnectionButton.setOnClickListener {
+                if (!view.testConnectionButton.isEnabled) return@setOnClickListener
+                val precheck = RelayConnectionCheck.precheck(
+                    urlInput = view.relayUrlInput.text?.toString(),
+                    typedToken = view.relayTokenInput.text?.toString(),
+                    storedToken = SecretStoreFactory.get(this).getToken(),
+                )
+                when (precheck) {
+                    is RelayTestPrecheck.Invalid -> showTestResult(
+                        RelayTestResult(ok = false, message = precheck.message, tone = RelayTestTone.ERROR),
+                    )
+
+                    is RelayTestPrecheck.Ready -> {
+                        view.testConnectionButton.isEnabled = false
+                        view.testConnectionButton.text = getString(R.string.relay_testing)
+                        showTestResult(
+                            RelayTestResult(ok = false, message = getString(R.string.relay_testing), tone = RelayTestTone.ERROR),
+                        )
+                        val generation = ++relayTestGeneration
+                        val executor = relayTestExecutor
+                            ?: Executors.newSingleThreadExecutor().also { relayTestExecutor = it }
+                        executor.execute {
+                            // 토큰은 RelayClient 필드에만 둔다 — 로그·결과 문구에 넣지 않는다.
+                            val response = runCatching {
+                                RelayClient(
+                                    precheck.url,
+                                    precheck.token,
+                                    RelayConnectionCheck.CONNECT_TIMEOUT_MILLIS,
+                                    RelayConnectionCheck.READ_TIMEOUT_MILLIS,
+                                ).status()
+                            }.getOrElse {
+                                RelayResponse.Failed("연결 실패(${it.javaClass.simpleName})", retryable = true)
+                            }
+                            val result = RelayConnectionCheck.describe(response)
+                            runOnUiThread {
+                                if (generation != relayTestGeneration || relayDialog !== dialog ||
+                                    isFinishing || isDestroyed
+                                ) {
+                                    return@runOnUiThread
+                                }
+                                view.testConnectionButton.isEnabled = true
+                                view.testConnectionButton.text = getString(R.string.relay_test)
+                                showTestResult(result)
+                            }
+                        }
+                    }
+                }
+            }
+
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val urlCheck = RelayConfigValidator.checkUrl(view.relayUrlInput.text?.toString())
                 if (urlCheck is UrlCheck.Invalid) {
@@ -654,9 +871,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                relayTestGeneration += 1
                 RelaySettings.clear(this)
                 view.relayUrlInput.setText("")
                 view.relayTokenInput.setText("")
+                view.relayTestResult.visibility = View.GONE
                 toast(getString(R.string.relay_cleared))
                 dialog.dismiss()
             }
@@ -682,5 +901,6 @@ class MainActivity : AppCompatActivity() {
     private companion object {
         const val REQUEST_NOTIFICATIONS = 1001
         const val TAG = "MainActivity"
+        const val KEY_FULLSCREEN = "fullscreen"
     }
 }

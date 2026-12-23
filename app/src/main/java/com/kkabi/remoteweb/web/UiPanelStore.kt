@@ -6,7 +6,7 @@ import android.content.Context
  * 접었다 펼친 패널(설정·자세히) 선택 저장소.
  *
  * `null`은 "사용자가 아직 고르지 않음"이다. 그때는 [com.kkabi.remoteweb.state.PanelPlan]이
- * 상황(실행 중이면 설정 접기, 자세히는 펼침)으로 정한다. 값만 읽고 쓰므로 Activity 참조는 없다.
+ * 상황(실행 중이면 설정 접기, 자세히는 접기 — v0.8.2)으로 정한다. 값만 읽고 쓰므로 Activity 참조는 없다.
  */
 object UiPanelStore {
 

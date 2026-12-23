@@ -122,6 +122,10 @@ class RemoteService : Service() {
         const val ACTION_OPEN = ServiceStartPlan.ACTION_OPEN
         /** BLACK_OVERLAY를 화면 탭/롱프레스로 닫을 때 Activity가 보내는 로컬 깨우기(원격 `wake`와 같은 경로). */
         const val ACTION_WAKE = "com.kkabi.remoteweb.action.WAKE"
+
+        /** v0.8.2 — 앱 화면 전용 일시정지/재개(로컬 인텐트). 서비스·WebView·재생은 그대로 두고 명령 폴링만 멈추거나 다시 켠다. */
+        const val ACTION_PAUSE = "com.kkabi.remoteweb.action.PAUSE"
+        const val ACTION_RESUME = "com.kkabi.remoteweb.action.RESUME"
         const val EXTRA_URL = "com.kkabi.remoteweb.extra.URL"
 
         private const val CHANNEL_ID = "remote_web_service"
@@ -155,6 +159,21 @@ class RemoteService : Service() {
         /** Activity에서 BLACK_OVERLAY을 탭/롱프레스로 닫았을 때 — 원격 `wake`와 같은 복귀 경로. */
         fun wake(context: Context) {
             val intent = Intent(context, RemoteService::class.java).setAction(ACTION_WAKE)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        /**
+         * v0.8.2 — 앱 화면 전용 일시정지. 서비스·WebView·재생은 유지하고 명령 폴링만 멈춘다
+         * (`RelayPoller.stop`/`start` 재사용, RelayPoller 코드 변경 없음).
+         */
+        fun pausePolling(context: Context) {
+            val intent = Intent(context, RemoteService::class.java).setAction(ACTION_PAUSE)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        /** 앱 화면 전용 일시정지를 풀고 명령 폴링을 다시 시작한다. */
+        fun resumePolling(context: Context) {
+            val intent = Intent(context, RemoteService::class.java).setAction(ACTION_RESUME)
             ContextCompat.startForegroundService(context, intent)
         }
     }
@@ -224,6 +243,9 @@ class RemoteService : Service() {
     }
     private var poller: RelayPoller? = null
 
+    /** v0.8.2 — 앱 화면에서 누른 일시정지 상태(명령 폴링만 멈춤, 서비스·재생은 유지). */
+    private var pausedFromScreen = false
+
     /** 폴러를 다시 만들 때도(설정 변경·명령 재시작) 처리한 id를 기억하게 서비스가 들고 있는다. */
     private val recentCommandIds = RecentCommandIds()
 
@@ -274,6 +296,12 @@ class RemoteService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // v0.8.2 — 앱 화면 전용 일시정지/재개(로컬). 서비스가 이미 떠 있을 때만 동작하고,
+        // WebView·재생·알림·전원 상태는 건드리지 않는다. startForegroundService 요건을 지키려고
+        // 아래 공통 앞단(포그라운드 선언·락)을 거친 뒤에 처리한다.
+        val pauseResumeAction = intent?.action == ACTION_PAUSE || intent?.action == ACTION_RESUME
+        val wasActive = lifecycle.phase != ServicePhase.IDLE && lifecycle.phase != ServicePhase.STOPPING
+
         val plan = ServiceStartPlan.decide(
             action = intent?.action,
             extraUrl = intent?.getStringExtra(EXTRA_URL),
@@ -285,6 +313,16 @@ class RemoteService : Service() {
         applyForegroundMode(FgsMode.DATA_SYNC)
         lifecycle.foregroundStarted()
         acquireLocks()
+
+        // v0.8.2 — 일시정지/재개: 폴러만 멈추거나 다시 켜고 돌아간다. 서비스가 막 새로 뜬 경합이라면 정리한다.
+        if (pauseResumeAction) {
+            if (!wasActive) {
+                stopAndCleanup("일시정지 요청 — 실행 중이 아님")
+                return START_NOT_STICKY
+            }
+            if (intent?.action == ACTION_PAUSE) pausePollingFromScreen() else resumePollingFromScreen()
+            return START_STICKY
+        }
 
         // 사용자가 앱에서 직접 시작/열기한 경우에는 활성 모드로 돌아온다(원격 standby는 유지).
         if (intent?.action == ACTION_START || intent?.action == ACTION_OPEN) {
@@ -314,7 +352,8 @@ class RemoteService : Service() {
         markRunning()
         handler.removeCallbacks(tick)
         handler.postDelayed(tick, TICK_MILLIS)
-        startPolling()
+        // 일시정지 중에 들어온 다른 인텐트(열기 등)가 일시정지를 풀지 않게 한다 — 재개는 앱 화면 버튼으로만.
+        if (!pausedFromScreen) startPolling()
         return START_STICKY
     }
 
@@ -404,6 +443,7 @@ class RemoteService : Service() {
     private fun cleanup() {
         handler.removeCallbacks(tick)
         stopPolling()
+        pausedFromScreen = false
         stopWatchdog()
         RemoteWebContainer.setPageFinishedObserver(null)
         RemoteWebContainer.setRenderProcessGoneObserver(null)
@@ -431,6 +471,7 @@ class RemoteService : Service() {
                 poll = null,
                 pageError = "",
                 torrentSummary = null,
+                paused = false,
                 // 화면 꺼짐 방지·모드 저장값은 남기고 표시만 현재 값으로 맞춘다(밝기는 다음 render에서 -1f).
                 // blackOverlay는 서비스 정지와 함께 내린다.
                 screenAwake = screen.keepScreenOn,
@@ -516,6 +557,31 @@ class RemoteService : Service() {
         )
         poller = created
         created.start()
+    }
+
+    /** v0.8.2 — 앱 화면 전용 일시정지: 폴러만 멈춘다. 이미 일시정지면 아무 것도 하지 않는다. */
+    private fun pausePollingFromScreen() {
+        if (pausedFromScreen) return
+        pausedFromScreen = true
+        stopPolling()
+        RemoteRingLog.ring.add(RingLogKind.SERVICE_PAUSE, "paused from screen")
+        RemoteWebState.store.update {
+            it.copy(
+                paused = true,
+                lastCommand = "일시정지 — 앱 화면에서 명령 수행을 멈췄습니다(페이지·재생은 유지)",
+            )
+        }
+    }
+
+    /** v0.8.2 — 앱 화면 전용 재개: 폴러를 다시 만든다(처리한 id 기억은 서비스가 그대로 들고 있다). */
+    private fun resumePollingFromScreen() {
+        if (!pausedFromScreen) return
+        pausedFromScreen = false
+        startPolling()
+        RemoteRingLog.ring.add(RingLogKind.SERVICE_RESUME, "resumed from screen")
+        RemoteWebState.store.update {
+            it.copy(paused = false, lastCommand = "재개 — 앱 화면에서 명령 확인을 다시 시작했습니다")
+        }
     }
 
     private fun stopPolling() {

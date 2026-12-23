@@ -7,6 +7,10 @@
     <string name="relay_token_keep_hint">비워 두면 저장된 토큰을 그대로 씁니다</string>
     <string name="relay_token_state_placeholder">저장된 토큰 없음</string>
     <string name="relay_token_state">저장된 토큰: %1$s</string>
+    <string name="relay_token_show">보기</string>
+    <string name="relay_token_hide">숨기기</string>
+    <string name="relay_test">연결 테스트</string>
+    <string name="relay_testing">확인 중…</string>
     <string name="relay_security_note">토큰은 기기 Keystore로 암호화해 저장하고, 화면·알림·로그에는 원문을 표시하지 않습니다.</string>
     <string name="relay_block_capture">화면 캡처</string>
     <string name="relay_block_capture_label">screenshot 명령 거부(민감한 화면 보호)</string>

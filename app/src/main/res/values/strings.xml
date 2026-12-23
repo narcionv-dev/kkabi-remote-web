@@ -12,7 +12,10 @@
     <string name="torrent_wifi_only_label">Wi‑Fi에서만 토렌트 받기</string>
 
     <!-- 상단 요약(배지 · 폴링 · 마지막 명령) 기본 문구. 실제 값은 render에서 채운다. -->
-    <string name="label_chip_placeholder">릴레이 미설정 · 화면 유지 · 활성(0.75~7초)</string>
+    <string name="label_chip_placeholder">릴레이 미설정</string>
+    <string name="label_chip_screen_placeholder">화면 유지</string>
+    <string name="label_chip_mode_placeholder">활성(0.75~7초)</string>
+    <string name="label_chip_network_placeholder">Wi-Fi</string>
     <string name="label_poll_summary_placeholder">폴링 · 아직 기록 없음</string>
     <string name="label_command_summary_placeholder">마지막 명령 · 없음</string>
 
@@ -51,6 +54,21 @@
     <string name="action_settings_hide">설정 ▴</string>
     <string name="action_details_show">자세히 ▾</string>
     <string name="action_details_hide">자세히 ▴</string>
+
+    <!-- v0.8.2 전체화면·일시정지 -->
+    <string name="action_fullscreen">전체화면</string>
+    <string name="action_show_controls">컨트롤 보기</string>
+    <string name="action_pause">일시정지</string>
+    <string name="action_pause_resume">재개</string>
+
+    <!-- v0.8.2 최근 명령 미니 타임라인(detailsPanel 안) -->
+    <string name="label_recent_commands_title">최근 명령 (최근 5건)</string>
+    <string name="label_recent_commands_placeholder">최근 명령 없음</string>
+
+    <!-- v0.8.2 needs_login 안내 배너 골격(기본 숨김 — 후속 PR에서 백엔드와 함께 연결) -->
+    <string name="needs_login_message">로그인 필요 — 큐 일시정지됨</string>
+    <string name="needs_login_open">로그인 열기</string>
+    <string name="needs_login_resume">재개</string>
 
     <!-- 안내 문구 -->
     <string name="toast_relay_address">중계 서버 주소예요 — 웹 페이지 주소를 넣어 주세요</string>

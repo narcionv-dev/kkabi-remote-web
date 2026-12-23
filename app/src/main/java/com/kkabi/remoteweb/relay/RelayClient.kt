@@ -33,6 +33,12 @@ class RelayClient(
     fun health(): RelayResponse = request("GET", "/health", null)
 
     /**
+     * v0.8.2 — 릴레이 설정 창의 ‘연결 테스트’: 저장 전 URL·토큰으로 `GET /status`만 단발 확인한다.
+     * 응답 분류(정상/401/네트워크/시간 초과)는 [RelayConnectionCheck]가 문구로 바꾼다.
+     */
+    fun status(): RelayResponse = request("GET", "/status", null)
+
+    /**
      * v0.8.0 — 원격 파일 업로드 단발 조회(`GET /file/:id`, Bearer).
      * 파일은 한 번 받으면 Worker에서 삭제되므로 404는 만료·이미 소비로 안내한다.
      */
@@ -77,6 +83,9 @@ class RelayClient(
                 return RelayResponse.Failed("응답이 너무 큽니다", retryable = false, status = status)
             }
             classify(status, text)
+        } catch (e: java.net.SocketTimeoutException) {
+            // v0.8.2 — 연결·읽기 시간 초과는 따로 구분한다(연결 테스트 결과 문구).
+            RelayResponse.Failed("시간 초과", retryable = true)
         } catch (e: IOException) {
             // 메시지에 URL·헤더를 넣지 않는다. 원인 종류만 남긴다.
             RelayResponse.Failed("연결 실패(${e.javaClass.simpleName})", retryable = true)

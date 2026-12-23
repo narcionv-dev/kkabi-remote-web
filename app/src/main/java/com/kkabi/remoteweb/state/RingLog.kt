@@ -28,6 +28,8 @@ enum class RingLogKind(val wire: String) {
     NETWORK_ONLINE("NETWORK_ONLINE"),
     SERVICE_START("SERVICE_START"),
     SERVICE_STOP("SERVICE_STOP"),
+    SERVICE_PAUSE("SERVICE_PAUSE"),
+    SERVICE_RESUME("SERVICE_RESUME"),
 }
 
 data class RingLogEntry(val at: Long, val kind: RingLogKind, val detail: String) {
