@@ -52,6 +52,19 @@ object UploadFilePolicy {
     /** WebView가 넘겨받은 파일을 읽어 갈 시간을 남기고 지우는 지연(ms). */
     const val TEMP_DELETE_DELAY_MS = 60_000L
 
+    /**
+     * `GET /file/:id` 404 재시도 백오프(ms) — v0.8.0 검수 보완으로 1초+2초(총 3초)에서 확장.
+     * Cloudflare KV 최종일관성으로 방금 `POST /upload`한 파일이 잠시 404로 보일 수 있어(실측 45~105초),
+     * 1·2·4·8·10·10·10초(총 45초) 동안 최대 7회 더 확인한다.
+     */
+    val FILE_FETCH_RETRY_DELAYS_MS: LongArray = longArrayOf(1_000L, 2_000L, 4_000L, 8_000L, 10_000L, 10_000L, 10_000L)
+
+    /** 첫 조회를 포함한 최대 시도 횟수 — 백오프 개수 + 1 = 8회. */
+    val FILE_FETCH_ATTEMPTS: Int = FILE_FETCH_RETRY_DELAYS_MS.size + 1
+
+    /** 404 재시도 백오프 합(ms) = 45초. `WebCommandRunner.DOWNLOAD_TIMEOUT_MILLIS`(60초) 안에 들어온다. */
+    const val FILE_FETCH_RETRY_WINDOW_MS = 45_000L
+
     /** 앱 시작 시 정리하는 고아 임시 파일 기준(ms) — 24시간. */
     const val ORPHAN_TTL_MS = 24 * 60 * 60 * 1000L
 

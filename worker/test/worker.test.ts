@@ -84,6 +84,10 @@ class FakeKV {
   readonly counts: Counts = { get: 0, put: 0, delete: 0, list: 0 };
   /** v0.7.0 테스트 — 이 키들에 대한 put을 일부러 실패시킨다(KV 한도 초과 장애 재현). */
   readonly failPutKeys = new Set<string>();
+  /** v0.8.0 테스트 — 이 키의 다음 get 한 번만 null을 돌려준다(KV 최종일관성 지연 재현). */
+  readonly staleNullOnce = new Set<string>();
+  /** v0.8.0 테스트 — 이 키의 다음 get 한 번만 예외를 던진다(KV 일시 오류 재현). */
+  readonly failGetOnce = new Set<string>();
   private readonly store: string;
   private readonly clock: () => number;
 
@@ -101,6 +105,8 @@ class FakeKV {
 
   async get(key: string): Promise<string | null> {
     this.counts.get += 1;
+    if (this.failGetOnce.delete(key)) throw new Error(`get failed for ${key}`);
+    if (this.staleNullOnce.delete(key)) return null;
     const entry = this.entries.get(key);
     if (!entry) return null;
     if (entry.expiresAt !== null && entry.expiresAt <= this.clock()) {
@@ -2065,6 +2071,76 @@ test("v0.8.0 — GET /file/:id: 단발 조회 — 한 번 읽으면 삭제되고
   assert.ok(missing.hint.length > 0);
   assert.equal(results.counts.put, putsBefore, "404 경로에서 KV put 0회");
   assert.equal(results.counts.get, 1, "두 번째 조회는 claim로 KV get 0회(총 get 1회)");
+});
+
+test("v0.8.0 — GET /file/:id: 첫 KV get이 null이어도(최종일관성) claim을 풀어 두 번째 조회에서 200으로 회복하고 세 번째는 404", async () => {
+  const { env, results } = makeEnv();
+  const text = "최종일관성 회복 테스트 파일";
+  const uploaded = await jsonOf<{ file_id: string }>(await uploadText(env, text, "stale.txt", "text/plain"));
+  const id = uploaded.file_id;
+  assert.equal(results.counts.get, 0, "업로드 put은 get 0회");
+
+  // 첫 get만 null — 다른 아이솔레이트에 아직 전파되지 않은 상황. 키 자체는 살아 있어야 한다.
+  results.staleNullOnce.add(fileKey(id));
+  const first = await call(env, { path: `/file/${id}` });
+  assert.equal(first.status, 404);
+  assert.equal(results.counts.get, 1, "첫 조회는 KV get 1회");
+  assert.equal(results.counts.delete, 0, "null이면 삭제하지 않는다");
+  assert.equal(results.entries.has(fileKey(id)), true, "파일은 아직 KV에 남아 있다");
+
+  // claim이 풀려 두 번째 조회가 다시 KV를 읽는다 → 200 성공 + 즉시 삭제.
+  const second = await call(env, { path: `/file/${id}` });
+  assert.equal(second.status, 200);
+  const body = await jsonOf<{ ok: boolean; file_id: string; filename: string; mime: string; size: number; data: string }>(second);
+  assert.equal(body.ok, true);
+  assert.equal(body.file_id, id);
+  assert.equal(body.filename, "stale.txt");
+  assert.equal(body.mime, "text/plain");
+  assert.equal(body.data, base64Of(text));
+  assert.equal(results.entries.has(fileKey(id)), false, "소비 후 즉시 키 삭제");
+  assert.equal(results.counts.get, 2, "두 번째 조회가 KV를 다시 읽었다");
+  assert.equal(results.counts.delete, 1, "삭제 1회");
+
+  // 성공 뒤에는 claim이 남아 세 번째 조회는 KV get 0회로 404.
+  const third = await call(env, { path: `/file/${id}` });
+  assert.equal(third.status, 404);
+  assert.equal(results.counts.get, 2, "세 번째 조회는 claim로 KV get 0회");
+  assert.equal(results.counts.delete, 1);
+  assert.equal(results.counts.list, 0);
+});
+
+test("v0.8.0 — GET /file/:id: KV 조회 일시 오류(503) 뒤에도 claim이 풀려 다음 재시도가 200으로 회복한다", async () => {
+  const { env, results } = makeEnv();
+  const text = "일시 오류 회복 테스트";
+  const uploaded = await jsonOf<{ file_id: string }>(await uploadText(env, text, "retry.txt", "text/plain"));
+  const id = uploaded.file_id;
+
+  results.failGetOnce.add(fileKey(id));
+  const failed = await call(env, { path: `/file/${id}` });
+  assert.equal(failed.status, 503);
+  assert.equal(results.entries.has(fileKey(id)), true, "예외 경로에서는 파일을 지우지 않는다");
+
+  // claim이 남아 있으면 여기서 404로 막힌다 — 풀려 있어야 200으로 회복한다.
+  const retried = await call(env, { path: `/file/${id}` });
+  assert.equal(retried.status, 200);
+  const body = await jsonOf<{ data: string }>(retried);
+  assert.equal(body.data, base64Of(text));
+  assert.equal(results.entries.has(fileKey(id)), false, "성공 후 삭제");
+  assert.equal((await call(env, { path: `/file/${id}` })).status, 404);
+  assert.equal(results.counts.list, 0);
+});
+
+test("v0.8.0 — GET /file/:id: 만료·깨진 레코드 경로에서도 claim을 남기지 않는다", async () => {
+  const { env, results } = makeEnv();
+  const brokenId = newFileId();
+  await results.put(fileKey(brokenId), "{not-json", { expirationTtl: 600 });
+  assert.equal((await call(env, { path: `/file/${brokenId}` })).status, 404);
+  assert.equal(results.entries.has(fileKey(brokenId)), false, "깨진 레코드는 정리");
+  // claim이 남지 않아 다음 조회도 KV get이 1회 늘어난다.
+  const getsBefore = results.counts.get;
+  assert.equal((await call(env, { path: `/file/${brokenId}` })).status, 404);
+  assert.equal(results.counts.get - getsBefore, 1, "깨진 레코드 404 뒤 claim이 풀려 재조회 가능");
+  assert.equal(results.counts.list, 0);
 });
 
 test("v0.8.0 — GET /file/:id: 동시 소비 경합 — 같은 아이솔레이트의 동시 요청 중 하나만 성공한다", async () => {

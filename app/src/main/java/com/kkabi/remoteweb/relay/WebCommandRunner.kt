@@ -28,6 +28,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 /** 명령 실행기. [RelayPoller]가 폴링 스레드에서 부르고, 구현이 메인 스레드로 옮겨 실행한다. */
@@ -115,6 +116,9 @@ class WebCommandRunner(
      * `upload_file`(별칭 `set_file_input`) — Worker에 올라간 파일을 받아 WebView 파일 선택기에 건넨다.
      *
      * 1. Worker `GET /file/:id`(Bearer)로 파일을 한 번 받아(IO 스레드) MIME·용량·base64·file_id를 다시 검증.
+     *    KV 최종일관성 404는 `UploadFilePolicy.FILE_FETCH_RETRY_DELAYS_MS`(1·2·4·8·10·10·10초, 총 45초)로
+     *    최대 8회 시도하며, 다운로드 상한([DOWNLOAD_TIMEOUT_MILLIS] 60초)이 그 창을 덮는다.
+     *    타임아웃이 나면 작업 스레드를 인터럽트해 `Thread.sleep` 백오프도 즉시 중단한다.
      * 2. `cacheDir/remote_upload/<file_id>/<정제된 이름>`에 저장(앱 전용 캐시 — 저장소 권한 0).
      * 3. [RemoteWebContainer.fileUploads]에 장전(arm)하고 JS로 selector 요소(또는 첫 `input[type=file]`)를 클릭.
      *    → `onShowFileChooser`가 파일 Uri로 콜백을 채우고 성공 결과를 돌려준다.
@@ -141,11 +145,20 @@ class WebCommandRunner(
         val selector = command.selector
         val uploads = RemoteWebContainer.fileUploads
 
-        val downloadCancel = withTimeout(DOWNLOAD_TIMEOUT_MILLIS, once) { "파일 내려받기 시간 초과" }
+        // 다운로드 타임아웃 시 작업 스레드를 인터럽트해 404 재시도 백오프(Thread.sleep)를 즉시 끊는다.
+        val downloadThread = AtomicReference<Thread?>(null)
+        val downloadCancel = withTimeout(
+            DOWNLOAD_TIMEOUT_MILLIS,
+            once,
+            onTimeout = { downloadThread.get()?.interrupt() },
+            reason = { "파일 내려받기 시간 초과" },
+        )
         uploadExecutor.execute {
+            downloadThread.set(Thread.currentThread())
             val result = runCatching { fileDownloader.download(fileId) }.getOrElse { error ->
                 UploadFilePolicy.DownloadResult.Failed("파일 내려받기 오류(${error.javaClass.simpleName})")
             }
+            downloadThread.set(null)
             mainHandler.post {
                 if (once.isDelivered()) {
                     downloadCancel()
@@ -1202,8 +1215,20 @@ class WebCommandRunner(
      * 메인 핸들러가 아니라 전용 데몬 스레드([timeoutScheduler])에서 재므로 WebView·메인이 멈춰도
      * 타임아웃이 확정되어 `RelayPoller`가 다음 폴링을 이어 갈 수 있다.
      */
-    private fun withTimeout(timeoutMillis: Long, once: OnceCallback, reason: () -> String): () -> Unit {
-        val future = timeoutScheduler.schedule({ once.timeout(reason()) }, timeoutMillis, TimeUnit.MILLISECONDS)
+    private fun withTimeout(
+        timeoutMillis: Long,
+        once: OnceCallback,
+        onTimeout: () -> Unit = {},
+        reason: () -> String,
+    ): () -> Unit {
+        val future = timeoutScheduler.schedule(
+            {
+                onTimeout()
+                once.timeout(reason())
+            },
+            timeoutMillis,
+            TimeUnit.MILLISECONDS,
+        )
         return { future.cancel(false) }
     }
 
@@ -1242,8 +1267,12 @@ class WebCommandRunner(
         const val CAPTURE_TIMEOUT_MILLIS = 15_000L
         const val LIGHT_FALLBACK_RETRY_TIMEOUT_MILLIS = 10_000L
 
-        /** v0.8.0 — `upload_file` 파일 내려받기 상한(404 재시도 3초 포함·최대 4MB base64). */
-        const val DOWNLOAD_TIMEOUT_MILLIS = 30_000L
+        /**
+         * v0.8.0 — `upload_file` 파일 내려받기 상한.
+         * 404 재시도 백오프 합 45초(1+2+4+8+10+10+10초) + 마지막 요청·전송 여유 15초 = 60초.
+         * 이어서 파일 선택기 대기(`timeout_ms`, 최대 30초)까지 더해도 90초로 Worker 명령 TTL(120초) 안이다.
+         */
+        const val DOWNLOAD_TIMEOUT_MILLIS = 60_000L
 
         /** v0.8.0 — 파일 내려받기 전용 데몬 스레드(네트워크는 메인에서 하지 않는다). */
         private val uploadExecutor: java.util.concurrent.ExecutorService by lazy {

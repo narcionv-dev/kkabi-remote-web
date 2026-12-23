@@ -809,7 +809,12 @@ function pruneClaimedFiles(claims: Map<string, number>, now: number): void {
  * 동시 소비 경합 방어:
  * - KV를 읽기 **전에** 이 아이솔레이트의 `claimedFiles`에 id를 동기적으로 표시한다. 같은 아이솔레이트로
  *   동시에 들어온 두 `GET /file/:id`는 하나만 KV를 읽고 성공하며, 다른 하나는 KV 호출 0회로 404가 된다.
+ * - **claim 누수 금지** — 소비에 성공하지 못한 경로(첫 `kvGet`이 `null`, 깨진 값·만료, 삭제·조회 예외)에서는
+ *   반드시 claim을 푼다. 특히 KV 최종일관성으로 `POST /upload` 직후 첫 `kvGet`이 `null`을 돌려준 경우
+ *   claim을 남기면 다음 재시도까지 KV 조회 0회로 즉시 404가 돼 회복할 수 없다.
  * - 삭제(`kvDelete`)가 실패하면 파일을 내려보내지 않고 claim을 풀어 재시도할 수 있게 한다(예외 → 503).
+ * - 성공한 뒤에는 claim을 남겨 같은 아이솔레이트의 재조회를 KV 호출 0회로 404 처리한다(지워진 키의
+ *   늦은 전파로 같은 파일이 두 번 나가지 않게).
  * - 서로 다른 아이솔레이트가 정확히 동시에 같은 키를 읽는 창은 KV에 CAS가 없어 남는다
  *   (128비트 랜덤 id·600초 TTL·Bearer 인증으로 완화 — worker/README.md "단발 조회의 한계").
  */
@@ -819,21 +824,27 @@ export async function consumeFile(env: Env, id: string, now: number = Date.now()
   runtime.claimedFiles.set(id, now);
   pruneClaimedFiles(runtime.claimedFiles, now);
 
-  const raw = await kvGet(env, "RESULTS", fileKey(id));
-  if (raw === null) return null;
-
-  const file = parseStoredFile(raw);
-  if (file === null || file.expires_at <= now) {
-    await kvDelete(env, "RESULTS", fileKey(id));
-    return null;
-  }
-
   try {
-    // 읽고 나서 삭제한다 — 삭제에 성공한 뒤에만 돌려준다(단발 보장).
+    const raw = await kvGet(env, "RESULTS", fileKey(id));
+    if (raw === null) {
+      // 아직 다른 아이솔레이트에 전파되지 않았거나 없는 파일 — claim을 풀어 다음 GET이 다시 KV를 조회하게 한다.
+      runtime.claimedFiles.delete(id);
+      return null;
+    }
+
+    const file = parseStoredFile(raw);
+    if (file === null || file.expires_at <= now) {
+      await kvDelete(env, "RESULTS", fileKey(id));
+      runtime.claimedFiles.delete(id);
+      return null;
+    }
+
+    // 읽고 나서 삭제한다 — 삭제에 성공한 뒤에만 돌려준다(단발 보장). 성공 시 claim은 남긴다.
     await kvDelete(env, "RESULTS", fileKey(id));
+    return file;
   } catch (error) {
+    // 조회·삭제 예외 경로에서도 claim을 남기지 않는다 — 일시 오류 뒤 재시도가 막히지 않게.
     runtime.claimedFiles.delete(id);
     throw error;
   }
-  return file;
 }
