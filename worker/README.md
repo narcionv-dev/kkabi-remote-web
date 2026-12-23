@@ -268,6 +268,12 @@ KV에는 원자적 pop/CAS가 없습니다. `/next`는 `queue` 키를 읽어 첫
 (이전 구현은 `cmd:` 개별 키 + `claim:` 키 + `list`였습니다. `list`가 무료 한도에 걸려
 단일 키 큐로 바꿨고, `claim:` 키도 함께 없앴습니다.)
 
+## 명령 백엔드 (v0.9.0 PR 3 — SQLite Durable Objects 전환 준비)
+
+- `worker/src/backend/`에 명령 큐·조회·상태·결과·`needs_login` pause/resume을 뽑은 `CommandBackend` 인터페이스(`types.ts`)와 어댑터를 추가했습니다. `KVCommandBackend`(`kv-backend.ts`)는 기존 `worker/src/store.ts`를 그대로 위임하는 호환 어댑터이고, `DOCommandBackend`(`do-backend.ts`)는 PR 4에서 SQLite Durable Object와 연결할 골격(미구현 시 `not_implemented` 신호)입니다.
+- `COMMAND_BACKEND` 환경 변수(`kv`(기본) | `do` | `auto`)는 `factory.ts`의 `resolveBackendMode`·`createCommandBackend`가 해석합니다. 값이 없거나 모르는 값이면 안전하게 `kv`로 폴백합니다. **PR 3에서는 `index.ts`·`store.ts`·`wrangler.toml`을 바꾸지 않으므로 실제 동작·API 계약은 0.8.x와 같습니다.**
+- SQLite 스키마·마이그레이션(`commands`·`device_state`·`schema_migrations`, 인덱스 3개)과 순수 SQL 검증 함수는 `do-schema.ts`에 있습니다. 전체 설계·상태 전이표·무료 한도 분석·rollback 절차는 [`AI/DESIGN-durable-objects.md`](../AI/DESIGN-durable-objects.md)를 보세요.
+
 ## 저장소에 넣지 않는 것
 
 `.dev.vars`, 실제 KV id가 채워진 개인 설정, 토큰 원문, `node_modules/`, `.wrangler/`는 커밋하지 않습니다.
