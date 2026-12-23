@@ -1,12 +1,11 @@
-# AI/CHECKLIST-upload — `upload_file` 실기기 첨부 검증 체크리스트 (v0.8.1)
+# AI/CHECKLIST-upload — `upload_file` 실기기 첨부 검증 체크리스트 (v0.8.3)
 
 실기기에서 **`upload_file` → `onShowFileChooser` → `Uri.fromFile`** 첨부가 Android 8~15·WebView 버전별로
 정상 동작하는지 까비 검수 단계에서 확인하기 위한 체크리스트다. 코드 변경(가능하면 기기·WebView별 결과)은
 이 문서 하단 기록표와 `AI/CHANGELOG.md`에 남긴다.
 
-- 대상: `com.kkabi.remoteweb` **v0.8.1 (`versionCode 11`)**
-- 관련 코드: `relay/WebCommandRunner.kt`(`uploadFile`·`CommandGuardPolicy`), `relay/UploadFilePolicy.kt`,
-  `relay/UploadFileDownloader.kt`, `web/FileUploadController.kt`, `web/RemoteWebContainer.kt`(`onShowFileChooser`)
+- 대상: `com.kkabi.remoteweb` **v0.8.3 (`versionCode 13`)** — v0.8.0~0.8.2의 JS `el.click()` 트리거를 **실제 터치**(`dispatchPointTap`)로 교체
+- 관련 코드: `relay/WebCommandRunner.kt`(`uploadFile`·`triggerFileChooserByTap`·`fallbackFileChooserClick`·`CommandGuardPolicy`), `relay/WebScripts.kt`(`fileChooserTapScript`), `relay/FileChooserTriggerPlan.kt`, `relay/UploadFilePolicy.kt`, `relay/UploadFileDownloader.kt`, `web/FileUploadController.kt`, `web/RemoteWebContainer.kt`(`onShowFileChooser`)
 - 전제: 릴레이 URL·Bearer 토큰 설정 완료, `WebView.settings.allowFileAccess = false`·`allowContentAccess = false`,
   앱 권한 7종(저장소 권한 0) 그대로.
 
@@ -57,6 +56,15 @@ WebView는 Android 버전과 독립적으로 업데이트되므로 **구버전 W
 
 - [ ] **왕복 성공**: `POST /upload` → `POST /cmd upload_file` → `GET /file/:id`(단발 소비) → `onShowFileChooser` →
       `result ok:true, attached:true`. 페이지 JS에서 `f.name`·`f.size`·`f.type`이 명령과 같게 보임.
+- [ ] **실제 터치 트리거(v0.8.3)**: 보이는 `<input type="file">`을 `selector` 없이(첫 입력) 또는 `selector`로 지정해
+      `upload_file` → `fileChooserTapScript`가 뷰포트 가운데로 스크롤한 CSS 좌표를 `dispatchPointTap`(`MotionEvent` DOWN→50ms→UP)으로
+      누르고 `onShowFileChooser`가 열림 → `attached:true`. (v0.8.0~0.8.2의 JS `el.click()`은 user activation이 없어
+      선택기가 열리지 않았음 — 2026-12-24 실기기 기록 참고.)
+- [ ] **숨겨진 입력 + label(v0.8.3)**: `<input type="file" hidden>` + `<label for="…">` — `selector`가 입력이어도·없어도
+      연결된 label을 대신 눌러 선택기가 열림. 보이는 입력도 label도 없으면 표준 reason `not_visible` 뒤 옛 JS `el.click()`
+      폴백을 시도하며(대개 `timeout_ms` 뒤 실패), 이때는 업로드 버튼을 `selector`로 지정하면 열림.
+- [ ] **트리거 실패 reason(v0.8.3)**: 없는 selector(`not_found`)·`iframe` 안(`in_iframe`)·숨김(`not_visible`)·비활성(`disabled`)·
+      다른 요소가 덮음(`obscured_by` + `coveredBy`)·뷰포트 밖(`offscreen`)은 즉시 실패로 닫히고 임시 파일이 삭제됨.
 - [ ] **이미지 미리보기**: `image/png`·`image/jpeg` 첨부 시 페이지 `<img>`가 실제로 그려짐(`file://` Uri를
       WebView가 읽었는지 확인 — `allowFileAccess=false` 상태에서 가장 중요한 항목).
 - [ ] **PDF·텍스트**: `application/pdf`·`text/plain`도 사이트 업로드(또는 JS 읽기)가 됨.
@@ -127,8 +135,12 @@ WebView는 Android 버전과 독립적으로 업데이트되므로 **구버전 W
 
 다른 실패 원인 메모:
 
-- **선택기가 안 열림**: JS `click()`이 사용자 제스처 없이 실행돼 막히거나 iframe 내부 입력인 경우 —
-  selector를 바깥의 보이는 업로드 버튼/label로 지정하거나, 원격이 먼저 모달을 연 뒤 명령을 보낸다.
+- **선택기가 안 열림**: v0.8.3부터는 실제 터치(`dispatchPointTap`)로 열기 때문에 JS `el.click()`의 user activation 제약을
+  피한다. 그래도 안 열리면 ① 입력이 `iframe` 안에 있는지, ② 보이지 않는 입력인데 연결된 label도 없어 JS 클릭 폴백으로
+  떨어졌는지(업로드 버튼을 `selector`로 지정하거나 입력을 보이게), ③ 요소가 다른 레이어에 가려지는지(`obscured_by`·
+  `coveredBy` 확인), ④ `result`의 실패 사유(`not_visible`/`offscreen`/`disabled` 등)를 먼저 본다. 원격이 먼저 모달을 연 뒤
+  명령을 보내는 순서도 유지한다.
+- **파일 선택기 요청이 왔는데 전달 실패**: v0.8.3 `FileProvider`+`content://` 전환은 위 §4 후보 그대로다.
 - **사이트가 파일을 거부**: `<input accept>`와 MIME 화이트리스트가 맞는지 확인(예: `accept="image/*"`만
   있는데 `application/pdf`를 보내면 사이트 JS가 무시할 수 있음). 파일 본문은 base64 4MiB 상한.
 - **큰 파일**: 4MiB를 넘으면 `POST /upload`가 413. base64가 너무 길거나 파일 본문을 `upload_file` args에 넣지 않는다(400).
@@ -137,4 +149,5 @@ WebView는 Android 버전과 독립적으로 업데이트되므로 **구버전 W
 
 | 날짜 | 기기·Android | WebView | 결과(`Uri.fromFile`/`content://`) | 메모·실패 지점 |
 | --- | --- | --- | --- | --- |
-|  |  |  |  |  |
+| 2026-12-24 | 공기계(주민균 님 측 까비 공유 — 기종·Android·WebView 미기록) | 미기록 | **실패 — v0.8.2** | `POST /upload` → 기기 `GET /file/:id`(KV 단발 소비)는 정상. 파일 선택기 열기 단계에서 2회 모두 `시간 초과: 15000ms 안에 파일 선택기가 열리지 않았습니다` — user activation 없는 JS `el.click()` 때문으로 추정. 같은 페이지(`input[type=file][accept="image/*"]`)에 `DataTransfer`로 `File` 주입 + `change` 이벤트는 사진 2장 첨부·저장 정상 성공(우회 확인용 — 앱 기능 아님) |
+| (대기) | v0.8.3 실제 터치 트리거 |  | **미확인** | 위 같은 페이지에서 `upload_file` → 실제 터치로 선택기 열림 → `Uri.fromFile` 전달 → 이미지 미리보기·저장까지 재확인 필요 |

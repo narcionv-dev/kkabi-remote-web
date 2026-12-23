@@ -139,6 +139,40 @@ class WebScriptsTest {
     }
 
     @Test
+    fun `fileChooserTapScript는 실제 터치 좌표와 viewport 메타데이터를 구하고 el_click을 쓰지 않는다`() {
+        val withSelector = WebScripts.fileChooserTapScript("#upload-btn")
+        assertTrue(withSelector.contains(WebScripts.quote("#upload-btn")))
+        assertTrue(withSelector.contains("document.querySelector"))
+        assertTrue(withSelector.contains("scrollIntoView"))
+        assertTrue(withSelector.contains("elementFromPoint"))
+        assertTrue(withSelector.contains("getBoundingClientRect"))
+        assertTrue(withSelector.contains("visualViewport"))
+        assertTrue(withSelector.contains("devicePixelRatio"))
+        // 숨겨진 input[type=file]이면 연결된 label(el.labels / label[for])을 누른다.
+        assertTrue(withSelector.contains(".labels"))
+        assertTrue(withSelector.contains("label[for]"))
+        assertTrue(withSelector.contains("'label'"))
+        for (code in listOf("not_found", "in_iframe", "not_visible", "disabled", "offscreen", "obscured_by")) {
+            assertTrue("표준 reason $code", withSelector.contains("'$code'"))
+        }
+        assertFalse("JS el.click()로 열지 않는다", withSelector.contains("el.click()"))
+        assertTrue(withSelector.contains("\"selector\""))
+        assertFalse(withSelector.contains("\n"))
+
+        val without = WebScripts.fileChooserTapScript(null)
+        assertTrue(without.contains("input[type=file]"))
+        assertTrue(without.contains("\"first_file_input\""))
+        assertFalse(without.contains("el.click()"))
+        assertFalse(without.contains("\n"))
+
+        // selector 주입 방어 — 악의적 문자열도 따옴표로 감싸진 리터럴로만 들어간다.
+        val attack = "\");alert(document.cookie);//"
+        val attacked = WebScripts.fileChooserTapScript(attack)
+        assertTrue(attacked.contains(WebScripts.quote(attack)))
+        assertFalse(attacked.contains("\n"))
+    }
+
+    @Test
     fun `fileChooserTriggerScript는 selector를 클릭하거나 없으면 첫 file input을 클릭한다`() {
         val withSelector = WebScripts.fileChooserTriggerScript("#upload-btn")
         assertTrue(withSelector.contains(WebScripts.quote("#upload-btn")))
