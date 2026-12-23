@@ -19,13 +19,16 @@ import com.kkabi.remoteweb.state.RemoteRingLog
 import com.kkabi.remoteweb.state.RingLogKind
 import com.kkabi.remoteweb.state.UrlCheck
 import com.kkabi.remoteweb.torrent.TorrentLimits
+import com.kkabi.remoteweb.web.FileUploadController
 import com.kkabi.remoteweb.web.RemoteSettings
 import com.kkabi.remoteweb.web.RemoteWebContainer
 import com.kkabi.remoteweb.web.ScreenCapture
+import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 /** 명령 실행기. [RelayPoller]가 폴링 스레드에서 부르고, 구현이 메인 스레드로 옮겨 실행한다. */
@@ -57,6 +60,8 @@ class WebCommandRunner(
     private val control: DeviceControl? = null,
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
     private val torrentControl: TorrentControl? = null,
+    /** v0.8.0 — `upload_file` 파일 내려받기 창구(테스트에서는 가짜를 넣는다). */
+    private val fileDownloader: RemoteFileDownloader = RelayFileDownloader(context),
 ) : CommandRunner {
 
     override fun run(command: RelayCommand, callback: (CommandOutcome) -> Unit) {
@@ -99,6 +104,143 @@ class WebCommandRunner(
             CommandName.TORRENT_RESUME,
             CommandName.TORRENT_REMOVE,
             -> torrent(command, once)
+            CommandName.UPLOAD_FILE,
+            CommandName.SET_FILE_INPUT,
+            -> uploadFile(command, once)
+        }
+    }
+
+    // ---- 원격 파일 업로드(v0.8.0) ------------------------------------------------
+
+    /**
+     * `upload_file`(별칭 `set_file_input`) — Worker에 올라간 파일을 받아 WebView 파일 선택기에 건넨다.
+     *
+     * 1. Worker `GET /file/:id`(Bearer)로 파일을 한 번 받아(IO 스레드) MIME·용량·base64·file_id를 다시 검증.
+     *    KV 최종일관성 404는 `UploadFilePolicy.FILE_FETCH_RETRY_DELAYS_MS`(1·2·4·8·10·10·10초, 총 45초)로
+     *    최대 8회 시도하며, 다운로드 상한([DOWNLOAD_TIMEOUT_MILLIS] 60초)이 그 창을 덮는다.
+     *    타임아웃이 나면 작업 스레드를 인터럽트해 `Thread.sleep` 백오프도 즉시 중단한다.
+     * 2. `cacheDir/remote_upload/<file_id>/<정제된 이름>`에 저장(앱 전용 캐시 — 저장소 권한 0).
+     * 3. [RemoteWebContainer.fileUploads]에 장전(arm)하고 JS로 selector 요소(또는 첫 `input[type=file]`)를 클릭.
+     *    → `onShowFileChooser`가 파일 Uri로 콜백을 채우고 성공 결과를 돌려준다.
+     * 4. 실패·취소·시간 초과·예외 경로는 임시 파일을 즉시 지운다. 성공 시에는 WebView가 파일을 읽어 갈 시간을
+     *    남기고 60초 뒤 `FileUploadController.purgeDueCleanups`가 지운다.
+     *
+     * 결과 `data`: `{ file_id, filename, mime, size, attached:true }` — 파일 본문은 돌려주지 않는다.
+     */
+    private fun uploadFile(command: RelayCommand, once: OnceCallback) {
+        val fileId = command.uploadFileId
+        if (fileId == null || !UploadFilePolicy.isValidFileId(fileId)) {
+            once.fail("upload_file에는 32자리 소문자 16진수 file_id가 필요합니다")
+            return
+        }
+        val requestedMime = command.uploadMime ?: run {
+            once.fail("upload_file의 mime이 허용 목록에 없습니다")
+            return
+        }
+        val requestedName = command.uploadFilename ?: run {
+            once.fail("upload_file에는 filename이 필요합니다")
+            return
+        }
+        val timeoutMs = command.uploadTimeoutMs
+        val selector = command.selector
+        val uploads = RemoteWebContainer.fileUploads
+
+        // 다운로드 타임아웃 시 작업 스레드를 인터럽트해 404 재시도 백오프(Thread.sleep)를 즉시 끊는다.
+        val downloadThread = AtomicReference<Thread?>(null)
+        val downloadCancel = withTimeout(
+            DOWNLOAD_TIMEOUT_MILLIS,
+            once,
+            onTimeout = { downloadThread.get()?.interrupt() },
+            reason = { "파일 내려받기 시간 초과" },
+        )
+        uploadExecutor.execute {
+            downloadThread.set(Thread.currentThread())
+            val result = runCatching { fileDownloader.download(fileId) }.getOrElse { error ->
+                UploadFilePolicy.DownloadResult.Failed("파일 내려받기 오류(${error.javaClass.simpleName})")
+            }
+            downloadThread.set(null)
+            mainHandler.post {
+                if (once.isDelivered()) {
+                    downloadCancel()
+                    return@post
+                }
+                when (result) {
+                    is UploadFilePolicy.DownloadResult.Failed -> {
+                        downloadCancel()
+                        once.fail(result.reason)
+                    }
+                    is UploadFilePolicy.DownloadResult.Ok -> {
+                        downloadCancel()
+                        if (once.isDelivered()) return@post
+                        if (result.mime != requestedMime) {
+                            once.fail("내려받은 파일 형식(${result.mime})이 명령의 mime($requestedMime)과 다릅니다")
+                            return@post
+                        }
+                        val cacheDir = context.cacheDir
+                        val root = File(cacheDir, UploadFilePolicy.TEMP_DIR_NAME)
+                        val sanitized = UploadFilePolicy.sanitizeFileName(result.filename.ifBlank { requestedName })
+                        val staged = UploadFilePolicy.stageFile(cacheDir, fileId, sanitized, result.bytes)
+                        if (staged == null) {
+                            once.fail("임시 파일을 저장하지 못했습니다")
+                            return@post
+                        }
+                        if (once.isDelivered()) {
+                            UploadFilePolicy.deleteStagedFile(root, staged)
+                            return@post
+                        }
+                        val arm = uploads.arm(
+                            fileId = fileId,
+                            filename = sanitized,
+                            path = staged.absolutePath,
+                            timeoutMs = timeoutMs,
+                        ) { finish ->
+                            mainHandler.post {
+                                when (finish) {
+                                    is FileUploadController.Finish.Delivered -> once.succeed(
+                                        mapOf(
+                                            "file_id" to finish.pending.fileId,
+                                            "filename" to finish.pending.filename,
+                                            "mime" to requestedMime,
+                                            "size" to result.bytes.size,
+                                            "attached" to true,
+                                        ),
+                                    )
+                                    is FileUploadController.Finish.Failed -> once.fail(finish.reason)
+                                }
+                            }
+                        }
+                        when (arm) {
+                            is FileUploadController.ArmResult.Busy -> {
+                                UploadFilePolicy.deleteStagedFile(root, staged)
+                                once.fail("다른 파일 업로드가 진행 중입니다")
+                            }
+                            is FileUploadController.ArmResult.Armed -> {
+                                val armed = arm.pending
+                                // 파일 선택기가 열리지 않으면 장전을 취소하고 실패로 닫는다(임시 파일도 지운다).
+                                mainHandler.postDelayed({ uploads.expire(armed.fileId) }, timeoutMs)
+                                val script = WebScripts.fileChooserTriggerScript(selector)
+                                runCatching {
+                                    val view = RemoteWebContainer.obtain()
+                                    view.evaluateJavascript(script) { raw ->
+                                        val parsed = StateProbe.parse(raw)
+                                        if (parsed == null || parsed["ok"] != true) {
+                                            val reason = parsed?.get("reason")?.toString()?.takeIf { it.isNotBlank() }
+                                                ?: "업로드 요소를 클릭하지 못했습니다"
+                                            // cancelActive가 onFinish(Failed)를 불러 once를 닫고 파일을 지운다.
+                                            uploads.cancelActive(armed.fileId, reason)
+                                        }
+                                    }
+                                }.onFailure { error ->
+                                    uploads.cancelActive(
+                                        armed.fileId,
+                                        "업로드 요소 클릭 오류(${error.javaClass.simpleName})",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1073,8 +1215,20 @@ class WebCommandRunner(
      * 메인 핸들러가 아니라 전용 데몬 스레드([timeoutScheduler])에서 재므로 WebView·메인이 멈춰도
      * 타임아웃이 확정되어 `RelayPoller`가 다음 폴링을 이어 갈 수 있다.
      */
-    private fun withTimeout(timeoutMillis: Long, once: OnceCallback, reason: () -> String): () -> Unit {
-        val future = timeoutScheduler.schedule({ once.timeout(reason()) }, timeoutMillis, TimeUnit.MILLISECONDS)
+    private fun withTimeout(
+        timeoutMillis: Long,
+        once: OnceCallback,
+        onTimeout: () -> Unit = {},
+        reason: () -> String,
+    ): () -> Unit {
+        val future = timeoutScheduler.schedule(
+            {
+                onTimeout()
+                once.timeout(reason())
+            },
+            timeoutMillis,
+            TimeUnit.MILLISECONDS,
+        )
         return { future.cancel(false) }
     }
 
@@ -1088,6 +1242,8 @@ class WebCommandRunner(
         private val mainHandler: Handler? = null,
     ) {
         private val delivered = AtomicBoolean(false)
+
+        fun isDelivered(): Boolean = delivered.get()
 
         fun deliver(outcome: CommandOutcome) {
             if (!delivered.compareAndSet(false, true)) return
@@ -1110,6 +1266,20 @@ class WebCommandRunner(
         const val EVAL_TIMEOUT_MILLIS = 10_000L
         const val CAPTURE_TIMEOUT_MILLIS = 15_000L
         const val LIGHT_FALLBACK_RETRY_TIMEOUT_MILLIS = 10_000L
+
+        /**
+         * v0.8.0 — `upload_file` 파일 내려받기 상한.
+         * 404 재시도 백오프 합 45초(1+2+4+8+10+10+10초) + 마지막 요청·전송 여유 15초 = 60초.
+         * 이어서 파일 선택기 대기(`timeout_ms`, 최대 30초)까지 더해도 90초로 Worker 명령 TTL(120초) 안이다.
+         */
+        const val DOWNLOAD_TIMEOUT_MILLIS = 60_000L
+
+        /** v0.8.0 — 파일 내려받기 전용 데몬 스레드(네트워크는 메인에서 하지 않는다). */
+        private val uploadExecutor: java.util.concurrent.ExecutorService by lazy {
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "upload-file").apply { isDaemon = true }
+            }
+        }
         const val TORRENT_TIMEOUT_MILLIS = TorrentLimits.COMMAND_TIMEOUT_MILLIS
 
         /** `ACTION_DOWN` → `ACTION_UP` 간격(ms). 40~100ms 범위(P0-4). */

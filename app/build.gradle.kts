@@ -35,8 +35,8 @@ android {
         applicationId = "com.kkabi.remoteweb"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.7.1"
+        versionCode = 10
+        versionName = "0.8.0"
 
         ndk {
             // 원격 토렌트(libtorrent4j) 네이티브: 공기계 호환을 위해 64비트·32비트 ARM 두 ABI를 단일 APK에 넣는다.

@@ -191,6 +191,24 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 
 **DoD**: 최저 밝기·슬립이 실기기에서 체감되고(`BLACK_OVERLAY`), `tap_selector`·`click`이 실제 좌표 `MotionEvent`로 동작하며, 폴링이 WebView 생존성과 무관하게 이어지고, `state`가 좌표 메타데이터와 타임아웃 fallback을 기본으로 돌려준다. 권한 7종 유지, `worker/` 변경 0줄.
 
+### ⑪ 원격 파일 업로드 — Worker 임시 키 + Android `onShowFileChooser` (`v0.8.0`, `versionCode 10`, `feat/v080-remote-file-upload`)
+
+요청: 2026-12-23 09:22 주민균(`@joomingyun7`) 님 피클 — 이미지·문서 첨부가 필요한 웹페이지용 원격 파일 업로드. `main` `c72b0e4`(v0.7.1) 기준.
+
+- [x] **Worker `POST /upload`** — Bearer, 본문 `{ filename, mime, data(base64) }`, MIME 화이트리스트(`image/jpeg`·`image/png`·`image/webp`·`application/pdf`·`text/plain`), 원본 4MB 상한(raw·base64 모두), 파일명 정제(경로 조각·제어문자·예약 문자), 128비트 랜덤 `file_id`(`^[a-f0-9]{32}$`), `201 { ok, file_id, filename, mime, size, ttlSeconds, expiresAt }` — `worker/src/upload.ts`·`worker/src/index.ts`
+- [x] **Worker `GET /file/:id`** — Bearer, **단발 조회(읽자마자 `delete`)**, 없거나 만료·소비됨이면 404. 같은 아이솔레이트 동시 요청은 `RelayRuntime.claimedFiles`(KV 읽기 전 표시)로 하나만 200, 나머지는 KV 호출 0회 404 — `worker/src/store.ts` `saveFile`/`consumeFile`
+- [x] **파일은 별도 임시 키 `file:<file_id>`(`RESULTS` KV, TTL 600초·60~600 클램프)에만** — `queue` JSON 배열에는 `file_id`만. `KV.list()` 0회, 기존 `queue`/`/status`/`/result`/`oled` 계약 무변경
+- [x] **명령 22종** — `upload_file`(본명)·`set_file_input`(별칭) 추가, `contracts/commands.json` `contractVersion` `0.8.0`, `batch` 스텝에서는 제외. `timeout_ms`(`timeoutMs`) 1,000~30,000 정수(기본 15,000)
+- [x] **Android 정책** — `relay/UploadFilePolicy.kt`: `upload_file` 인자 검증·파일명 정제(경로 탈출 차단)·MIME/4MB 거부·순수 base64 디코드·`GET /file/:id` 응답 재검증·앱 캐시 `cacheDir/remote_upload/<file_id>/<정제된 이름>` 저장·경로 포함 검사·빈 폴더 정리·24시간 고아 정리
+- [x] **Android 내려받기** — `relay/UploadFileDownloader.kt`(`GET /file/:id`, Bearer, 404는 최대 2회 추가 재확인) + `RelayClient.fetchFile`·응답 상한 12MB
+- [x] **Android WebView** — `RemoteWebContainer` `onShowFileChooser`: `web/FileUploadController.kt` 장전 상태 → 있으면 `Uri.fromFile`로 `ValueCallback<Array<Uri>>` 전달, 없거나 실패·취소·시간 초과면 **반드시 `onReceiveValue(null)` 해제**(먹통 방지). `WebScripts.fileChooserTriggerScript`가 `selector` 요소 또는 첫 `input[type=file]`(숨김 포함) 클릭
+- [x] **정리/보안** — 성공 시 60초 뒤 삭제, 실패·취소·시간 초과·예외 즉시 삭제, `destroy()`에서 `cancelAll`, `install()`에서 24시간 초과 고아 정리. `AndroidManifest.xml` 변경 0줄(권한 7종 유지, 저장소 권한 0)
+- [x] **테스트** — Worker **100/100**(+13), Android **492/492**(+31: `UploadFilePolicyTest` 16·`UploadFileCommandTest` 5·`FileUploadControllerTest` 9·`WebScriptsTest` +1, `TorrentCommandParserTest` 기대값 22종), `lintDebug` 0 errors(5 warnings), `assembleDebug` 성공(`versionCode 10`/`0.8.0`)
+- [x] **문서** — `README.md`·`worker/README.md`·`AI/CHANGELOG.md`·`AI/TASKS.md`, `worker/package.json` 0.8.0
+- [ ] 실기기 확인(까비 검수): `POST /upload`→`upload_file`로 이미지·PDF 첨부 왕복, 숨김 `input[type=file]`·업로드 버튼(`selector`)·첫 input 자동 클릭, 업로드 후 `cache/remote_upload` 임시 파일 60초 뒤 삭제·실패 시 즉시 삭제, 대기 없음/시간 초과/전달 실패에서 다음 파일 선택기 먹통 없음, KV 최종일관성 404 시 재시도 동작, `Uri.fromFile`(`allowFileAccess=false`) 실제 첨부 성공 여부
+
+**DoD**: 파일 본문이 명령 큐를 통해 다니지 않고 별도 임시 키(600초 TTL·단발 소비)로만 전달되며, 앱이 `onShowFileChooser`로 파일을 건네고 모든 실패 경로에서 콜백을 `null`로 해제·임시 파일을 정리한다. 기존 명령·계약·권한 7종·`KV.list()` 0회 유지.
+
 ## 3. 진행 기록
 
 | 날짜 | 내용 | 상태 |
@@ -207,6 +225,7 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 | 2026-12-20 | ⑨ 속도·KV 절약 — `batch`(스텝별 결과 배열·`stopOnError`·30초 타임아웃 클램프)·동적 폴링(유예 창 30초 0.75초/유휴 7초/대기 30초)·경량 모드(`blockNetworkImage`+캡차·이미지 실패 자동 해제 폴백)·Worker KV 최적화(결과 300초 캐시·해시 스킵) (`feat/speed-kv-batch-optimization`, `main` `29aa241` 기준) — 앱 테스트 367개·Worker 59개·`lintDebug` 오류 0·`assembleDebug` 35,210,865 bytes·`versionCode 7`/`0.6.0`·권한 7종 유지 | PR 검수 대기 |
 | 2026-12-22 | ⑩ v0.7.0 PR B (Worker) — `GET /status`(아이솔레이트 메모리 관측, KV 쓰기 0회, `volatile`/`observationSource`, `alive`/`health`/`lastPollAt`/`lastCommandAt`/`lastCommandFinishedAt`/`lastErrorAt`/`mode`/`queueLen`/기기 상태/`kvEstimate`)·`commandId`/`issuedAt`/`expiresAt`/`attempt`·결과 타임라인 보존·404 재조회 헤더·`batch` 1회 KV 테스트 (`feat/v0.7.0-pr-b-worker-status`) — Worker 테스트 78개·typecheck 통과 | PR 검수 대기(병합·배포 보류) |
 | 2026-12-22 | ⑩ v0.7.0 PR A — 최저 밝기·슬립 버그 수정+OLED `BLACK_OVERLAY`·WebView watchdog(`onRenderProcessGone`·JS 대화상자 자동 닫기)·`state` 타임아웃 fallback+viewport 메타·`commandId` ACK 타임라인(Worker PR B #11 계약)·`click`/`tap_selector` 실제 좌표 통일 (`feat/v070-android-brightness-oled-tap`, `main` `9f03901` 기준) — 앱 테스트 412개·`lintDebug` 오류 0·`versionCode 8`/`0.7.0`·권한 7종 유지·`worker/` 0줄 | PR 검수 대기 |
+| 2026-12-23 | ⑪ 원격 파일 업로드(`v0.8.0`/`versionCode 10`, `feat/v080-remote-file-upload`, `main` `c72b0e4` 기준) — Worker `POST /upload`·`GET /file/:id`(단발 소비·`file:<id>` 임시 키 TTL 600초·claim 경합 방어)·명령 22종(`upload_file`/`set_file_input`)·`contracts/commands.json` 0.8.0·Android `UploadFilePolicy`/`UploadFileDownloader`/`FileUploadController`/`onShowFileChooser`(필수 `null` 해제·60초 뒤/즉시/24시간 고아 정리) — Worker 100개·앱 492개·`lintDebug` 오류 0(경고 5)·`assembleDebug` 35,343,564 bytes·권한 7종 유지(매니페스트 0줄) | PR 검수 대기 |
 
 ## 4. 참고
 

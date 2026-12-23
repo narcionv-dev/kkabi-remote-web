@@ -153,6 +153,34 @@ object WebScripts {
     }
 
     /**
+     * v0.8.0 — `upload_file`이 파일 선택기를 열기 위해 페이지에서 클릭하는 스크립트.
+     *
+     * - [selector]가 있으면 그 요소를 클릭한다(`input[type=file]`이거나, 숨겨진 file input을 여는
+     *   업로드 버튼·label).
+     * - [selector]가 없으면 문서의 첫 `input[type=file]`(숨김 포함)을 클릭한다.
+     * - 요소가 없거나 비활성화면 `{ ok:false, code, reason }`을 돌려준다(실행기가 실패로 닫고 파일을 지운다).
+     * - 실제 클릭이 곧바로 `onShowFileChooser`를 부르면 컨테이너가 장전된 파일을 콜백에 채운다.
+     */
+    fun fileChooserTriggerScript(selector: String?): String {
+        val target = if (selector != null) {
+            "var el=null;try{el=document.querySelector(" + quote(selector) + ");}catch(e){return JSON.stringify({ok:false,code:'not_found',reason:'selector 형식 오류'});}" +
+                "if(!el){return JSON.stringify({ok:false,code:'not_found',reason:'업로드 요소를 찾지 못했습니다'});}"
+        } else {
+            "var el=null;try{el=document.querySelector('input[type=file]');}catch(e){}" +
+                "if(!el){return JSON.stringify({ok:false,code:'not_found',reason:'input[type=file] 요소가 없습니다'});}"
+        }
+        val mode = if (selector != null) quote("selector") else quote("first_file_input")
+        return "(function(){" + target +
+            "var dis=false;try{dis=(el.disabled===true)||(String(el.getAttribute('aria-disabled')||'').toLowerCase()==='true');}catch(e){}" +
+            "if(dis){return JSON.stringify({ok:false,code:'disabled',reason:'요소가 비활성화 상태입니다'});}" +
+            "var tag=String(el.tagName||'');" +
+            "var type=String(el.getAttribute('type')||el.type||'').toLowerCase();" +
+            "try{if(typeof el.focus==='function'){el.focus({preventScroll:true});}}catch(e){}" +
+            "try{el.click();}catch(e){return JSON.stringify({ok:false,code:'click_failed',reason:'요소를 클릭할 수 없습니다: '+tag});}" +
+            "return JSON.stringify({ok:true,tag:tag,type:type,mode:" + mode + "});})()"
+    }
+
+    /**
      * `scroll` 명령 스크립트. [selector]가 있으면 그 요소를 화면 가운데로 가져오고,
      * 없으면 [x]·[y] 좌표로 문서를 스크롤한다(음수는 0으로 보정).
      */

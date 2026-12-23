@@ -30,8 +30,31 @@
 | `GET /next` | 선택: `?process=&poll=&webview=&screen=&mode=` 또는 `X-Relay-*` 헤더 | `200 { command: { id, cmd, args, at, issuedAt?, expiresAt?, attempt?, pickedUpAt } }` · 대기 없음이면 `204` |
 | `POST /result` | `{ "id": "…", "cmd": "open", "ok": true, "data": {…}, "error": null, "issuedAt"?: ms, "pickedUpAt"?: ms, "executedAt"?: ms, "reportedAt"?: ms, "process"?: "…", "poll"?: "…", "webview"?: "…", "screen"?: "…" }` | `201 { ok, id, at }` |
 | `GET /result/:id` | — | `200 { id, cmd, ok, data, error, at, issuedAt?, pickedUpAt?, executedAt?, reportedAt? }` + `x-result-source: memory\|edge\|kv` · 없으면 `404` + `Retry-After: 1`·`hint` |
+| `POST /upload` (v0.8.0) | `{ "filename": "…", "mime": "image/png", "data": "<base64>" }` | `201 { ok, file_id, filename, mime, size, ttlSeconds, expiresAt }` · 잘못된 MIME·base64는 `400`, 4MB 초과는 `413` |
+| `GET /file/:id` (v0.8.0) | — | `200 { ok, file_id, filename, mime, size, data }` · **읽자마자 삭제(단발)** · 없거나 만료·이미 소비면 `404 { ok:false, error:"not_found", hint }` |
 | `GET /status` | — | `200 { ok, volatile: true, observationSource: "isolate_memory", observed, alive, health, lastPollAt, lastCommandAt, lastCommandFinishedAt, lastErrorAt, mode, queueLen, process, poll, webview, screen, ageMs, time, kvEstimate }` |
 | `GET /health` | — | `200 { ok, service, time }` (앱 설정 확인용) |
+
+### 원격 파일 업로드 (v0.8.0) — `POST /upload` · `GET /file/:id` · `upload_file` 명령
+
+대용량 파일(base64, 최대 **4MB → 약 5.3MB**)을 명령 큐(`queue` 단일 키 JSON 배열)에 넣으면 `/next` 폴링이 매번 큰 배열을 읽고 써서 KV 비용·응답 크기가 급증합니다. 그래서 파일 본문은 **`RESULTS` KV의 별도 임시 키 `file:<file_id>`** 에만 짧은 TTL(기본 600초, 최소 60·최대 600초)로 두고, 큐에는 `upload_file` 명령(`file_id`·`filename`·`mime`만)만 넣습니다.
+
+1. 원격: `POST /upload` `{ filename, mime, data(base64) }` → `201 { ok, file_id, filename, mime, size, ttlSeconds, expiresAt }`
+   - Bearer 인증 필수. **본문 상한 약 5.7MB**(4MB 원본 base64 + 여유). 원본 4MB 초과는 `413`.
+   - **MIME 화이트리스트**: `image/jpeg`, `image/png`, `image/webp`, `application/pdf`, `text/plain` (소문자·파라미터 제거 후 비교). 그 밖은 `400`.
+   - **파일명 정제**: 마지막 경로 조각만 사용(`../../etc/passwd` → `passwd`), 제어문자 제거, `< > : " | ? *` → `_`, 앞뒤 점·공백 제거, 비면 `file`, 확장자를 지키며 120자로 축소. 응답의 `filename`은 정제된 값입니다.
+   - base64는 문자 집합·길이(4의 배수)·패딩을 엄격히 검사합니다(잘못된 base64·빈 파일 `400`, 0바이트 `400`).
+   - **`file_id`**: 16바이트(128비트) 랜덤의 소문자 16진수 32자리 (`^[a-f0-9]{32}$`) — 충돌·예측 불가.
+   - 저장: `RESULTS` KV `file:<file_id>` = `{ file_id, filename, mime, size, data, created_at, expires_at }`, `expirationTtl` = `FILE_TTL_SECONDS`(기본 600). KV put 실패는 `503`(성공을 주장하지 않음).
+2. 원격: `POST /cmd` `{ cmd: "upload_file", args: { file_id, filename, mime, selector?, timeout_ms? } }` — `set_file_input`은 같은 동작의 별칭입니다.
+   - `file_id` `^[a-f0-9]{32}$` · `filename` 1~255자 · `mime` 화이트리스트 · `selector?` 2,000자 이하 · `timeout_ms?`(`timeoutMs` 별칭) 1,000~30,000 정수(ms, 기본 15,000).
+   - `batch` 스텝으로는 넣을 수 없습니다(파일 선택기 콜백을 기다리는 대화형 명령).
+3. 기기 앱: `GET /file/:id`(Bearer) → 앱 캐시 `cacheDir/remote_upload/<file_id>/<정제된 이름>`에 저장(MIME·4MB·base64·`file_id` 재검증) → JS로 `selector` 요소(없으면 첫 `input[type=file]`, 숨김 포함) 클릭 → `onShowFileChooser`의 `ValueCallback<Array<Uri>>`에 `Uri.fromFile` 전달. 대기 중인 업로드가 없거나 실패·취소·시간 초과면 `onReceiveValue(null)`로 반드시 해제.
+4. `GET /file/:id` → `200 { ok, file_id, filename, mime, size, data }` · **읽은 뒤 즉시 키 삭제** · 없거나 만료·이미 소비된 파일은 `404 { ok:false, error:"not_found", hint }`.
+
+**단발 조회의 한계(정직하게)**: Cloudflare KV에는 원자적 pop/CAS가 없습니다. 같은 아이솔레이트 안의 동시 요청은 `claimedFiles`(KV 읽기 전 동기 표시)로 막아 **하나만 200, 나머지는 KV 호출 0회로 404**가 됩니다. 다만 서로 다른 아이솔레이트가 정확히 동시에 같은 키를 읽는 창은 이론상 남습니다(128비트 랜덤 id·600초 TTL·Bearer 인증으로 완화). 소비에 성공하지 못한 경로 — 첫 `kvGet`이 `null`(최종일관성 지연), 깨진 값·만료, 조회·삭제 예외 — 에서는 **반드시 claim을 풀어** 다음 `GET /file/:id`가 다시 KV를 조회할 수 있게 합니다(삭제가 실패하면 파일을 내려보내지 않고 claim을 풀어 `503`). 성공 뒤에는 claim을 남겨 같은 아이솔레이트의 재조회를 KV 호출 0회로 404 처리합니다.
+**KV 최종일관성**: 업로드 직후 기기가 곧바로 `GET /file/:id`를 하면 다른 아이솔레이트의 지연으로 잠시 404가 보일 수 있습니다(기존 결과 반영 실측 45~105초). 앱은 404를 백오프 **1·2·4·8·10·10·10초(총 45초, 최대 8회 시도)** 로 확인하고, Worker는 첫 `get`이 `null`이면 claim을 풀기 때문에 다음 조회가 다시 KV를 읽습니다. 다운로드 상한은 60초(45초 + 마지막 요청 여유 15초)이고, 이어지는 파일 선택기 대기(최대 30초)까지 90초로 명령 TTL 120초 안입니다.
+**비용**: 업로드 1건 = `put` 1 + `get` 1 + `delete` 1 (TTL 만료 삭제 별도). `list` 0회. 명령 큐는 일반 명령과 같은 크기(`file_id`만).
 
 ### `GET /status` (v0.7.0) — “Worker가 마지막으로 관측한 상태”
 
@@ -91,7 +114,7 @@ Bearer 토큰은 다른 경로와 같은 `timingSafeEqual` 인증을 거칩니�
   `X-Relay-Process`·`X-Relay-Poll`·`X-Relay-Webview`·`X-Relay-Screen` 헤더, 또는 `/result` 본문 최상위 필드로 보내면
   정해진 열거형 값만 받아 기억합니다. 모르는 값·잘못된 타입은 무시하므로 보내지 않는 기존 앱(v0.6.0 이하)은 `UNKNOWN`입니다.
 
-### 명령 18종 (v0.4.0 11종 + v0.5.0 토렌트 5종 + v0.6.0 `batch`·`light_mode`)
+### 명령 22종 (v0.4.0 11종 + v0.5.0 토렌트 5종 + v0.6.0 `batch`·`light_mode` + v0.7.0 `tap_selector`·`oled` + v0.8.0 `upload_file`·`set_file_input`)
 
 | 명령 | 인자 | 앱이 하는 일 |
 | --- | --- | --- |
@@ -113,6 +136,7 @@ Bearer 토큰은 다른 경로와 같은 `timingSafeEqual` 인증을 거칩니�
 | `torrent_pause` | `id` | **(PR A: 계약만)** 작업 일시정지 |
 | `torrent_resume` | `id` | **(PR A: 계약만)** 작업 재개 |
 | `torrent_remove` | `id`, `deleteFiles?`(기본 `false`) | **(PR A: 계약만)** 작업 제거(기본 파일 보존) |
+| `upload_file` (별칭 `set_file_input`) | `file_id`, `filename`, `mime`, `selector?`, `timeout_ms?` | `GET /file/:id`로 파일을 한 번 받아 앱 캐시에 저장하고 JS로 `selector` 요소(없으면 첫 `input[type=file]`)를 클릭해 `onShowFileChooser` 콜백에 파일 Uri 전달. 실패·취소·시간 초과 시 `onReceiveValue(null)` 해제·임시 파일 삭제. 결과 `{ file_id, filename, mime, size, attached:true }` |
 
 `open`의 `url`은 `https://`만 받습니다(앱도 같은 검사를 한 번 더 합니다).
 `type`의 `text`는 10,000자, `scroll` 좌표는 0~1,000,000 범위이고 `behavior`는 `instant`·`smooth`·`auto`만 받습니다.
@@ -123,6 +147,7 @@ v0.7.0 추가(모두 선택, 하위호환): `POST /cmd`의 `id` 대신 `commandI
 숫자를 그대로 보존해 `GET /result/:id`로 돌려줍니다(대기·실행·네트워크 지연을 한 번에 구분). `GET /result/:id` 404에는
 `Retry-After: 1`과 `hint`(KV 최종일관성으로 잠시 안 보일 수 있으니 잠시 뒤 재조회)가 붙고, 성공 응답에는 `x-result-source`가 붙습니다.
 토렌트 명령은 `uri`가 마그넷(`/^magnet:\?/i`, 4096자 이하, 공백·제어문자 불가, `xt=urn:btih:` 40 hex 또는 32 base32 또는 `xt=urn:btmh:1220` 64 hex 필수)이거나 HTTPS `.torrent` URL(2048자 이하, `https://`만, userinfo 불가, 경로가 `.torrent`로 끝남)이어야 합니다. 작업 `id`는 `^[a-f0-9]{12}$`, `deleteFiles`는 불리언만 받고 `name`은 제어문자 제거·trim 뒤 1~120자입니다.
+v0.8.0 `upload_file`(별칭 `set_file_input`)은 `file_id` `^[a-f0-9]{32}$`, `filename` 1~255자, `mime` 화이트리스트(`image/jpeg`·`image/png`·`image/webp`·`application/pdf`·`text/plain`), `selector?` 2,000자 이하, `timeout_ms?`(또는 `timeoutMs`) 1,000~30,000 정수(ms)만 받습니다.
 허용 목록에 없는 명령, 인자 누락·타입 오류는 `400`으로 거부하고 큐에 넣지 않습니다.
 
 > **큐 상한 32건**: 대기 명령이 32건(만료분 제외)에 이르면 `POST /cmd`가 `429 명령 큐가 가득 찼습니다`로 거부합니다.
@@ -192,8 +217,10 @@ npm test          # node --test — KV를 메모리로 흉내 내 fetch 핸들�
 npm run typecheck # tsc --noEmit (src + test)
 ```
 
+v0.8.0 업로드 테스트 포함 — **100개**(기준 87 + 신규 13): 파일명 정제·MIME 화이트리스트·base64 크기/형식, `POST /upload` 201·검증 400/413·토큰 401·저장 실패 503·TTL 60~600 클램프, `GET /file/:id` 단발 소비(두 번째 404·delete 1회·list 0회)·동시 소비 경합(하나만 200)·만료/형식/405, `upload_file`·`set_file_input` 인자 검증과 큐 저장(본문 없이 `file_id`만), `/upload → /cmd → /next → /file → /result` 왕복.
+
 테스트가 확인하는 것: 토큰 없음/오류/형식 오류 `401`, `RELAY_TOKEN` 미설정 시 전면 차단,
-명령 검증(허용 목록 18종·인자·https·`type`/`scroll`/전원 제어·`batch` 스텝/상한·`light_mode`·토렌트 마그넷 v1/v2 및 HTTPS `.torrent` URL·id·`deleteFiles`),
+명령 검증(허용 목록 22종·인자·https·`type`/`scroll`/전원 제어·`batch` 스텝/상한·`light_mode`·토렌트 마그넷 v1/v2 및 HTTPS `.torrent` URL·id·`deleteFiles`·`upload_file`),
 큐 상한 32건과 만료분 제외(`429`), TTL 120초, FIFO 순서(같은 `at`은 `id` 순), 한 번 꺼낸 명령 재배달 방지,
 만료·깨진 항목 정리, 결과 저장·조회·404, 결과 메모리 캐시(두 번째 조회 KV get 0회)·중복 저장 해시 스킵, 메서드/경로 오류, 큰 본문 `413`,
 그리고 **KV `list` 호출 0회 / 빈 큐 폴링의 쓰기 0회**(메모리 KV에 `list`를 아예 두지 않아 호출되면 즉시 실패).
@@ -201,13 +228,14 @@ v0.7.0 테스트 추가: `GET /status` 인증·메서드·관측 전 기본값·
 `mode` 추정과 `?mode=` 힌트·`lastCommandAt`/`lastCommandFinishedAt`/`lastErrorAt`·`queueLen`(만료 항목 제외) ·
 기기 상태 열거형 통과/무시·`kvEstimate` 상대 증가·**폴링 1시간+모드 전이에도 KV put 0회**·
 `commandId`·`issuedAt`·`expiresAt`·`attempt` 검증/만료 `EXPIRED` 스킵/`pickedUpAt`·결과 타임스탬프 보존·
-404의 `Retry-After`·`hint` 및 `x-result-source`·**`batch` 명령 1건·결과 1회 put(중복 전송 put 0회)** — **78개**.
+404의 `Retry-After`·`hint` 및 `x-result-source`·**`batch` 명령 1건·결과 1회 put(중복 전송 put 0회)** — v0.7.0에서 78개(+v0.7.1 6개·v0.8.0 13개 = 100개).
 
 ## KV 연산 수 (무료 플랜: 읽기 100,000/일 · 쓰기 1,000/일 · 삭제 1,000/일 · `list` 1,000/일)
 
 - **`list` 0회** — 큐 단일 키 `get`, 상태·하트비트 저장 없음(`/health`·`/status`는 KV 무저장).
 - **읽기**: 유휴 7초 폴링 = 하루 12,343회(고정 3초 28,800회의 약 43%). 명령마다 30초 유예 창(0.75초 간격, 약 40회/명령)이 열립니다. 하루 100명령 ≈ 16,000회/일(한도의 16%). `GET /result/:id`는 메모리+Cache API 300초 캐시로 반복 조회 KV `get` 0회.
 - **쓰기**: 명령 1건당 큐 put 1(넣기) + put 1 또는 delete 1(꺼내기) + 결과 put 1 = 최대 3회. `batch` 4스텝 묶음 = 명령 1건 → **약 1/4**. 하루 100 batch(큐가 매번 비는 흐름) ≈ put 200 + delete 100. 같은 결과 재전송은 해시 비교로 put 0회.
+- **원격 파일 업로드(v0.8.0)**: 업로드 1건 = `POST /upload` put 1(`file:<id>`, TTL 600초) + `GET /file/:id` get 1 + delete 1. 명령·결과는 일반 명령과 같고 큐에는 `file_id`만 들어갑니다. 삭제 실패·미소비 파일은 KV TTL(최대 600초)로 자동 만료됩니다. `list`는 0회.
 
 ### v0.7.0 전·후 비교 — `/status`가 KV 사용량을 늘리지 않는다
 

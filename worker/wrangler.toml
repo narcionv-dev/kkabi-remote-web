@@ -22,6 +22,7 @@ id = "REPLACE_WITH_RESULTS_NAMESPACE_ID"
 # [vars]
 # COMMAND_TTL_SECONDS = "120"
 # RESULT_TTL_SECONDS = "600"
+# v0.8.0 원격 파일 업로드 임시 키 TTL(초, 60~600으로 클램프 — 기본 600)
 
 [observability]
 enabled = true

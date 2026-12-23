@@ -22,23 +22,44 @@ import {
   MAX_BATCH_TIMEOUT_MS,
   MAX_STEP_RETRIES,
   TORRENT_COMMANDS,
+  UPLOAD_FILE_COMMANDS,
   parseModeHint,
   parseResultInput,
   sanitizeBatchSummary,
   sanitizeDeviceStatus,
 } from "../src/commands.ts";
+import {
+  ALLOWED_UPLOAD_MIME_TYPES,
+  DEFAULT_UPLOAD_TIMEOUT_MS,
+  FILE_ID_PATTERN,
+  MAX_UPLOAD_BASE64_CHARS,
+  MAX_UPLOAD_BODY_BYTES,
+  MAX_UPLOAD_FILE_BYTES,
+  MAX_UPLOAD_FILENAME_LENGTH,
+  base64DecodedSize,
+  normalizeUploadMime,
+  parseUploadInput,
+  sanitizeFileName,
+  validateUploadCommandArgs,
+} from "../src/upload.ts";
 import { checkContract, parseContractSpec } from "../src/contract.ts";
 import {
   DEFAULT_COMMAND_TTL_SECONDS,
+  DEFAULT_FILE_TTL_SECONDS,
+  FILE_PREFIX,
   MAX_QUEUE_LENGTH,
   QUEUE_KEY,
   RESULT_CACHE_TTL_SECONDS,
+  consumeFile,
   contentHash,
+  fileKey,
   healthFromAge,
   inferRelayMode,
+  newFileId,
   readRelayStatus,
   recordPoll,
   resultKey,
+  saveFile,
   saveResult,
 } from "../src/store.ts";
 
@@ -63,6 +84,10 @@ class FakeKV {
   readonly counts: Counts = { get: 0, put: 0, delete: 0, list: 0 };
   /** v0.7.0 테스트 — 이 키들에 대한 put을 일부러 실패시킨다(KV 한도 초과 장애 재현). */
   readonly failPutKeys = new Set<string>();
+  /** v0.8.0 테스트 — 이 키의 다음 get 한 번만 null을 돌려준다(KV 최종일관성 지연 재현). */
+  readonly staleNullOnce = new Set<string>();
+  /** v0.8.0 테스트 — 이 키의 다음 get 한 번만 예외를 던진다(KV 일시 오류 재현). */
+  readonly failGetOnce = new Set<string>();
   private readonly store: string;
   private readonly clock: () => number;
 
@@ -80,6 +105,8 @@ class FakeKV {
 
   async get(key: string): Promise<string | null> {
     this.counts.get += 1;
+    if (this.failGetOnce.delete(key)) throw new Error(`get failed for ${key}`);
+    if (this.staleNullOnce.delete(key)) return null;
     const entry = this.entries.get(key);
     if (!entry) return null;
     if (entry.expiresAt !== null && entry.expiresAt <= this.clock()) {
@@ -563,12 +590,16 @@ function torrentCmd(cmd: string, args: Record<string, unknown> = {}, id = `tc-${
   return { method: "POST", path: "/cmd", body: { id, cmd, args } };
 }
 
-test("허용 명령은 20종이고 토렌트 5종·batch·light_mode·tap_selector·oled가 포함된다", () => {
-  assert.equal(ALLOWED_COMMANDS.length, 20);
+test("허용 명령은 22종이고 토렌트 5종·batch·light_mode·tap_selector·oled·upload_file이 포함된다", () => {
+  assert.equal(ALLOWED_COMMANDS.length, 22);
   assert.ok((ALLOWED_COMMANDS as readonly string[]).includes("batch"));
   assert.ok((ALLOWED_COMMANDS as readonly string[]).includes("light_mode"));
   assert.ok((ALLOWED_COMMANDS as readonly string[]).includes("tap_selector"));
   assert.ok((ALLOWED_COMMANDS as readonly string[]).includes("oled"));
+  assert.deepEqual([...UPLOAD_FILE_COMMANDS], ["upload_file", "set_file_input"]);
+  for (const cmd of UPLOAD_FILE_COMMANDS) {
+    assert.ok((ALLOWED_COMMANDS as readonly string[]).includes(cmd));
+  }
   assert.deepEqual(
     [...TORRENT_COMMANDS],
     ["torrent_add", "torrent_status", "torrent_pause", "torrent_resume", "torrent_remove"],
@@ -1835,4 +1866,498 @@ test("v0.7.1 — 결과의 batch 요약과 duplicate 표시를 검증·보존한
   assert.equal(parsed.ok, true);
   assert.equal(BATCH_STATUS_VALUES.includes("OLED_ON"), true);
   assert.equal(sanitizeBatchSummary(summary).ok, true);
+});
+
+// ---- v0.8.0 — 원격 파일 업로드 (POST /upload · GET /file/:id · upload_file) ---------------
+
+const UPLOAD_FILE_ID = "0123456789abcdef0123456789abcdef";
+
+function base64Of(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+async function uploadText(env: Env, text: string, filename = "sample.txt", mime = "text/plain") {
+  return call(env, {
+    method: "POST",
+    path: "/upload",
+    body: { filename, mime, data: base64Of(text) },
+  });
+}
+
+test("v0.8.0 — 파일명 정제: 경로 탈출·제어문자·예약 문자를 막고 확장자를 지킨다", () => {
+  assert.equal(sanitizeFileName("../../etc/passwd"), "passwd");
+  assert.equal(sanitizeFileName("..\\..\\evil.txt"), "evil.txt");
+  assert.equal(sanitizeFileName("\u0000a/b:c*d?.png"), "b_c_d_.png");
+  assert.equal(sanitizeFileName("   ...   "), "file");
+  assert.equal(sanitizeFileName(".."), "file");
+  assert.equal(sanitizeFileName("photo.JPG"), "photo.JPG");
+  assert.equal(sanitizeFileName("안경 견적서.pdf"), "안경 견적서.pdf");
+  assert.equal(sanitizeFileName("  .hidden  "), "hidden");
+
+  const long = sanitizeFileName("a".repeat(200) + ".jpeg");
+  assert.ok(long !== null);
+  assert.equal(long!.length, 120);
+  assert.ok(long!.endsWith(".jpeg"), long!);
+
+  // 타입·길이 규칙
+  assert.equal(sanitizeFileName(null), null);
+  assert.equal(sanitizeFileName(123), null);
+  assert.equal(sanitizeFileName(""), null);
+  assert.equal(sanitizeFileName("   "), null);
+  assert.equal(sanitizeFileName("a".repeat(MAX_UPLOAD_FILENAME_LENGTH + 1)), null);
+});
+
+test("v0.8.0 — MIME 화이트리스트: 소문자·파라미터 제거 후 허용 목록만 통과", () => {
+  assert.equal(normalizeUploadMime("IMAGE/JPEG; charset=utf-8"), "image/jpeg");
+  assert.equal(normalizeUploadMime(" image/png "), "image/png");
+  assert.equal(normalizeUploadMime("image/webp"), "image/webp");
+  assert.equal(normalizeUploadMime("application/pdf"), "application/pdf");
+  assert.equal(normalizeUploadMime("text/plain"), "text/plain");
+  assert.equal(normalizeUploadMime("image/gif"), null);
+  assert.equal(normalizeUploadMime("text/html"), null);
+  assert.equal(normalizeUploadMime("application/x-msdownload"), null);
+  assert.equal(normalizeUploadMime(null), null);
+  assert.deepEqual([...ALLOWED_UPLOAD_MIME_TYPES], ["image/jpeg", "image/png", "image/webp", "application/pdf", "text/plain"]);
+});
+
+test("v0.8.0 — base64 크기 계산: 잘못된 형식·상한 초과를 거부한다", () => {
+  assert.equal(base64DecodedSize(btoa("hello")), 5);
+  assert.equal(base64DecodedSize(btoa("a")), 1);
+  assert.equal(base64DecodedSize("not base64!"), null);
+  assert.equal(base64DecodedSize("abc"), null);
+  assert.equal(base64DecodedSize(""), null);
+  assert.equal(base64DecodedSize("A".repeat(MAX_UPLOAD_BASE64_CHARS + 4)), null);
+
+  // 정확히 4MiB(패딩 포함 최대 길이)는 통과, 그보다 크면 거부
+  const exact = "A".repeat(MAX_UPLOAD_BASE64_CHARS - 2) + "==";
+  assert.equal(exact.length, MAX_UPLOAD_BASE64_CHARS);
+  assert.equal(base64DecodedSize(exact), MAX_UPLOAD_FILE_BYTES);
+  const over = parseUploadInput({ filename: "big.bin", mime: "application/pdf", data: "A".repeat(MAX_UPLOAD_BASE64_CHARS + 4) });
+  assert.equal(over.ok, false);
+  assert.equal((over as { status: number }).status, 413);
+});
+
+test("v0.8.0 — POST /upload 본문 검증: 성공은 정제된 메타를, 잘못된 입력은 400/413을 돌려준다", () => {
+  const ok = parseUploadInput({ filename: "../../사진 1.png", mime: "image/png", data: btoa("PNGDATA") });
+  assert.equal(ok.ok, true);
+  const value = (ok as { ok: true; value: { filename: string; mime: string; size: number } }).value;
+  assert.equal(value.filename, "사진 1.png");
+  assert.equal(value.mime, "image/png");
+  assert.equal(value.size, 7);
+
+  const bad = [
+    { filename: "a.txt", mime: "image/gif", data: btoa("x") },
+    { filename: "a.txt", mime: "text/plain", data: "%%%not-base64%%%" },
+    { filename: "a.txt", mime: "text/plain", data: "" },
+    { filename: "", mime: "text/plain", data: btoa("x") },
+    { filename: "a.txt", data: btoa("x") },
+    null,
+    [],
+  ];
+  for (const body of bad) {
+    const parsed = parseUploadInput(body);
+    assert.equal(parsed.ok, false, JSON.stringify(body));
+    assert.equal((parsed as { status: number }).status, 400);
+  }
+  // 빈 파일(0바이트)은 400
+  const emptyBytes = parseUploadInput({ filename: "a.txt", mime: "text/plain", data: "====" });
+  assert.equal(emptyBytes.ok, false);
+});
+
+test("v0.8.0 — POST /upload: 201로 file_id를 발급하고 파일은 file:<id> 임시 키에만 저장한다(큐 무변경, list 0회)", async () => {
+  const { env, cmdq, results } = makeEnv();
+  const text = "안녕하세요, 원격 파일 업로드 테스트입니다.";
+  const before = Date.now();
+  const response = await uploadText(env, text, "../../업로드 테스트.txt", "TEXT/PLAIN; charset=utf-8");
+  assert.equal(response.status, 201);
+  const body = await jsonOf<{
+    ok: boolean;
+    file_id: string;
+    filename: string;
+    mime: string;
+    size: number;
+    ttlSeconds: number;
+    expiresAt: number;
+  }>(response);
+  assert.equal(body.ok, true);
+  assert.match(body.file_id, FILE_ID_PATTERN);
+  assert.equal(body.filename, "업로드 테스트.txt");
+  assert.equal(body.mime, "text/plain");
+  assert.equal(body.size, new TextEncoder().encode(text).length);
+  assert.equal(body.ttlSeconds, DEFAULT_FILE_TTL_SECONDS);
+  assert.ok(body.expiresAt > before, "만료 시각은 현재보다 뒤여야 한다");
+  assert.ok(body.expiresAt <= before + DEFAULT_FILE_TTL_SECONDS * 1000 + 5_000);
+
+  // 파일 본문은 RESULTS의 file:<id> 키 하나에만 있고, 명령 큐 CMDP는 비어 있다(대용량 본문이 큐에 안 들어간다).
+  assert.deepEqual(cmdq.keys(), []);
+  assert.deepEqual(results.keys(), [fileKey(body.file_id)]);
+  assert.equal(results.entries.has(`${FILE_PREFIX}${body.file_id}`), true);
+  const entry = results.entries.get(fileKey(body.file_id))!;
+  assert.ok(entry.expiresAt !== null, "임시 키에 TTL이 걸려야 한다");
+  const ttlSec = (entry.expiresAt! - Date.now()) / 1000;
+  assert.ok(ttlSec > DEFAULT_FILE_TTL_SECONDS - 20 && ttlSec <= DEFAULT_FILE_TTL_SECONDS, `TTL ${ttlSec}`);
+  const stored = JSON.parse(entry.value) as { file_id: string; data: string; filename: string; mime: string };
+  assert.equal(stored.file_id, body.file_id);
+  assert.equal(stored.data, base64Of(text));
+  assert.equal(stored.filename, "업로드 테스트.txt");
+  assert.equal(cmdq.counts.list + results.counts.list, 0, "업로드에서도 list 0회");
+  assert.equal(cmdq.counts.put + cmdq.counts.get + cmdq.counts.delete, 0, "업로드는 명령 큐 KV를 건드리지 않는다");
+});
+
+test("v0.8.0 — POST /upload 검증: 토큰 401, 나쁜 MIME·base64 400, 과대 본문 413", async () => {
+  const { env, results } = makeEnv();
+  const unauthorized = await call(env, { method: "POST", path: "/upload", token: null, body: { filename: "a.txt", mime: "text/plain", data: base64Of("x") } });
+  assert.equal(unauthorized.status, 401);
+
+  for (const [index, body] of [
+    { filename: "a.gif", mime: "image/gif", data: base64Of("x") },
+    { filename: "a.txt", mime: "text/plain", data: "not base64!!" },
+    { filename: "a.txt", mime: "text/plain", data: "" },
+    { filename: "", mime: "text/plain", data: base64Of("x") },
+    { mime: "text/plain", data: base64Of("x") },
+  ].entries()) {
+    const response = await call(env, { method: "POST", path: "/upload", body });
+    assert.equal(response.status, 400, `${index}: ${JSON.stringify(body)} → ${response.status}`);
+  }
+
+  // 4MiB를 넘는 base64(5.6MB 문자열) — 본문 상한 안이지만 디코드 용량 초과 → 413
+  const oversized = "A".repeat(MAX_UPLOAD_BASE64_CHARS + 4);
+  const tooBig = await call(env, {
+    method: "POST",
+    path: "/upload",
+    body: { filename: "big.pdf", mime: "application/pdf", data: oversized },
+  });
+  assert.equal(tooBig.status, 413);
+
+  // 본문 자체가 상한을 넘으면 413
+  const giant = await call(env, { method: "POST", path: "/upload", rawBody: "x".repeat(MAX_UPLOAD_BODY_BYTES + 1) });
+  assert.equal(giant.status, 413);
+
+  // 잘못된 요청은 아무것도 저장하지 않는다
+  assert.equal(results.entries.size, 0);
+
+  // 메서드 오류
+  assert.equal((await call(env, { path: "/upload" })).status, 405);
+});
+
+test("v0.8.0 — GET /file/:id: 단발 조회 — 한 번 읽으면 삭제되고 두 번째는 404", async () => {
+  const { env, results } = makeEnv();
+  const text = "단발 조회 테스트 파일";
+  const uploaded = await jsonOf<{ file_id: string; filename: string; mime: string; size: number }>(await uploadText(env, text, "note.txt", "text/plain"));
+  const id = uploaded.file_id;
+  assert.equal(results.entries.size, 1);
+
+  const first = await call(env, { path: `/file/${id}` });
+  assert.equal(first.status, 200);
+  const body = await jsonOf<{ ok: boolean; file_id: string; filename: string; mime: string; size: number; data: string }>(first);
+  assert.equal(body.ok, true);
+  assert.equal(body.file_id, id);
+  assert.equal(body.filename, "note.txt");
+  assert.equal(body.mime, "text/plain");
+  assert.equal(body.size, uploaded.size);
+  assert.equal(body.data, base64Of(text));
+  assert.equal(results.entries.has(fileKey(id)), false, "소비 후 즉시 키 삭제");
+  assert.equal(results.counts.delete, 1);
+
+  const putsBefore = results.counts.put;
+  const second = await call(env, { path: `/file/${id}` });
+  assert.equal(second.status, 404);
+  const missing = await jsonOf<{ ok: boolean; error: string; hint: string }>(second);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error, "not_found");
+  assert.ok(missing.hint.length > 0);
+  assert.equal(results.counts.put, putsBefore, "404 경로에서 KV put 0회");
+  assert.equal(results.counts.get, 1, "두 번째 조회는 claim로 KV get 0회(총 get 1회)");
+});
+
+test("v0.8.0 — GET /file/:id: 첫 KV get이 null이어도(최종일관성) claim을 풀어 두 번째 조회에서 200으로 회복하고 세 번째는 404", async () => {
+  const { env, results } = makeEnv();
+  const text = "최종일관성 회복 테스트 파일";
+  const uploaded = await jsonOf<{ file_id: string }>(await uploadText(env, text, "stale.txt", "text/plain"));
+  const id = uploaded.file_id;
+  assert.equal(results.counts.get, 0, "업로드 put은 get 0회");
+
+  // 첫 get만 null — 다른 아이솔레이트에 아직 전파되지 않은 상황. 키 자체는 살아 있어야 한다.
+  results.staleNullOnce.add(fileKey(id));
+  const first = await call(env, { path: `/file/${id}` });
+  assert.equal(first.status, 404);
+  assert.equal(results.counts.get, 1, "첫 조회는 KV get 1회");
+  assert.equal(results.counts.delete, 0, "null이면 삭제하지 않는다");
+  assert.equal(results.entries.has(fileKey(id)), true, "파일은 아직 KV에 남아 있다");
+
+  // claim이 풀려 두 번째 조회가 다시 KV를 읽는다 → 200 성공 + 즉시 삭제.
+  const second = await call(env, { path: `/file/${id}` });
+  assert.equal(second.status, 200);
+  const body = await jsonOf<{ ok: boolean; file_id: string; filename: string; mime: string; size: number; data: string }>(second);
+  assert.equal(body.ok, true);
+  assert.equal(body.file_id, id);
+  assert.equal(body.filename, "stale.txt");
+  assert.equal(body.mime, "text/plain");
+  assert.equal(body.data, base64Of(text));
+  assert.equal(results.entries.has(fileKey(id)), false, "소비 후 즉시 키 삭제");
+  assert.equal(results.counts.get, 2, "두 번째 조회가 KV를 다시 읽었다");
+  assert.equal(results.counts.delete, 1, "삭제 1회");
+
+  // 성공 뒤에는 claim이 남아 세 번째 조회는 KV get 0회로 404.
+  const third = await call(env, { path: `/file/${id}` });
+  assert.equal(third.status, 404);
+  assert.equal(results.counts.get, 2, "세 번째 조회는 claim로 KV get 0회");
+  assert.equal(results.counts.delete, 1);
+  assert.equal(results.counts.list, 0);
+});
+
+test("v0.8.0 — GET /file/:id: KV 조회 일시 오류(503) 뒤에도 claim이 풀려 다음 재시도가 200으로 회복한다", async () => {
+  const { env, results } = makeEnv();
+  const text = "일시 오류 회복 테스트";
+  const uploaded = await jsonOf<{ file_id: string }>(await uploadText(env, text, "retry.txt", "text/plain"));
+  const id = uploaded.file_id;
+
+  results.failGetOnce.add(fileKey(id));
+  const failed = await call(env, { path: `/file/${id}` });
+  assert.equal(failed.status, 503);
+  assert.equal(results.entries.has(fileKey(id)), true, "예외 경로에서는 파일을 지우지 않는다");
+
+  // claim이 남아 있으면 여기서 404로 막힌다 — 풀려 있어야 200으로 회복한다.
+  const retried = await call(env, { path: `/file/${id}` });
+  assert.equal(retried.status, 200);
+  const body = await jsonOf<{ data: string }>(retried);
+  assert.equal(body.data, base64Of(text));
+  assert.equal(results.entries.has(fileKey(id)), false, "성공 후 삭제");
+  assert.equal((await call(env, { path: `/file/${id}` })).status, 404);
+  assert.equal(results.counts.list, 0);
+});
+
+test("v0.8.0 — GET /file/:id: 만료·깨진 레코드 경로에서도 claim을 남기지 않는다", async () => {
+  const { env, results } = makeEnv();
+  const brokenId = newFileId();
+  await results.put(fileKey(brokenId), "{not-json", { expirationTtl: 600 });
+  assert.equal((await call(env, { path: `/file/${brokenId}` })).status, 404);
+  assert.equal(results.entries.has(fileKey(brokenId)), false, "깨진 레코드는 정리");
+  // claim이 남지 않아 다음 조회도 KV get이 1회 늘어난다.
+  const getsBefore = results.counts.get;
+  assert.equal((await call(env, { path: `/file/${brokenId}` })).status, 404);
+  assert.equal(results.counts.get - getsBefore, 1, "깨진 레코드 404 뒤 claim이 풀려 재조회 가능");
+  assert.equal(results.counts.list, 0);
+});
+
+test("v0.8.0 — GET /file/:id: 동시 소비 경합 — 같은 아이솔레이트의 동시 요청 중 하나만 성공한다", async () => {
+  const { env, results } = makeEnv();
+  const text = "동시 소비 테스트";
+  const uploaded = await jsonOf<{ file_id: string }>(await uploadText(env, text));
+  const id = uploaded.file_id;
+  const getsBefore = results.counts.get;
+  const deletesBefore = results.counts.delete;
+
+  const [a, b] = await Promise.all([call(env, { path: `/file/${id}` }), call(env, { path: `/file/${id}` })]);
+  const statuses = [a.status, b.status].sort();
+  assert.deepEqual(statuses, [200, 404], "동시에 두 요청이 와도 하나만 200");
+  assert.equal(results.counts.get - getsBefore, 1, "동시 요청에서도 KV get은 1회");
+  assert.equal(results.counts.delete - deletesBefore, 1, "KV delete도 1회");
+  const winners = [a, b].filter((response) => response.status === 200);
+  const got = await jsonOf<{ data: string }>(winners[0]);
+  assert.equal(got.data, base64Of(text));
+});
+
+test("v0.8.0 — GET /file/:id: 만료·형식 오류·미존재·메서드 오류를 거부한다", async () => {
+  const { env, results } = makeEnv();
+
+  // 만료된 레코드(expires_at이 과거) → 404 + 키 삭제
+  const expiredId = newFileId();
+  await saveFile(env, {
+    file_id: expiredId,
+    filename: "old.txt",
+    mime: "text/plain",
+    size: 4,
+    data: base64Of("old!"),
+    created_at: Date.now() - 700_000,
+    expires_at: Date.now() - 1_000,
+  });
+  const expired = await call(env, { path: `/file/${expiredId}` });
+  assert.equal(expired.status, 404);
+  assert.equal(results.entries.has(fileKey(expiredId)), false, "만료 파일은 정리된다");
+
+  // 존재하지 않는 유효 형식 id → 404
+  assert.equal((await call(env, { path: `/file/${newFileId()}` })).status, 404);
+
+  // 형식 오류(대문자·짧음·기호) → 400
+  for (const bad of ["ABC", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcde", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "0123456789abcdef0123456789abcdef/extra"]) {
+    const response = await call(env, { path: `/file/${bad}` });
+    assert.ok(response.status === 400 || response.status === 404, `${bad} → ${response.status}`);
+  }
+  assert.equal((await call(env, { path: "/file/0123456789ABCDEF0123456789ABCDEF" })).status, 400);
+  assert.equal((await call(env, { path: "/file/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" })).status, 400);
+
+  // 메서드·인증
+  const uploaded = await jsonOf<{ file_id: string }>(await uploadText(env, "auth"));
+  assert.equal((await call(env, { method: "POST", path: `/file/${uploaded.file_id}` })).status, 405);
+  assert.equal((await call(env, { token: null, path: `/file/${uploaded.file_id}` })).status, 401);
+  assert.equal((await call(env, { token: "wrong-token", path: `/file/${uploaded.file_id}` })).status, 401);
+  assert.equal(results.counts.list, 0);
+});
+
+test("v0.8.0 — POST /cmd: upload_file(및 set_file_input 별칭) 인자 검증과 큐 저장(본문 없이 file_id만)", async () => {
+  const { env, cmdq } = makeEnv();
+  const baseArgs = {
+    file_id: UPLOAD_FILE_ID,
+    filename: "../../사진.png",
+    mime: "image/png",
+    selector: "#file-input",
+    timeout_ms: 20_000,
+  };
+
+  for (const [index, cmd] of ["upload_file", "set_file_input"].entries()) {
+    const response = await call(env, {
+      method: "POST",
+      path: "/cmd",
+      body: { id: `up-${index}`, cmd, args: cmd === "upload_file" ? baseArgs : { ...baseArgs, timeoutMs: undefined } },
+    });
+    assert.equal(response.status, 202, `${cmd} → ${response.status}`);
+  }
+  const queued = queueOf(cmdq) as { id: string; cmd: string; args: Record<string, unknown> }[];
+  assert.deepEqual(queued.map((item) => item.cmd), ["upload_file", "set_file_input"]);
+  assert.equal(queued[0].args.file_id, UPLOAD_FILE_ID);
+  assert.equal(queued[0].args.filename, "../../사진.png");
+  assert.equal("data" in queued[0].args, false, "큐에는 파일 본문이 들어가지 않는다");
+  assert.deepEqual(cmdq.keys(), [QUEUE_KEY], "명령은 여전히 단일 queue 키에만");
+
+  // timeoutMs 별칭 허용
+  const aliasTimeout = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: { id: "up-alias", cmd: "upload_file", args: { ...baseArgs, timeout_ms: undefined, timeoutMs: DEFAULT_UPLOAD_TIMEOUT_MS } },
+  });
+  assert.equal(aliasTimeout.status, 202);
+
+  // 잘못된 인자 → 400
+  const badCases: Record<string, unknown>[] = [
+    { ...baseArgs, file_id: "ABCDEF0123456789abcdef0123456789" },
+    { ...baseArgs, file_id: "abc" },
+    { ...baseArgs, file_id: 123 },
+    { ...baseArgs, filename: "" },
+    { ...baseArgs, filename: "a".repeat(MAX_UPLOAD_FILENAME_LENGTH + 1) },
+    { ...baseArgs, mime: "image/gif" },
+    { ...baseArgs, mime: "text/html" },
+    { ...baseArgs, selector: "" },
+    { ...baseArgs, selector: 42 },
+    { ...baseArgs, selector: "a".repeat(2_001) },
+    { ...baseArgs, timeout_ms: 999 },
+    { ...baseArgs, timeout_ms: 30_001 },
+    { ...baseArgs, timeout_ms: 15_000.5 },
+    { ...baseArgs, timeout_ms: "15000" },
+  ];
+  for (const [index, args] of badCases.entries()) {
+    const response = await call(env, { method: "POST", path: "/cmd", body: { id: `up-bad-${index}`, cmd: "upload_file", args } });
+    assert.equal(response.status, 400, `${JSON.stringify(args)} → ${response.status}`);
+  }
+
+  // upload_file은 batch 스텝이 아니다
+  const batch = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: { id: "up-batch", cmd: "batch", args: { steps: [{ type: "upload_file", ...baseArgs }] } },
+  });
+  assert.equal(batch.status, 400);
+
+  // 직접 검증 함수: 인자 없음/누락
+  assert.ok(validateUploadCommandArgs({}) !== null);
+  assert.ok(validateUploadCommandArgs(baseArgs) === null);
+  assert.equal(DEFAULT_UPLOAD_TIMEOUT_MS, 15_000);
+});
+
+test("v0.8.0 — 왕복: /upload → /cmd upload_file → /next → /file/:id → /result (전체 경로 list 0회, 본문은 큐에 없음)", async () => {
+  const { env, cmdq, results } = makeEnv();
+  const text = "왕복 테스트 문서 내용";
+  const uploaded = await jsonOf<{ file_id: string; filename: string; mime: string; size: number }>(
+    await uploadText(env, text, "report.txt", "text/plain"),
+  );
+
+  const cmd = await call(env, {
+    method: "POST",
+    path: "/cmd",
+    body: {
+      id: "rt-upload-1",
+      cmd: "upload_file",
+      args: { file_id: uploaded.file_id, filename: uploaded.filename, mime: uploaded.mime, selector: "input[type=file]" },
+    },
+  });
+  assert.equal(cmd.status, 202);
+
+  // 기기가 다음 명령을 꺼낸다 — 큐 응답에는 file_id만 있고 파일 본문은 없다.
+  const next = await call(env, { path: "/next" });
+  assert.equal(next.status, 200);
+  const nextBody = await jsonOf<{ command: { id: string; cmd: string; args: Record<string, unknown> } }>(next);
+  assert.equal(nextBody.command.cmd, "upload_file");
+  assert.equal(nextBody.command.args.file_id, uploaded.file_id);
+  assert.equal("data" in nextBody.command.args, false);
+
+  // 기기가 파일을 단발 조회한다.
+  const file = await call(env, { path: `/file/${uploaded.file_id}` });
+  assert.equal(file.status, 200);
+  const fileBody = await jsonOf<{ data: string; filename: string }>(file);
+  assert.equal(fileBody.data, base64Of(text));
+  assert.equal(fileBody.filename, "report.txt");
+  assert.equal((await call(env, { path: `/file/${uploaded.file_id}` })).status, 404);
+
+  // 결과를 보고한다.
+  const result = await call(env, {
+    method: "POST",
+    path: "/result",
+    body: { id: "rt-upload-1", cmd: "upload_file", ok: true, data: { file_id: uploaded.file_id, attached: true } },
+  });
+  assert.equal(result.status, 201);
+
+  assert.equal(cmdq.counts.list + results.counts.list, 0, "왕복 전체에서 KV list 0회");
+  assert.deepEqual(cmdq.keys(), [], "큐 키는 비워졌다(파일 본문이 큐에 들어간 적 없음)");
+  assert.equal(results.keys().some((key) => key.startsWith(FILE_PREFIX)), false, "파일 키는 소비 후 삭제됐다");
+});
+
+test("v0.8.0 — 파일 TTL은 60~600초로 클램프되고, 파일 저장 실패(put 오류)는 503으로 알린다", async () => {
+  const { env, results } = makeEnv();
+  env.FILE_TTL_SECONDS = "5";
+  const short = await jsonOf<{ ttlSeconds: number }>(await uploadText(env, "ttl"));
+  assert.equal(short.ttlSeconds, 60, "최소 60초");
+
+  env.FILE_TTL_SECONDS = "999999";
+  const long = await jsonOf<{ ttlSeconds: number }>(await uploadText(env, "ttl2"));
+  assert.equal(long.ttlSeconds, 600, "최대 600초");
+
+  // KV put 실패 → 503 (성공을 주장하지 않는다)
+  const { env: failing, results: failingResults } = makeEnv();
+  // 다음 put 키(file:... )를 실패시킨다 — file_id를 먼저 알 수 없으므로 put 자체를 막는다.
+  failingResults.failPutKeys.add(fileKey("x"));
+  const originalPut = failingResults.put.bind(failingResults);
+  failingResults.put = async (key: string, value: string, options?: { expirationTtl?: number }) => {
+    if (key.startsWith(FILE_PREFIX)) throw new Error("kv put limit");
+    return originalPut(key, value, options);
+  };
+  const failed = await uploadText(failing, "fail");
+  assert.equal(failed.status, 503);
+  assert.equal(failingResults.entries.size, 0);
+  assert.equal(results.counts.list, 0);
+});
+
+test("v0.8.0 — consumeFile 직접 호출: 저장→소비→소비 후 재호출은 null(같은 아이솔레이트)", async () => {
+  const { env, results } = makeEnv();
+  const id = newFileId();
+  await saveFile(env, {
+    file_id: id,
+    filename: "direct.txt",
+    mime: "text/plain",
+    size: 2,
+    data: base64Of("hi"),
+    created_at: Date.now(),
+    expires_at: Date.now() + 60_000,
+  });
+  const first = await consumeFile(env, id, Date.now());
+  assert.ok(first !== null);
+  assert.equal(first!.data, base64Of("hi"));
+  assert.equal(results.entries.has(fileKey(id)), false);
+  const getsAfter = results.counts.get;
+  const second = await consumeFile(env, id, Date.now());
+  assert.equal(second, null);
+  assert.equal(results.counts.get, getsAfter, "이미 소비한 id는 KV get 0회로 거부");
+  assert.equal(results.counts.list, 0);
 });

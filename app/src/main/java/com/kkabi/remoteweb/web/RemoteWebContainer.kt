@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
@@ -15,6 +16,7 @@ import android.webkit.CookieManager
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -23,6 +25,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.annotation.MainThread
+import com.kkabi.remoteweb.relay.UploadFilePolicy
 import com.kkabi.remoteweb.state.LightModePolicy
 import com.kkabi.remoteweb.state.RemoteWebState
 import com.kkabi.remoteweb.state.UrlCheck
@@ -32,6 +35,7 @@ import com.kkabi.remoteweb.state.UserAgentMode
 import com.kkabi.remoteweb.state.UserAgents
 import com.kkabi.remoteweb.state.WebHostAction
 import com.kkabi.remoteweb.state.WebHostPlan
+import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -105,6 +109,12 @@ object RemoteWebContainer {
     /** 재생성 복구가 겹치지 않게 막는 기. */
     private val recreating = AtomicBoolean(false)
 
+    /**
+     * v0.8.0 — `upload_file` 명령과 `onShowFileChooser` 사이의 대기 상태·임시 파일 정리.
+     * 장전(armed)한 파일을 파일 선택기 콜백에 넘기고, 콜백이 없거나 실패하면 반드시 `null`로 해제한다.
+     */
+    val fileUploads = FileUploadController()
+
     private class PageWaiter(
         val callback: (PageLoadEvent) -> Unit,
         val timeout: Runnable,
@@ -152,6 +162,11 @@ object RemoteWebContainer {
 
     fun install(context: Context) {
         appContext = context.applicationContext
+        // v0.8.0 — 지난 실행에서 남은 업로드 임시 파일(24시간 초과)을 앱 시작 시 정리한다.
+        runCatching {
+            val root = File(context.applicationContext.cacheDir, UploadFilePolicy.TEMP_DIR_NAME)
+            UploadFilePolicy.pruneOrphans(root, System.currentTimeMillis())
+        }
     }
 
     fun isInstalled(): Boolean = appContext != null
@@ -322,6 +337,44 @@ object RemoteWebContainer {
 
             override fun onCloseWindow(window: WebView?) {
                 // 팝업은 현재 창으로 옮겼으므로 닫을 창이 없다(재사용할 sink는 그대로 둔다).
+            }
+
+            /**
+             * 파일 선택기 요청(v0.8.0) — 사람이 없으므로 선택기를 띄우지 않고 콜백을 즉시 해제한다.
+             *
+             * - `upload_file` 명령이 미리 장전한 파일이 있으면 `Uri.fromFile`로 `ValueCallback`을 채우고
+             *   [FileUploadController.onDeliveryResult]로 성공/실패를 알린다(성공 시 60초 뒤 임시 파일 삭제 예약).
+             * - 장전된 파일이 없거나 이미 마감이 지났으면 `onReceiveValue(null)`로 **반드시 해제**하고 `true`를
+             *   돌려준다 — 그렇지 않으면 WebView 파일 선택기가 먹통(다음 요청도 콜백을 못 받음)이 된다.
+             */
+            override fun onShowFileChooser(
+                view: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: WebChromeClient.FileChooserParams?,
+            ): Boolean {
+                val callback = filePathCallback ?: return false
+                when (val decision = fileUploads.onShowFileChooser()) {
+                    is FileUploadController.ChooserDecision.Deliver -> {
+                        val pending = decision.pending
+                        val uri = Uri.fromFile(File(pending.path))
+                        val delivered = runCatching { callback.onReceiveValue(arrayOf(uri)) }.isSuccess
+                        fileUploads.onDeliveryResult(pending.fileId, delivered)
+                        if (delivered) {
+                            mainHandler.postDelayed(
+                                { fileUploads.purgeDueCleanups() },
+                                UploadFilePolicy.TEMP_DELETE_DELAY_MS,
+                            )
+                            Log.i(TAG, "파일 선택기에 업로드 파일 전달(file_id=${pending.fileId.take(8)}…)")
+                        } else {
+                            Log.w(TAG, "파일 선택기 콜백에 업로드 파일을 전달하지 못했습니다")
+                        }
+                    }
+                    FileUploadController.ChooserDecision.ReleaseNull -> {
+                        runCatching { callback.onReceiveValue(null) }
+                        Log.i(TAG, "파일 선택기 요청 자동 취소(대기 중인 업로드 없음)")
+                    }
+                }
+                return true
             }
         }
 
@@ -614,6 +667,8 @@ object RemoteWebContainer {
     /** 서비스 종료 시 한 번만. 쿠키를 저장한 뒤 WebView를 완전히 파괴한다(RAM 누수 방지). */
     @MainThread
     fun destroy() {
+        // v0.8.0 — 장전 중이거나 삭제 예약된 업로드 임시 파일을 모두 정리한다(콜백에는 실패 통지).
+        runCatching { fileUploads.cancelAll("WebView가 종료되었습니다") }
         val waiters = pageWaiters.toList()
         pageWaiters.clear()
         for (waiter in waiters) {

@@ -6,6 +6,8 @@
  *   POST /result     실행 결과 넣기        { id, cmd?, ok, data?, error?, process?, poll?, webview?, screen? } → { ok }
  *   GET  /result/:id 실행 결과 읽기        → { id, cmd, ok, data, error, at }
  *   GET  /status     마지막 관측 상태(v0.7.0) → { ok, alive, health, lastPollAt, lastCommandAt, lastCommandFinishedAt, lastErrorAt, mode, queueLen, process, poll, webview, screen, ageMs, source, kvEstimate }
+ *   POST /upload     원격 파일 올리기(v0.8.0)  { filename, mime, data(base64) } → { ok, file_id, filename, mime, size, ttlSeconds, expiresAt }
+ *   GET  /file/:id   원격 파일 단발 조회(v0.8.0) → { ok, file_id, filename, mime, size, data(base64) } · 읽고 즉시 삭제 · 없으면 404
  *   GET  /health     설정 확인(앱에서 연결 점검용) → { ok, service, time }
  *
  * 모든 경로가 `Authorization: Bearer <RELAY_TOKEN>`을 요구한다. 토큰이 틀리면 401.
@@ -22,15 +24,21 @@ import {
   type DeviceStatus,
 } from "./commands.ts";
 import {
+  consumeFile,
   enqueueCommand,
+  fileTtlSeconds,
+  newFileId,
   readRelayStatus,
   readResultWithSource,
   recordPoll,
   recordResult,
+  saveFile,
   saveResult,
   takeNextCommand,
   type Env,
+  type StoredFile,
 } from "./store.ts";
+import { FILE_ID_PATTERN, MAX_UPLOAD_BODY_BYTES, parseUploadInput } from "./upload.ts";
 
 export type { Env } from "./store.ts";
 
@@ -77,15 +85,18 @@ function deviceStatusOf(request: Request, url: URL | null, source: Record<string
   });
 }
 
-async function readJsonBody(request: Request): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
+async function readJsonBody(
+  request: Request,
+  maxBytes: number = MAX_BODY_BYTES,
+): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
   const declared = Number.parseInt(request.headers.get("content-length") ?? "", 10);
-  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+  if (Number.isFinite(declared) && declared > maxBytes) {
     return { ok: false, response: fail(413, "본문이 너무 큽니다") };
   }
 
   const text = await request.text();
   if (text.length === 0) return { ok: false, response: fail(400, "요청 본문이 비어 있습니다") };
-  if (text.length > MAX_BODY_BYTES) return { ok: false, response: fail(413, "본문이 너무 큽니다") };
+  if (text.length > maxBytes) return { ok: false, response: fail(413, "본문이 너무 큽니다") };
 
   try {
     return { ok: true, value: JSON.parse(text) };
@@ -193,6 +204,89 @@ export default {
         );
       }
       return json(outcome.result, 200, outcome.source ? { "x-result-source": outcome.source } : {});
+    }
+
+    // ---- POST /upload : 원격 파일 올리기(v0.8.0) -------------------------
+    // 파일 본문(base64)은 큐가 아니라 RESULTS KV의 `file:<file_id>` 임시 키에만 둔다.
+    if (path === "/upload") {
+      if (method !== "POST") return fail(405, "method_not_allowed", { allow: "POST" });
+
+      const body = await readJsonBody(request, MAX_UPLOAD_BODY_BYTES);
+      if (!body.ok) return body.response;
+
+      const parsed = parseUploadInput(body.value);
+      if (!parsed.ok) return fail(parsed.status, parsed.error);
+
+      const now = Date.now();
+      const ttl = fileTtlSeconds(env);
+      const record: StoredFile = {
+        file_id: newFileId(),
+        filename: parsed.value.filename,
+        mime: parsed.value.mime,
+        size: parsed.value.size,
+        data: parsed.value.data,
+        created_at: now,
+        expires_at: now + ttl * 1000,
+      };
+      try {
+        await saveFile(env, record);
+      } catch {
+        // KV put 한도 초과·일시 오류 — 파일을 잃었으니 성공으로 보고하지 않는다.
+        return fail(503, "파일 저장소에 저장하지 못했습니다 — 잠시 뒤 다시 시도하세요");
+      }
+      return json(
+        {
+          ok: true,
+          file_id: record.file_id,
+          filename: record.filename,
+          mime: record.mime,
+          size: record.size,
+          ttlSeconds: ttl,
+          expiresAt: record.expires_at,
+        },
+        201,
+      );
+    }
+
+    // ---- GET /file/:id : 원격 파일 단발 조회(v0.8.0) ----------------------
+    // 읽자마자 키를 삭제한다(소비). 없거나 만료·이미 소비된 파일은 404.
+    if (path.startsWith("/file/")) {
+      if (method !== "GET") return fail(405, "method_not_allowed", { allow: "GET" });
+
+      let id: string;
+      try {
+        id = decodeURIComponent(path.slice("/file/".length));
+      } catch {
+        return fail(400, "file_id가 올바르지 않습니다");
+      }
+      if (!FILE_ID_PATTERN.test(id)) {
+        return fail(400, "file_id가 올바르지 않습니다(32자리 소문자 16진수)");
+      }
+
+      let file: StoredFile | null;
+      try {
+        file = await consumeFile(env, id, Date.now());
+      } catch {
+        return fail(503, "파일 저장소에서 읽지 못했습니다 — 잠시 뒤 다시 시도하세요");
+      }
+      if (file === null) {
+        return json(
+          {
+            ok: false,
+            error: "not_found",
+            hint: "파일이 없거나 만료되었거나 이미 사용되었습니다(단발 조회 — 한 번 받으면 삭제됩니다).",
+          },
+          404,
+        );
+      }
+      return json({
+        ok: true,
+        file_id: file.file_id,
+        filename: file.filename,
+        mime: file.mime,
+        size: file.size,
+        data: file.data,
+      });
     }
 
     // ---- GET /status : 마지막 관측 상태(v0.7.0) --------------------------
