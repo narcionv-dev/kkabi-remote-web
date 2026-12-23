@@ -5,7 +5,19 @@
     <color name="badge_running">#1F8A4C</color>
     <color name="badge_standby">#2F6FD0</color>
     <color name="badge_error">#B3352F</color>
+    <color name="badge_paused">#8A6500</color>
     <color name="badge_text">#FFFFFF</color>
+
+    <!-- v0.8.2 상태 칩(작은 알약) 배경색 — 칩마다 색으로 구분한다. -->
+    <color name="chip_ok">#1E6B45</color>
+    <color name="chip_info">#1F5A9E</color>
+    <color name="chip_warn">#8A6500</color>
+    <color name="chip_muted">#3A444E</color>
+    <color name="chip_text">#E6EDF3</color>
+
+    <!-- v0.8.2 연결 테스트 결과 글자색 -->
+    <color name="test_ok">#5FD08A</color>
+    <color name="test_fail">#FF8A80</color>
 
     <!-- 카드·웹 영역 -->
     <color name="card_bg">#1A1F26</color>

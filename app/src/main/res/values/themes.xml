@@ -5,4 +5,34 @@
         <item name="colorAccent">#42A5F5</item>
         <item name="android:windowBackground">#101418</item>
     </style>
+
+    <!-- v0.8.2 상태 카드의 작은 상태 칩(알약 모양, 배경색은 코드에서 tint). -->
+    <style name="Widget.KkabiRemoteWeb.Chip" parent="">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:background">@drawable/bg_badge</item>
+        <item name="android:paddingStart">8dp</item>
+        <item name="android:paddingTop">2dp</item>
+        <item name="android:paddingEnd">8dp</item>
+        <item name="android:paddingBottom">2dp</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:ellipsize">end</item>
+        <item name="android:textColor">@color/chip_text</item>
+        <item name="android:textSize">11sp</item>
+    </style>
+
+    <!-- v0.8.2 카드 안의 작은 글자 동작(자세히 · 일시정지 · 전체화면). -->
+    <style name="Widget.KkabiRemoteWeb.SmallAction" parent="">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:background">?android:attr/selectableItemBackgroundBorderless</item>
+        <item name="android:clickable">true</item>
+        <item name="android:focusable">true</item>
+        <item name="android:paddingStart">8dp</item>
+        <item name="android:paddingTop">6dp</item>
+        <item name="android:paddingEnd">8dp</item>
+        <item name="android:paddingBottom">6dp</item>
+        <item name="android:textColor">@color/text_secondary</item>
+        <item name="android:textSize">12sp</item>
+    </style>
 </resources>

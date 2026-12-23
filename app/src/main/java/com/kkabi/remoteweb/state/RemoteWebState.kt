@@ -56,6 +56,11 @@ data class RemoteSnapshot(
      * 토렌트 엔진이 없거나 작업이 없으면 `null`(문구로는 "토렌트: 없음").
      */
     val torrentSummary: TorrentSummary? = null,
+    /**
+     * v0.8.2 — 앱 화면에서만 누르는 **일시정지**: 서비스·WebView·재생은 그대로 두고 명령 폴링만
+     * 멈춘 상태. 이때는 원격 명령을 받지 않는다(앱 화면의 `재개` 또는 서비스 재시작으로 풀린다).
+     */
+    val paused: Boolean = false,
 ) {
     val running: Boolean get() = phase == ServicePhase.RUNNING || phase == ServicePhase.STARTING
 

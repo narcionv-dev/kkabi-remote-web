@@ -2,6 +2,57 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-24 · v0.8.2 UI/UX 다듬기 (`0.8.2` / `versionCode 12`) · `feat/v082-ui-ux-polish`
+
+**범위**: `main` `39ec33a`(v0.8.1) 기준 **UI/UX 전용** 개선 — ① 첫 화면 WebView 넓히기(상세 패널 기본 접힘), ② 릴레이 설정 창(연결 테스트·토큰 보기/숨기기), ③ 상태 칩 색 구분·최근 명령 5줄 타임라인, ④ 원탭 전체화면, ⑤ 앱 화면 전용 일시정지/재개 · Wi‑Fi/모바일/오프라인 칩 · `needs_login` 배너 골격(노션 「리모트웹」 UI/UX 안전 항목 반영).
+**유지 제약(검증됨)**: `worker/`·`contracts/`·`AndroidManifest.xml` **0줄 변경**(권한 7종·위험 권한 0), `RelayPoller.kt`·`FgsTypePlan.kt`·`UploadFilePolicy.kt` **0줄 변경**, `dataSync`/`mediaPlayback` FGS 분류 그대로, `RemoteWebContainer.attachTo()` 부착/분리 구조와 기존 모든 뷰 ID 보존. PR 단계이므로 APK 전달 없음. **`WebSocket Hibernation API` 전환은 다음 `v0.9.0` PR 4 범위다.**
+
+### ① 첫 화면 WebView 넓히기 — `PanelPlan` · `activity_main.xml`
+
+- `PanelPlan.detailsCollapsed()` 기본값을 **접힘(`true`)**으로 바꿨다. 기존 상세 8줄(`urlLine`·`titleLine`·`playbackLine`·`lastCommandLine`·`relayLine`·`pollLine`·`modeLine`·`torrentLine`)은 지우지 않고 `detailsPanel` 안에 그대로 두며 `자세히 ▾ / 접기 ▴` 토글로 보인다(선택은 `UiPanelStore`에 저장).
+- 상태 카드: 배지 + 상태 칩(2줄) + 요약 2줄(`summaryPollLine`·`summaryCommandLine`) + 작은 동작 글자(`자세히`·`일시정지`·`전체화면`)로 여백·폰트 위계 정리.
+
+### ② 릴레이 설정 창 — `dialog_relay_settings.xml` · `RelayClient` · `RelayConnectionCheck`
+
+- **원탭 `연결 테스트`**: 저장 전 입력 URL·토큰(비웠으면 저장된 토큰)으로 `GET /status`를 단발 호출(`RelayClient.status()`, 연결 5초·읽기 8초, Bearer). 결과 한 줄 — 정상 연결(HTTP 200) / 인증 오류(401·403) / 주소·네트워크 오류 / 시간 초과 / 기타 오류. 테스트 중 버튼 비활성으로 중복 클릭 방지, 창을 닫으면 세대 번호로 늦은 결과 무시, 단일 스레드 실행기 정리. **토큰·URL 원문은 결과 문구·로그에 넣지 않는다**(순수 로직 `RelayConnectionCheck`로 테스트). `RelayClient`의 IOException 처리에 `SocketTimeoutException` → "시간 초과" 구분을 추가했다.
+- **토큰 보기/숨기기**: `relayTokenInput` 옆 `보기/숨기기` 토글로 `textPassword ↔ textVisiblePassword` 전환(기본 숨김, 커서는 끝으로).
+
+### ③ 상태 칩 · 최근 명령 5줄 — `StatusChipPlan` · `NetworkLink` · `RecentCommandTimeline`
+
+- 상태 칩을 낱개 색상 알약으로 분리: `chipState`(릴레이 연결됨=초록/미설정=회색) · `chipScreen`(화면 유지=파랑/OFF=회색) · `chipMode`(활성=파랑/절전=호박) · `chipNetwork`(Wi‑Fi=초록/모바일=파랑/유선=파랑/오프라인=호박). `StatusText.stateChips()`는 같은 라벨을 ` · `로 이은 한 줄 그대로 유지(기존 테스트 그대로 통과).
+- **네트워크 칩**은 기존 `ACCESS_NETWORK_STATE` 권한만으로 `ConnectivityManager.activeNetwork`의 Capability를 render 때마다 읽는다(새 권한 0, 백그라운드 리스너 없음). 모바일 자동 일시정지 옵션은 후속 PR 후보로 남긴다.
+- `detailsPanel` 안에 **최근 명령 최대 5줄**(`recentCommandsText`, `HH:mm:ss · 명령명 · 결과/상태`) 미니 타임라인. 기존 `RingLog`의 `COMMAND_PICKUP`·`RESULT_SUCCESS`·`RESULT_FAILED`·`RESULT_QUEUED`만 해석하며 **명령 이름은 `CommandName.label` 허용 목록으로만** 바꾸고(모르는 이름은 `명령`), `detail` 문자열은 화면에 쓰지 않는다 → 토큰·인자 payload 미표시.
+
+### ④ 원탭 전체화면 — `PanelPlan.chrome` · `controlsChip`
+
+- 상태 카드의 `전체화면` 글자를 누르면 ① 상태 카드 · ② 주소 줄 · ③ 동작 줄 · ④ 설정 패널(+ 메모리 저장소 경고)을 모두 숨기고 `webArea` 위쪽 여백도 없앤다. 웹 영역 안 `webHost`의 **형제**인 반투명 `컨트롤 보기` 칩(우상단)으로 1탭 복귀(뒤로가기로도 복귀). 전체화면 값은 회전에는 `onSaveInstanceState`로 유지, 앱 재시작에는 일반 화면으로 돌아온다.
+
+### ⑤ 앱 화면 전용 일시정지/재개 · `needs_login` 배너 골격 (노션 UI/UX 안전 항목)
+
+- **일시정지/재개**: `RemoteService`의 로컬 인텐트 `ACTION_PAUSE`/`ACTION_RESUME`이 기존 `stopPolling()`/`startPolling()` 게이트만 재사용해 **명령 폴링만** 멈추고 다시 켠다. 서비스·WebView·재생·알림·전원 상태는 유지, `RelayPoller.kt` 0줄. `RemoteSnapshot.paused` → 배지 `일시정지`(호박), 폴링 요약 `폴링 · 일시정지됨(명령 수행 안 함)`, 버튼 문구 `일시정지 ↔ 재개`(실행 중에만 활성). 일시정지 중 다른 인텐트가 들어와도 폴링을 되살리지 않는다. 서비스 정리(`cleanup`)·중지 시 일시정지는 풀린다.
+- **`needs_login` 안내 배너 골격**: 상태 카드 아래 `needsLoginBanner`(`visibility="gone"`) — `로그인 필요 — 큐 일시정지됨` + `로그인 열기`/`재개` 버튼 자리와 문자열만 추가. 백엔드(`needs_login` 감지·큐 일시정지)는 후속 PR 7에서 연결한다.
+
+### 버전·문서
+
+- `app/build.gradle.kts` `versionCode 11 → 12`, `versionName "0.8.1" → "0.8.2"`.
+
+### 검증 결과
+
+| 항목 | 결과 |
+| --- | --- |
+| `./gradlew testDebugUnitTest` (Gradle 8.9 / JDK 17) | 통과 — **538/538**(0 실패: 신규 `StatusChipPlanTest` 4 · `NetworkLinkPlanTest` 4 · `RecentCommandTimelineTest` 9 · `RelayConnectionCheckTest` 9 · `PanelPlanTest` +2 · `StatusBadgePlanTest` +3 · `StatusTextUiTest` +1) |
+| `./gradlew lintDebug` | 통과 — **0 errors**, 8 warnings(기준과 동일: GradleDependency 3·DiscouragedApi·ChromeOsAbiSupport·SetJavaScriptEnabled·DataExtractionRules·ObsoleteSdkInt) |
+| `./gradlew assembleDebug` | 통과 — 35,402,315 bytes, `versionCode 12` / `versionName 0.8.2`(로컬 검증용 — 전달 없음) |
+| 권한·매니페스트 | `aapt2 dump permissions`: 앱 권한 7종 유지(위험 권한 0), `AndroidManifest.xml` 변경 0줄 |
+| 금지 파일 | `worker/`·`contracts/`·`AndroidManifest.xml`·`RelayPoller.kt`·`FgsTypePlan.kt`·`UploadFilePolicy.kt` **0줄 변경** |
+| 기존 뷰 ID | `activity_main.xml`·`dialog_relay_settings.xml` 기존 ID 전부 보존(누락 0) |
+
+### 남은 미확인 (실기기 — 모두 `미확인`)
+
+- 실기기 레이아웃(좁은 화면 360dp에서 상태 칩 2줄·동작 글자 줄바꿈·겹침), 터치 타깃 크기(작은 글자 동작 `자세히`·`일시정지`·`전체화면`·`컨트롤 보기`), 다크모드/밝은 테마 표시.
+- 실제 릴레이 서버에 대한 `연결 테스트` 동작(정상 200·401·네트워크 오류·시간 초과) — **`미확인`**(단위 테스트는 응답 분류만 검증).
+- 전체화면 전환/복귀·회전 유지, 일시정지 중 폴링 정지와 `재개` 복귀, `needs_login` 배너는 골격만(후속 PR).
+
 ## 2026-12-23 · v0.8.1 비차단 가드 3건 (`0.8.1` / `versionCode 11`) · `fix/v081-upload-guards`
 
 **범위**: 노션 「리모트웹」 `[까비]`(주민균 님 확정)·`[Muse]` 회신에 따른 2순위(v0.8.0 비차단 가드 3건) + 통합 개발 지시서 PR 1 기준. `main` `9cff71b`(v0.8.0) 기준, `v0.9.0` SQLite Durable Objects 전환과 독립.

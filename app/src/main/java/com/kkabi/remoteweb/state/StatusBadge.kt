@@ -19,6 +19,9 @@ enum class BadgeTone {
 
     /** 연결 오류(빨강) — 릴레이 응답이 실패하고 있다. */
     ERROR,
+
+    /** v0.8.2 일시정지(호박색) — 앱 화면에서 명령 폴링을 잠시 멈춘 상태. */
+    PAUSED,
 }
 
 /**
@@ -35,6 +38,8 @@ enum class StatusBadge(val label: String, val tone: BadgeTone) {
     RUNNING("실행 중", BadgeTone.RUNNING),
     STANDBY("절전", BadgeTone.STANDBY),
     ERROR("연결 오류", BadgeTone.ERROR),
+
+    PAUSED("일시정지", BadgeTone.PAUSED),
 }
 
 object StatusBadgePlan {
@@ -44,6 +49,7 @@ object StatusBadgePlan {
         relayConfigured = snapshot.relayConfigured,
         standby = snapshot.standby,
         pollPhase = snapshot.poll?.phase,
+        paused = snapshot.paused,
     )
 
     /**
@@ -51,6 +57,7 @@ object StatusBadgePlan {
      *
      * - 멈췄거나 정리 중 → [StatusBadge.STOPPED]
      * - 시작 중 → [StatusBadge.STARTING]
+     * - 앱 화면에서 일시정지 → [StatusBadge.PAUSED] (명령을 받지 않는다는 사실을 먼저 알린다)
      * - 실행 중인데 릴레이가 설정되지 않음 → [StatusBadge.WAITING] ("연결 대기" — 명령을 받을 수 없다)
      * - 저전력 대기 → [StatusBadge.STANDBY] (오류보다 모드를 먼저 알려 준다: 30초 폴링이 정상 동작)
      * - 폴링이 실패 중 → [StatusBadge.ERROR]
@@ -61,9 +68,11 @@ object StatusBadgePlan {
         relayConfigured: Boolean,
         standby: Boolean,
         pollPhase: PollPhase?,
+        paused: Boolean = false,
     ): StatusBadge = when {
         phase == ServicePhase.IDLE || phase == ServicePhase.STOPPING -> StatusBadge.STOPPED
         phase == ServicePhase.STARTING -> StatusBadge.STARTING
+        paused -> StatusBadge.PAUSED
         !relayConfigured -> StatusBadge.WAITING
         standby -> StatusBadge.STANDBY
         pollPhase == PollPhase.ERROR -> StatusBadge.ERROR

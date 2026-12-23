@@ -55,6 +55,38 @@ class StatusBadgePlanTest {
     }
 
     @Test
+    fun `앱 화면에서 일시정지하면 일시정지 배지`() {
+        val badge = StatusBadgePlan.badge(
+            ServicePhase.RUNNING,
+            relayConfigured = true,
+            standby = false,
+            pollPhase = PollPhase.ERROR,
+            paused = true,
+        )
+        assertEquals(StatusBadge.PAUSED, badge)
+        assertEquals("일시정지", badge.label)
+        assertEquals(BadgeTone.PAUSED, badge.tone)
+    }
+
+    @Test
+    fun `멈춘 서비스는 일시정지보다 중지 배지가 먼저다`() {
+        assertEquals(
+            StatusBadge.STOPPED,
+            StatusBadgePlan.badge(ServicePhase.IDLE, relayConfigured = true, standby = false, pollPhase = null, paused = true),
+        )
+    }
+
+    @Test
+    fun `스냅샷의 paused 값을 그대로 쓴다`() {
+        val snapshot = RemoteSnapshot(
+            phase = ServicePhase.RUNNING,
+            relayConfigured = true,
+            paused = true,
+        )
+        assertEquals(StatusBadge.PAUSED, StatusBadgePlan.badge(snapshot))
+    }
+
+    @Test
     fun `정상 폴링은 실행 중 배지`() {
         assertEquals(
             StatusBadge.RUNNING,
