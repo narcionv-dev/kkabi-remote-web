@@ -14,6 +14,7 @@ import kotlin.contracts.contract
  * 속도·KV 절약(v0.6.0): `batch`(여러 스텝 묶음 실행)·`light_mode`(이미지 로딩 차단)
  * 원격 토렌트(v0.5.0 PR A — 계약·검증, 실행은 PR B): `torrent_add`·`torrent_status`·
  * `torrent_pause`·`torrent_resume`·`torrent_remove`
+ * 원격 파일 업로드(v0.8.0): `upload_file` — 같은 동작의 별칭 `set_file_input`
  */
 enum class CommandName(val wire: String) {
     OPEN("open"),
@@ -36,6 +37,8 @@ enum class CommandName(val wire: String) {
     TORRENT_PAUSE("torrent_pause"),
     TORRENT_RESUME("torrent_resume"),
     TORRENT_REMOVE("torrent_remove"),
+    UPLOAD_FILE("upload_file"),
+    SET_FILE_INPUT("set_file_input"),
     ;
 
     val label: String
@@ -60,6 +63,7 @@ enum class CommandName(val wire: String) {
             TORRENT_PAUSE -> "토렌트 일시정지"
             TORRENT_RESUME -> "토렌트 재개"
             TORRENT_REMOVE -> "토렌트 제거"
+            UPLOAD_FILE, SET_FILE_INPUT -> "원격 파일 업로드"
         }
 
     /** 화면·WebView가 필요 없는 명령인가(서비스 상태만 바꾸는 전원 제어). */
@@ -70,6 +74,10 @@ enum class CommandName(val wire: String) {
     val isTorrentCommand: Boolean
         get() = this == TORRENT_ADD || this == TORRENT_STATUS || this == TORRENT_PAUSE ||
             this == TORRENT_RESUME || this == TORRENT_REMOVE
+
+    /** 원격 파일 업로드 명령인가(`upload_file`·별칭 `set_file_input`). */
+    val isUploadFileCommand: Boolean
+        get() = this == UPLOAD_FILE || this == SET_FILE_INPUT
 
     companion object {
         fun fromWire(raw: String?): CommandName? {
@@ -135,6 +143,18 @@ data class RelayCommand(
 
     /** `torrent_remove`의 파일 삭제 여부(기본 false — 파일 보존). */
     val torrentDeleteFiles: Boolean get() = args.bool("deleteFiles") ?: false
+
+    /** `upload_file`의 Worker 임시 파일 id(32자리 소문자 16진수). */
+    val uploadFileId: String? get() = args.str("file_id")?.trim()?.takeIf { it.isNotEmpty() }
+
+    /** `upload_file`이 WebView에 건넬 파일 이름(정제 전 원본). */
+    val uploadFilename: String? get() = args.str("filename")?.trim()?.takeIf { it.isNotEmpty() }
+
+    /** `upload_file`의 정규화된 MIME(화이트리스트 통과 값). 허용 외면 null. */
+    val uploadMime: String? get() = UploadFilePolicy.normalizeMime(args.str("mime"))
+
+    /** `upload_file`의 파일 선택기 대기 상한(ms, `timeout_ms` 또는 `timeoutMs`, 기본 15초·최대 30초). */
+    val uploadTimeoutMs: Long get() = UploadFilePolicy.resolveTimeoutMs(args)
 
     val x: Int? get() = args.num("x")?.toInt()
     val y: Int? get() = args.num("y")?.toInt()
@@ -353,6 +373,7 @@ object CommandParser {
                 "torrent_remove의 deleteFiles는 true/false여야 합니다"
             else -> null
         }
+        CommandName.UPLOAD_FILE, CommandName.SET_FILE_INPUT -> UploadFilePolicy.validateCommandArgs(command.args)
     }
 
     private fun validateCoordinateSpace(command: RelayCommand): String? {

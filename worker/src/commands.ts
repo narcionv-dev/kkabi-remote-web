@@ -6,6 +6,8 @@
  * 잘못된 요청은 저장하지 않고 400으로 돌려 이유를 알려 준다.
  */
 
+import { validateUploadCommandArgs } from "./upload.ts";
+
 export const ALLOWED_COMMANDS = [
   "open",
   "click",
@@ -27,6 +29,9 @@ export const ALLOWED_COMMANDS = [
   "torrent_pause",
   "torrent_resume",
   "torrent_remove",
+  // v0.8.0 — 원격 파일 업로드(파일은 POST /upload → file:<id> 임시 키, 명령에는 file_id만)
+  "upload_file",
+  "set_file_input",
 ] as const;
 
 export type CommandName = (typeof ALLOWED_COMMANDS)[number];
@@ -89,6 +94,12 @@ export const TORRENT_COMMANDS: readonly CommandName[] = [
   "torrent_resume",
   "torrent_remove",
 ];
+
+/**
+ * 원격 파일 업로드 명령(v0.8.0) — `upload_file`이 본명이고 `set_file_input`은 같은 동작의 별칭이다.
+ * `batch` 스텝으로는 넣지 않는다(파일 선택기 콜백을 기다리는 대화형 명령이라 순차 스텝에 맞지 않음).
+ */
+export const UPLOAD_FILE_COMMANDS: readonly CommandName[] = ["upload_file", "set_file_input"];
 
 /** 마그넷 URI 상한(문자). */
 export const MAX_MAGNET_URI_LENGTH = 4_096;
@@ -624,6 +635,10 @@ export function validateArgs(cmd: CommandName, args: Record<string, unknown>): s
       }
       return null;
     }
+    case "upload_file":
+    case "set_file_input":
+      // v0.8.0 — 원격 파일 업로드(파일은 POST /upload 로 먼저 올리고, 명령에는 file_id·메타만).
+      return validateUploadCommandArgs(args);
     case "state":
     case "screenshot":
     case "wake":

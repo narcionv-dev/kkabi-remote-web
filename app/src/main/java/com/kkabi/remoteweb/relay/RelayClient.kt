@@ -1,5 +1,6 @@
 package com.kkabi.remoteweb.relay
 
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -31,6 +32,18 @@ class RelayClient(
 
     fun health(): RelayResponse = request("GET", "/health", null)
 
+    /**
+     * v0.8.0 — 원격 파일 업로드 단발 조회(`GET /file/:id`, Bearer).
+     * 파일은 한 번 받으면 Worker에서 삭제되므로 404는 만료·이미 소비로 안내한다.
+     */
+    fun fetchFile(fileId: String): RelayResponse {
+        val response = request("GET", "/file/$fileId", null)
+        if (response is RelayResponse.Failed && response.status == 404) {
+            return RelayResponse.Failed("파일을 찾지 못했습니다(만료되었거나 이미 사용됨)", retryable = false, status = 404)
+        }
+        return response
+    }
+
     private fun request(method: String, path: String, body: String?): RelayResponse {
         if (!base.startsWith("https://", ignoreCase = true)) {
             return RelayResponse.Failed("릴레이 주소는 https:// 여야 합니다", retryable = false)
@@ -59,7 +72,10 @@ class RelayClient(
             }
 
             val status = connection.responseCode
-            val text = readBody(connection, status)
+            val text = readBody(connection, status, MAX_RESPONSE_BYTES)
+            if (status in 200..299 && text == null) {
+                return RelayResponse.Failed("응답이 너무 큽니다", retryable = false, status = status)
+            }
             classify(status, text)
         } catch (e: IOException) {
             // 메시지에 URL·헤더를 넣지 않는다. 원인 종류만 남긴다.
@@ -71,9 +87,20 @@ class RelayClient(
         }
     }
 
-    private fun readBody(connection: HttpURLConnection, status: Int): String? {
+    private fun readBody(connection: HttpURLConnection, status: Int, maxBytes: Int): String? {
         val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-        return stream?.use { it.readBytes().toString(Charsets.UTF_8) }
+        if (stream == null) return ""
+        stream.use { input ->
+            val out = ByteArrayOutputStream()
+            val chunk = ByteArray(16 * 1024)
+            while (true) {
+                val read = input.read(chunk)
+                if (read < 0) break
+                if (out.size() + read > maxBytes) return null
+                out.write(chunk, 0, read)
+            }
+            return out.toByteArray().toString(Charsets.UTF_8)
+        }
     }
 
     private fun classify(status: Int, text: String?): RelayResponse = when {
@@ -87,5 +114,9 @@ class RelayClient(
     companion object {
         const val CONNECT_TIMEOUT_MILLIS = 10_000
         const val READ_TIMEOUT_MILLIS = 20_000
+
+        /** 응답 본문 상한 — 결과(최대 8MB)·업로드 파일 base64(약 5.6MB)를 담을 여유.
+         *  이상이면 통째로 읽지 않고 실패로 닫는다(메모리 보호). */
+        const val MAX_RESPONSE_BYTES = 12 * 1024 * 1024
     }
 }

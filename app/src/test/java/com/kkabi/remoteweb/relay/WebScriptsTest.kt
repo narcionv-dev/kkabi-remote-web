@@ -137,4 +137,27 @@ class WebScriptsTest {
         val attacked = WebScripts.tapSelectorScript(attack)
         assertTrue(attacked.contains(WebScripts.quote(attack)))
     }
+
+    @Test
+    fun `fileChooserTriggerScript는 selector를 클릭하거나 없으면 첫 file input을 클릭한다`() {
+        val withSelector = WebScripts.fileChooserTriggerScript("#upload-btn")
+        assertTrue(withSelector.contains(WebScripts.quote("#upload-btn")))
+        assertTrue(withSelector.contains("document.querySelector"))
+        assertTrue(withSelector.contains("el.click()"))
+        assertTrue(withSelector.contains("'disabled'"))
+        assertTrue(withSelector.contains("'not_found'"))
+        assertTrue(withSelector.contains("\"selector\""))
+        assertFalse(withSelector.contains("\n"))
+
+        val without = WebScripts.fileChooserTriggerScript(null)
+        assertTrue(without.contains("input[type=file]"))
+        assertTrue(without.contains("\"first_file_input\""))
+        assertTrue(without.contains("el.click()"))
+        assertFalse(without.contains("\n"))
+
+        // selector 주입 방어 — 악의적 문자열도 따옴표로 감싼 리터럴로만 들어간다.
+        val attack = "\");alert(document.cookie);//"
+        val attacked = WebScripts.fileChooserTriggerScript(attack)
+        assertTrue(attacked.contains(WebScripts.quote(attack)))
+    }
 }

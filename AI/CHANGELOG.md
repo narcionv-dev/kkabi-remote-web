@@ -2,6 +2,56 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-23 · v0.8.0 원격 파일 업로드 (`0.8.0` / `versionCode 10`) · `feat/v080-remote-file-upload`
+
+**범위**: 주민균(`@joomingyun7`) 님 피클 요청 — 원격 파일 업로드 기능. `main` `c72b0e4`(v0.7.1) 기준.
+**유지 제약**: `AndroidManifest.xml` 변경 0줄(권한 **7종** 유지 — 저장소 권한 추가 없음, `SYSTEM_ALERT_WINDOW`·`AccessibilityService`·`READ_SMS` 없음), 기존 `queue`/`/status`/`/result`/`oled` 계약·`KV.list()` 0회·동적 폴링·Bearer 인증 그대로. PR 단계이므로 APK 전달 없음.
+
+### Worker (릴레이)
+
+- **`worker/src/upload.ts` 신규** — 업로드 검증 정책(순수 함수): MIME 화이트리스트(`image/jpeg`·`image/png`·`image/webp`·`application/pdf`·`text/plain`), 원본 4MB 상한(`MAX_UPLOAD_FILE_BYTES`, base64 약 5.6MB·본문 약 5.7MB 상한), 엄격한 표준 base64 검사(O(n) 문자 훑기 — 큰 문자열 정규식 역추적 회피), `sanitizeFileName`(마지막 경로 조각만·제어문자 제거·`< > : " | ? *`→`_`·앞뒤 점/공백 제거·비면 `file`·확장자 지키며 120자), `validateUploadCommandArgs`(`file_id` `^[a-f0-9]{32}$`·`filename` 1~255자·`mime`·`selector?`·`timeout_ms?`/`timeoutMs` 1,000~30,000 정수).
+- **`POST /upload`** — Bearer 인증, 본문 `{ filename, mime, data(base64) }` → `201 { ok, file_id, filename, mime, size, ttlSeconds, expiresAt }`. `file_id`는 `crypto.getRandomValues` 16바이트(128비트) 소문자 16진수 32자리. 파일은 **`RESULTS` KV의 `file:<file_id>` 키에만** `expirationTtl`(기본 600초, `FILE_TTL_SECONDS` 60~600 클램프)로 저장 — 명령 큐 `queue` JSON 배열에는 넣지 않는다. MIME·base64 오류 400, 용량 초과 413, 저장(put) 실패 503, 메서드 405.
+- **`GET /file/:id`** — Bearer 인증, `consumeFile`로 **읽자마자 키 삭제(단발)** → `200 { ok, file_id, filename, mime, size, data }`. 없거나 만료·이미 소비된 파일은 `404 { ok:false, error:"not_found", hint }`. 잘못된 id 형식 400, 405.
+- **`worker/src/store.ts`** — `FILE_PREFIX`/`fileKey`/`newFileId`/`saveFile`/`consumeFile`, `RelayRuntime.claimedFiles`(아이솔레이트 메모리, 상한 512). 동시 소비 경합 방어: KV를 읽기 **전에** `claimedFiles`에 동기 표시 → 같은 아이솔레이트의 동시 `GET /file/:id` 둘 중 하나만 200, 다른 하나는 KV 호출 0회로 404. 삭제가 실패하면 파일을 내려보내지 않고 claim을 풀어 503. `list`는 여전히 0회.
+- **`worker/src/commands.ts`/`contracts/commands.json`** — `ALLOWED_COMMANDS` 20→22종(`upload_file`·`set_file_input` 별칭), `validateArgs` 연결, 계약 버전 `0.8.0`. `batch` 스텝 목록은 그대로(upload_file은 대화형이라 제외). `worker/package.json` 0.8.0.
+- 테스트 13개 추가 — 파일명 정제·MIME·base64 경계(정확히 4MiB 통과, 4MiB+ 거부), `/upload` 201/400/413/401/503·TTL 클램프, `/file/:id` 단발 조회·동시 경합(하나만 200, get 1·delete 1)·만료/형식/405, `upload_file`·`set_file_input` 인자 검증과 큐 저장(본문 없이 `file_id`만), `/upload → /cmd → /next → /file → /result` 왕복(큐에 본문 0·list 0회) — **100/100**.
+
+### Android (WebView `onShowFileChooser`)
+
+- **`relay/UploadFilePolicy.kt` 신규** — 순수 Kotlin 정책: 파일명 정제·MIME 화이트리스트·`upload_file` 인자 검증·`timeout_ms` 해석·순수 표준 base64 디코드(4MB 상한)·`parseDownloadResponse`(`GET /file/:id` JSON의 `file_id` 일치·MIME·크기·base64 재검증)·`stageFile`(앱 캐시 `cacheDir/remote_upload/<file_id>/<정제된 이름>`, 정규화 경로가 임시 폴더 밖이면 거부)·`deleteStagedFile`(파일 + 빈 폴더, 폴더 밖 거부)·`pruneOrphans`(24시간 초과 고아 정리).
+- **`relay/UploadFileDownloader.kt` 신규** — `RemoteFileDownloader` 인터페이스(테스트 주입용) + `RelayFileDownloader`(설정 URL·Keystore 토큰으로 `GET /file/:id`, KV 최종일관성 대비 404는 최대 2회 더 1초·2초 간격 재확인, 토큰·URL 비노출).
+- **`web/FileUploadController.kt` 신규** — `upload_file` ↔ `onShowFileChooser` 대기 상태(한 번에 하나): `arm`/`Busy`, `onShowFileChooser`→`Deliver` 또는 `ReleaseNull`, `onDeliveryResult`(성공 시 60초 뒤 삭제 예약, 실패 시 즉시 삭제), `expire`(타임아웃 — 즉시 삭제·실패 보고), `cancelActive`(JS 트리거 실패), `cancelAll`(WebView 종료), `purgeDueCleanups`.
+- **`relay/RelayCommand.kt`** — `CommandName.UPLOAD_FILE`("upload_file")·`SET_FILE_INPUT`("set_file_input", 별칭), `isUploadFileCommand`, 접근자(`uploadFileId`·`uploadFilename`·`uploadMime`·`uploadTimeoutMs`), `CommandParser.validate` 2차 검증.
+- **`relay/RelayClient.kt`** — `fetchFile(fileId)`(404 → 만료/소비 안내), 응답 본문 상한 12MB(`MAX_RESPONSE_BYTES`, 초과 시 통째로 읽지 않고 실패).
+- **`relay/WebCommandRunner.kt`** — `uploadFile()`: IO 데몬 스레드(`upload-file`)로 내려받기(30초 상한) → MIME 일치·4MB 재검증 → 캐시 저장 → 컨트롤러 `arm` → `WebScripts.fileChooserTriggerScript(selector)` 실행 → `onShowFileChooser`가 콜백을 채우면 `{ file_id, filename, mime, size, attached:true }` 성공, 타임아웃(`timeout_ms`, 최대 30초)이면 `expire`로 실패·삭제. 결과에 파일 본문·토큰 없음.
+- **`relay/WebScripts.kt`** — `fileChooserTriggerScript(selector?)`: selector 요소(`input[type=file]` 또는 숨긴 파일 입력을 여는 업로드 버튼·label) 클릭, 없으면 첫 `input[type=file]`(숨김 포함) 클릭. 요소 없음·비활성·클릭 실패는 `{ ok:false, code, reason }`.
+- **`web/RemoteWebContainer.kt`** — `WebChromeClient.onShowFileChooser` 오버라이드: 장전된 파일이 있으면 `Uri.fromFile`로 `ValueCallback<Array<Uri>>` 즉시 전달(성공 시 60초 뒤 정리 예약), 없거나 마감·실패면 **`onReceiveValue(null)`로 반드시 해제**하고 `true` 반환(먹통 방지). `install()`에서 24시간 초과 고아 파일 정리, `destroy()`에서 `cancelAll`(임시 파일 전부 삭제).
+- **`app/build.gradle.kts`** — `versionCode 10` · `versionName "0.8.0"`.
+- 테스트 31개 추가(기준 461 → **492**) — `UploadFilePolicyTest`(16: 파일명 정제·경로 탈출·MIME/용량 거부·base64·`upload_file` 인자·다운로드 응답 검증·임시 저장/정리/24시간 고아), `UploadFileCommandTest`(5: `upload_file`·`set_file_input` 파싱, accessor, 잘못된 인자 14종 400, batch 스텝 거부), `FileUploadControllerTest`(9: `onShowFileChooser` Deliver/ReleaseNull·Busy·시간 초과·전달 실패·JS 취소·cancelAll·60초 뒤 삭제·`timeout_ms` 클램프), `WebScriptsTest`(+1 스크립트 주입 방어) · `TorrentCommandParserTest`(22종으로 기대값 갱신).
+
+### 검증 결과 (검증된 항목)
+
+| 항목 | 결과 |
+| --- | --- |
+| Worker `npm run typecheck` | 통과 — `tsc --noEmit`(src·test) |
+| Worker `npm test` | 통과 — **100/100**(기준 87 + 신규 13) |
+| `./gradlew testDebugUnitTest` (Gradle 8.9 / JDK 17 오프라인) | 통과 — **492/492**(기준 461 + 신규 31) |
+| `./gradlew lintDebug` | 통과 — **0 errors**, 5 warnings(기준과 동일: DiscouragedApi·ChromeOsAbiSupport·SetJavaScriptEnabled·DataExtractionRules·ObsoleteSdkInt) |
+| `./gradlew assembleDebug` | 통과 — 35,343,564 bytes (`versionCode 10` / `versionName 0.8.0`, 로컬 검증용 — 전달 없음) |
+| 권한·매니페스트 | `AndroidManifest.xml` 변경 0줄 — 앱 권한 7종 유지(INTERNET·ACCESS_NETWORK_STATE·FOREGROUND_SERVICE·FOREGROUND_SERVICE_DATA_SYNC·FOREGROUND_SERVICE_MEDIA_PLAYBACK·POST_NOTIFICATIONS·WAKE_LOCK), 저장소 권한 0 |
+| `KV.list()` 0회 | Worker·Android 업로드 경로에 `list` 호출 없음. 테스트의 `FakeKV.list()`는 호출 시 즉시 throw — 업로드·단발 조회·왕복 테스트 모두 `list` 0회 확인 |
+| 업로드 본문이 큐에 안 들어감 | `/upload` 후 `CMDQ.keys()` 비어 있음, `/next` 응답 `command.args`에 `data` 없음(`file_id`만) |
+| 비밀값 비노출 | `GET /file/:id` 응답·결과 `data`·로그에 토큰 없음. `RelayFileDownloader`는 예외/로그에 URL·토큰을 넣지 않음. 결과 `data`에 파일 본문 없음 |
+| RAM·임시 파일 정리 정적 점검 | 성공 시 60초 뒤 `purgeDueCleanups`, 실패·취소·시간 초과·`destroy` 즉시 삭제, 앱 시작 시 24시간 초과 고아 정리, 업로드 컨트롤러는 한 번에 1건만(추가 파일은 Busy로 거부·삭제) |
+
+### 남은 위험·한계
+
+1. **KV 최종일관성** — `POST /upload` 직후 기기의 `GET /file/:id`가 다른 아이솔레이트 지연으로 잠시 404를 볼 수 있다(기존 결과 반영 실측 45~105초). 앱은 404를 최대 3회(1·2초 간격) 확인하므로, 지연이 그보다 길면 업로드 후 수 초 뒤 명령을 보내거나 다시 시도해야 한다. Worker KV 단일 키 설계의 한계로 문서에 남긴다.
+2. **다중 아이솔레이트 동시 소비 창** — KV에 CAS가 없어 서로 다른 아이솔레이트가 정확히 동시에 같은 `file_id`를 읽으면 둘 다 200일 이론적 창이 남는다(같은 아이솔레이트는 `claimedFiles`로 차단, 128비트 랜덤 id·600초 TTL·Bearer 인증으로 완화).
+3. **`Uri.fromFile` + `allowFileAccess=false`** — WebView `onShowFileChooser` 콜백에 `file://` Uri를 넘긴다. 일반적으로 WebView가 앱 권한으로 읽지만, 일부 기기·WebView 버전이 거부하면 `FileProvider`(`content://`)로 바꿔야 한다 — 실기기 확인 항목.
+4. **프로그램적 `.click()`** — `input[type=file]`에 대한 JS `click()`이 사용자 제스처 없이 파일 선택기를 여는 것은 Chromium/WebView에서 일반적이나, 사이트가 별도 제스처 검사를 하거나 iframe 내부 입력이면 `not_found`·타임아웃이 될 수 있다(이 경우 원격이 먼저 모달을 열거나 selector를 지정).
+5. 업로드 파일은 Worker `RESULTS` KV에 최대 10분 보존된다(단발 소비 전까지). 민감 문서는 명령 실행 직후 소비하도록 한다.
+
 ## 2026-12-22 · v0.7.1 무인 안정화 (`0.7.1` / `versionCode 9`) · `feat/v071-unattended-stability`
 
 **범위**: `kkabi-remote-web v0.7.1 무인 안정화 개발 프롬프트`(1,062줄) — P0(필수) + P1(핵심) 구현, P2는 관찰 유틸·테스트 계획만. `main` `4c002b7`(`v0.7.0`) 기준.

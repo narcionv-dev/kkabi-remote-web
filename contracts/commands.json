@@ -1,5 +1,5 @@
 {
-  "contractVersion": "0.7.1",
+  "contractVersion": "0.8.0",
   "description": "kkabi-remote-web Android ↔ Worker 명령 계약 단일 진실 공급원. 새 명령을 추가하면 이 파일 · worker/src/commands.ts · app RelayCommand/BatchPolicy 를 함께 고치고, 양쪽 단위 테스트(CommandContractTest · worker.test.ts)가 이 파일과의 불일치를 실패로 잡는다.",
   "allowed": [
     "open",
@@ -21,7 +21,9 @@
     "torrent_status",
     "torrent_pause",
     "torrent_resume",
-    "torrent_remove"
+    "torrent_remove",
+    "upload_file",
+    "set_file_input"
   ],
   "batchStepCommands": [
     "open",

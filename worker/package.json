@@ -1,6 +1,6 @@
 {
   "name": "kkabi-remote-web-relay",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "private": true,
   "description": "까비 리모트 웹 중계 Worker — 명령 큐(/cmd·/next)와 결과 저장(/result)을 담당합니다.",
   "type": "module",

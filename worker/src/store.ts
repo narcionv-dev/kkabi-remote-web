@@ -39,6 +39,8 @@ export interface Env {
   RELAY_TOKEN: string;
   COMMAND_TTL_SECONDS?: string;
   RESULT_TTL_SECONDS?: string;
+  /** v0.8.0 — 원격 파일 업로드 임시 키 TTL(초, 60~600으로 클램프). */
+  FILE_TTL_SECONDS?: string;
 }
 
 export const DEFAULT_COMMAND_TTL_SECONDS = 120;
@@ -49,6 +51,10 @@ export const DEFAULT_RESULT_TTL_SECONDS = 600;
  * 같은 결과를 여러 번 조회해도 KV get은 첫 1회만 나간다.
  */
 export const RESULT_CACHE_TTL_SECONDS = 300;
+/** v0.8.0 — 업로드 임시 파일 TTL(초): 기본 600초(10분), 최소 60초, 최대 600초. */
+export const DEFAULT_FILE_TTL_SECONDS = 600;
+export const MIN_FILE_TTL_SECONDS = 60;
+export const MAX_FILE_TTL_SECONDS = 600;
 const MAX_MEMORY_RESULTS = 128;
 /**
  * 대기 명령 상한(v0.5.0 PR A).
@@ -60,6 +66,11 @@ export const MAX_QUEUE_LENGTH = 32;
 /** 대기 명령 전체를 담는 단일 키. `list` 없이 여기만 읽고 쓴다. */
 export const QUEUE_KEY = "queue";
 export const RESULT_PREFIX = "result:";
+/**
+ * v0.8.0 — 원격 파일 업로드 임시 키 접두사. 파일 본문은 `RESULTS` KV의 `file:<file_id>` 키에만 두고
+ * 명령 큐(`queue`)에는 넣지 않는다. 단발 조회(`GET /file/:id`)가 읽자마자 삭제한다.
+ */
+export const FILE_PREFIX = "file:";
 /** Cloudflare KV `expirationTtl`의 최소값(초). 이보다 작으면 put이 거부된다. */
 const MIN_KV_TTL_SECONDS = 60;
 
@@ -74,6 +85,14 @@ export function commandTtlSeconds(env: Env): number {
 
 export function resultTtlSeconds(env: Env): number {
   return positiveInt(env.RESULT_TTL_SECONDS, DEFAULT_RESULT_TTL_SECONDS);
+}
+
+/** 파일 임시 키 TTL(초) — 기본 600초, 60~600초로 클램프한다(긴 보존 금지). */
+export function fileTtlSeconds(env: Env): number {
+  return Math.min(
+    MAX_FILE_TTL_SECONDS,
+    Math.max(MIN_FILE_TTL_SECONDS, positiveInt(env.FILE_TTL_SECONDS, DEFAULT_FILE_TTL_SECONDS)),
+  );
 }
 
 /** KV 키 자체의 TTL — 만료 정리를 기다리지 않고 키가 통째로 사라지게 한다. */
@@ -164,6 +183,8 @@ export interface RelayRuntime {
   device: DeviceStatus;
   queueLen: number | null;
   kv: KvCounters;
+  /** v0.8.0 — 이 아이솔레이트가 이미 소비(claim)한 file_id → 소비 시각(ms). 같은 id 재소비 방어. */
+  claimedFiles: Map<string, number>;
 }
 
 /** KV 네임스페이스 바인딩별 런타임 상태(테스트의 새 env와 섞이지 않게 WeakMap). */
@@ -183,6 +204,7 @@ export function runtimeFor(env: Env): RelayRuntime {
       device: { ...UNKNOWN_DEVICE_STATUS },
       queueLen: null,
       kv: { get: 0, put: 0, delete: 0, list: 0, since: Date.now() },
+      claimedFiles: new Map<string, number>(),
     };
     runtimes.set(key, runtime);
   }
@@ -701,4 +723,117 @@ export async function readResultWithSource(env: Env, id: string): Promise<ReadRe
 
 export async function readResult(env: Env, id: string): Promise<RelayResult | null> {
   return (await readResultWithSource(env, id)).result;
+}
+
+// ---- 원격 파일 업로드 임시 저장(v0.8.0) --------------------------------------
+//
+// `POST /upload`가 파일 본문(base64)을 `RESULTS` KV의 `file:<file_id>` 키에 짧은 TTL로 저장하고,
+// `GET /file/:id`가 한 번 읽어 곧바로 삭제한다. 명령 큐(`queue`)에는 파일이 들어가지 않는다.
+// `list`는 여기서도 쓰지 않는다(get·put·delete만).
+
+export interface StoredFile {
+  file_id: string;
+  filename: string;
+  mime: string;
+  size: number;
+  /** 원본 바이트의 표준 base64 문자열. */
+  data: string;
+  created_at: number;
+  expires_at: number;
+}
+
+/** 16바이트 랜덤(128비트) 소문자 16진수 32자리 — 충돌·예측이 불가능하게 한다. */
+export function newFileId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
+  return out;
+}
+
+export function fileKey(id: string): string {
+  return `${FILE_PREFIX}${id}`;
+}
+
+export async function saveFile(env: Env, file: StoredFile): Promise<void> {
+  await kvPut(env, "RESULTS", fileKey(file.file_id), JSON.stringify(file), {
+    expirationTtl: fileTtlSeconds(env),
+  });
+}
+
+function parseStoredFile(raw: string): StoredFile | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const candidate = parsed as Partial<StoredFile>;
+  if (typeof candidate.file_id !== "string" || candidate.file_id.length === 0) return null;
+  if (typeof candidate.filename !== "string" || candidate.filename.length === 0) return null;
+  if (typeof candidate.mime !== "string" || candidate.mime.length === 0) return null;
+  if (typeof candidate.size !== "number" || !Number.isFinite(candidate.size) || candidate.size <= 0) return null;
+  if (typeof candidate.data !== "string" || candidate.data.length === 0) return null;
+  if (typeof candidate.created_at !== "number" || !Number.isFinite(candidate.created_at)) return null;
+  if (typeof candidate.expires_at !== "number" || !Number.isFinite(candidate.expires_at)) return null;
+  return {
+    file_id: candidate.file_id,
+    filename: candidate.filename,
+    mime: candidate.mime,
+    size: candidate.size,
+    data: candidate.data,
+    created_at: candidate.created_at,
+    expires_at: candidate.expires_at,
+  };
+}
+
+const MAX_CLAIMED_FILES = 512;
+const CLAIM_RETENTION_MS = (MAX_FILE_TTL_SECONDS + 60) * 1000;
+
+function pruneClaimedFiles(claims: Map<string, number>, now: number): void {
+  if (claims.size <= MAX_CLAIMED_FILES) return;
+  for (const [id, at] of claims) {
+    if (now - at > CLAIM_RETENTION_MS) claims.delete(id);
+  }
+  while (claims.size > MAX_CLAIMED_FILES) {
+    const oldest = claims.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    claims.delete(oldest);
+  }
+}
+
+/**
+ * 파일을 단발 소비한다 — 한 번 읽으면 즉시 삭제하고, 없거나 만료·이미 소비된 파일은 `null`(404).
+ *
+ * 동시 소비 경합 방어:
+ * - KV를 읽기 **전에** 이 아이솔레이트의 `claimedFiles`에 id를 동기적으로 표시한다. 같은 아이솔레이트로
+ *   동시에 들어온 두 `GET /file/:id`는 하나만 KV를 읽고 성공하며, 다른 하나는 KV 호출 0회로 404가 된다.
+ * - 삭제(`kvDelete`)가 실패하면 파일을 내려보내지 않고 claim을 풀어 재시도할 수 있게 한다(예외 → 503).
+ * - 서로 다른 아이솔레이트가 정확히 동시에 같은 키를 읽는 창은 KV에 CAS가 없어 남는다
+ *   (128비트 랜덤 id·600초 TTL·Bearer 인증으로 완화 — worker/README.md "단발 조회의 한계").
+ */
+export async function consumeFile(env: Env, id: string, now: number = Date.now()): Promise<StoredFile | null> {
+  const runtime = runtimeFor(env);
+  if (runtime.claimedFiles.has(id)) return null;
+  runtime.claimedFiles.set(id, now);
+  pruneClaimedFiles(runtime.claimedFiles, now);
+
+  const raw = await kvGet(env, "RESULTS", fileKey(id));
+  if (raw === null) return null;
+
+  const file = parseStoredFile(raw);
+  if (file === null || file.expires_at <= now) {
+    await kvDelete(env, "RESULTS", fileKey(id));
+    return null;
+  }
+
+  try {
+    // 읽고 나서 삭제한다 — 삭제에 성공한 뒤에만 돌려준다(단발 보장).
+    await kvDelete(env, "RESULTS", fileKey(id));
+  } catch (error) {
+    runtime.claimedFiles.delete(id);
+    throw error;
+  }
+  return file;
 }
