@@ -24,6 +24,7 @@ import com.kkabi.remoteweb.web.RemoteSettings
 import com.kkabi.remoteweb.web.RemoteWebContainer
 import com.kkabi.remoteweb.web.ScreenCapture
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -34,6 +35,32 @@ import kotlin.math.roundToInt
 /** 명령 실행기. [RelayPoller]가 폴링 스레드에서 부르고, 구현이 메인 스레드로 옮겨 실행한다. */
 interface CommandRunner {
     fun run(command: RelayCommand, callback: (CommandOutcome) -> Unit)
+
+    /**
+     * 실행 중인 명령을 취소한다(v0.8.1 — poller 안전 타임아웃·서비스 중지 때 부른다).
+     * 반환값은 취소할 실행을 찾았는지. 기본 구현은 할 일 없음(false).
+     */
+    fun cancel(commandId: String): Boolean = false
+}
+
+/** 실행 중인 명령 하나의 취소 창구 — 어느 스레드에서 불려도 안전하다. */
+private class CancelSlot {
+    @Volatile
+    private var action: (() -> Unit)? = null
+
+    @Volatile
+    private var cancelled: Boolean = false
+
+    /** 나중에 등록된 취소 동작. 이미 취소됐으면 즉시 실행한다. */
+    fun set(newAction: () -> Unit) {
+        action = newAction
+        if (cancelled) runCatching { newAction() }
+    }
+
+    fun cancel() {
+        cancelled = true
+        action?.let { runCatching { it() } }
+    }
 }
 
 /**
@@ -64,8 +91,16 @@ class WebCommandRunner(
     private val fileDownloader: RemoteFileDownloader = RelayFileDownloader(context),
 ) : CommandRunner {
 
+    /** 실행 중인 명령 id별 취소 창구(v0.8.1) — 결과가 한 번 닫히면 지운다. */
+    private val cancelSlots = ConcurrentHashMap<String, CancelSlot>()
+
     override fun run(command: RelayCommand, callback: (CommandOutcome) -> Unit) {
-        val once = OnceCallback(callback)
+        val slot = CancelSlot()
+        cancelSlots[command.id] = slot
+        val once = OnceCallback(delegate = { outcome ->
+            cancelSlots.remove(command.id)
+            callback(outcome)
+        })
         mainHandler.post {
             try {
                 execute(command, once)
@@ -73,6 +108,12 @@ class WebCommandRunner(
                 once.fail("실행 오류(${t.javaClass.simpleName})")
             }
         }
+    }
+
+    override fun cancel(commandId: String): Boolean {
+        val slot = cancelSlots.remove(commandId) ?: return false
+        slot.cancel()
+        return true
     }
 
     private fun execute(command: RelayCommand, once: OnceCallback, allowLightRetry: Boolean = true) {
@@ -144,6 +185,10 @@ class WebCommandRunner(
         val timeoutMs = command.uploadTimeoutMs
         val selector = command.selector
         val uploads = RemoteWebContainer.fileUploads
+        val cancelled = AtomicBoolean(false)
+        val stagedFile = AtomicReference<File?>(null)
+        val cacheDir = context.cacheDir
+        val cacheRoot = File(cacheDir, UploadFilePolicy.TEMP_DIR_NAME)
 
         // 다운로드 타임아웃 시 작업 스레드를 인터럽트해 404 재시도 백오프(Thread.sleep)를 즉시 끊는다.
         val downloadThread = AtomicReference<Thread?>(null)
@@ -153,6 +198,23 @@ class WebCommandRunner(
             onTimeout = { downloadThread.get()?.interrupt() },
             reason = { "파일 내려받기 시간 초과" },
         )
+
+        // v0.8.1 — poller 가드 타임아웃·서비스 중지로 취소되면 내려받기 스레드를 끊고,
+        // 장전된 업로드는 메인 스레드에서 취소한다(임시 파일 즉시 삭제 + 늦은 파일 선택기는 null 해제).
+        cancelSlots[command.id]?.set {
+            cancelled.set(true)
+            downloadThread.get()?.interrupt()
+            downloadCancel()
+            mainHandler.post {
+                stagedFile.get()?.let { UploadFilePolicy.deleteStagedFile(cacheRoot, it) }
+                uploads.cancelActive(fileId, "명령 실행이 취소되었습니다")
+            }
+        }
+        if (cancelled.get()) {
+            once.fail("명령 실행이 취소되었습니다")
+            return
+        }
+
         uploadExecutor.execute {
             downloadThread.set(Thread.currentThread())
             val result = runCatching { fileDownloader.download(fileId) }.getOrElse { error ->
@@ -160,7 +222,7 @@ class WebCommandRunner(
             }
             downloadThread.set(null)
             mainHandler.post {
-                if (once.isDelivered()) {
+                if (cancelled.get() || once.isDelivered()) {
                     downloadCancel()
                     return@post
                 }
@@ -171,21 +233,20 @@ class WebCommandRunner(
                     }
                     is UploadFilePolicy.DownloadResult.Ok -> {
                         downloadCancel()
-                        if (once.isDelivered()) return@post
+                        if (cancelled.get() || once.isDelivered()) return@post
                         if (result.mime != requestedMime) {
                             once.fail("내려받은 파일 형식(${result.mime})이 명령의 mime($requestedMime)과 다릅니다")
                             return@post
                         }
-                        val cacheDir = context.cacheDir
-                        val root = File(cacheDir, UploadFilePolicy.TEMP_DIR_NAME)
                         val sanitized = UploadFilePolicy.sanitizeFileName(result.filename.ifBlank { requestedName })
                         val staged = UploadFilePolicy.stageFile(cacheDir, fileId, sanitized, result.bytes)
                         if (staged == null) {
                             once.fail("임시 파일을 저장하지 못했습니다")
                             return@post
                         }
-                        if (once.isDelivered()) {
-                            UploadFilePolicy.deleteStagedFile(root, staged)
+                        stagedFile.set(staged)
+                        if (cancelled.get() || once.isDelivered()) {
+                            UploadFilePolicy.deleteStagedFile(cacheRoot, staged)
                             return@post
                         }
                         val arm = uploads.arm(
@@ -211,7 +272,7 @@ class WebCommandRunner(
                         }
                         when (arm) {
                             is FileUploadController.ArmResult.Busy -> {
-                                UploadFilePolicy.deleteStagedFile(root, staged)
+                                UploadFilePolicy.deleteStagedFile(cacheRoot, staged)
                                 once.fail("다른 파일 업로드가 진행 중입니다")
                             }
                             is FileUploadController.ArmResult.Armed -> {

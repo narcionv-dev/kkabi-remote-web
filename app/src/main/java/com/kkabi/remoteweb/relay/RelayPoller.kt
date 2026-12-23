@@ -99,14 +99,24 @@ sealed class RelayStatus {
  * - **Android 폴링은 WebView·JS 타이머와 완전히 분리**된다: 자기 스레드([HandlerThread])의
  *   `HttpURLConnection`으로만 돌고, 명령 실행은 [CommandRunner]가 메인 스레드로 넘긴다.
  *   WebView가 멈추거나(=`state` 타임아웃 fallback·watchdog) 재생성 중이어도 `GET /next`와 결과 보고는
- *   계속된다. 명령이 아무리 오래도 **poller 스레드의 안전 타임아웃**([commandGuardTimeoutMillis])이
- *   걸려 있어 메인이 멈춰도 TIMEOUT 결과를 한 번 보내고 다음 폴링으로 넘어간다.
+ *   계속된다. 명령이 아무리 오래도 **poller 스레드의 안전 타임아웃**이 걸려 있어 메인이 멈춰도
+ *   TIMEOUT 결과를 한 번 보내고 다음 폴링으로 넘어간다. 타임아웃 값은 [CommandGuardPolicy]가
+ *   명령별로 정한다(v0.8.1: 일반 45초, `upload_file`은 다운로드 60초+선택기 30초를 덮는 95초,
+ *   `expiresAt`이 있으면 남은 시간을 넘지 않음). 타임아웃으로 닫을 때는 [CommandRunner.cancel]로
+ *   실행기 쪽 작업(업로드 다운로드·선택기 대기)도 취소해 선택기 콜백 `null` 해제·임시 파일 정리를
+ *   맡긴다.
  * - 간격은 [DynamicPollPolicy]를 따른다: 명령 실행 중이거나 마지막 명령 완료 뒤 **30초 유예 창**
  *   (`activeUntil`) 안이면 0.75초, 유휴면 7초, 저전력 대기(`sleep`·`standby`)면 30초.
  * - **commandId ACK(v0.7.0 P0-3)**: `QUEUED → RECEIVED → RUNNING → SUCCEEDED/FAILED/TIMEOUT/CANCELLED/EXPIRED`를
  *   [CommandAckTracker]에 로컬로만 기록하고(전이마다 Worker에 쓰지 않는다), 최종 결과만 `POST /result` **1회**로
  *   보낸다. 같은 id는 다시 실행하지 않는다(idempotency). `expiresAt`이 지난 명령은 실행하지 않고 `EXPIRED`로
  *   실패 보고한다.
+ * - **v0.8.1 명령 처리 흐름(가드 정합)**: 명령 수신(`onReceived`) → **인자 검증**([CommandParser.validate] —
+ *   `upload_file`은 [UploadFilePolicy.validateCommandArgs]까지, 실패하면 RUNNING·가드 없이 FAILED) →
+ *   **실행 가능 확인**(중복 id는 재실행 없이 기존 결과 재전송, `expiresAt` 지남은 EXPIRED) → **타임아웃 설정**
+ *   ([CommandGuardPolicy]: 일반 45초·업로드 95초, `expiresAt`이 있으면 남은 시간 이하) → **실행**([CommandRunner.run]) →
+ *   성공/실패/타임아웃(가드가 먼저면 [CommandRunner.cancel]로 실행기 취소 후 TIMEOUT) → **상태 기록**
+ *   ([CommandAckTracker] + 결과 `POST /result` 1회).
  * - `GET /next`와 `POST /result`에는 선택 기기 상태 힌트([DeviceHints])를 실어 Worker `/status`가 생존을
  *   판별하게 돕는다.
  * - 성공하면 다음 간격으로, 대기 명령이 없으면(204) 같은 규칙으로 다시 확인한다.
@@ -141,6 +151,10 @@ class RelayPoller(
     /** 지금 명령을 실행 중인가. */
     @Volatile
     private var executing: Boolean = false
+
+    /** 지금 실행기로 넘긴 명령 id(없으면 null) — 타임아웃·중지 때 [CommandRunner.cancel]에 쓴다. */
+    @Volatile
+    private var activeCommandId: String? = null
 
     /** 마지막 설정의 대기 여부 — [currentIntervalMillis] 기본값 판단용. */
     @Volatile
@@ -202,6 +216,9 @@ class RelayPoller(
 
     fun stop() {
         running.set(false)
+        // 실행 중이던 명령은 실행기 쪽 작업도 취소한다(업로드 스레드 인터럽트·장전 파일 정리).
+        activeCommandId?.let { runCatching { runner.cancel(it) } }
+        activeCommandId = null
         // 아직 끝나지 않은 명령은 CANCELLED로 닫는다(다음 세션에서 새 tracker).
         for (record in ackTracker.snapshot()) {
             if (!record.state.terminal) ackTracker.cancel(record.id, "서비스 중지", clock())
@@ -348,6 +365,15 @@ class RelayPoller(
                     reportOnly(clientFor(config), command, outcome, ack, httpStatus)
                     return
                 }
+                // 인자 검증을 타임아웃 설정·실행 전에 한다(잘못된 upload_file 인자 등은 RUNNING 없이 FAILED로 닫림).
+                // 실행기([WebCommandRunner])도 같은 검증을 한 번 더 한다(Worker 응답을 믿지 않는 2차 검증).
+                val invalid = CommandParser.validate(command)
+                if (invalid != null) {
+                    val outcome = CommandOutcome.Failure(invalid)
+                    val ack = ackTracker.onFinished(command.id, AckState.FAILED, invalid, clock())
+                    reportOnly(clientFor(config), command, outcome, ack, httpStatus)
+                    return
+                }
                 runCommand(clientFor(config), command, httpStatus)
             }
         }
@@ -370,17 +396,22 @@ class RelayPoller(
 
     private fun runCommand(client: RelayClient, command: RelayCommand, httpStatus: Int) {
         executing = true
+        activeCommandId = command.id
         ackTracker.onRunning(command.id, clock())
         onStatus(RelayStatus.Executing(command.cmd, System.currentTimeMillis(), httpStatus))
         val settled = AtomicBoolean(false)
         val workerHandler = handler
+        val guardMillis = CommandGuardPolicy.effectiveTimeoutMillis(command, clock(), commandGuardTimeoutMillis)
 
         // poller 스레드의 안전 타임아웃 — 메인/WebView가 멈춰도 TIMEOUT 결과를 한 번 보내고 다음 폴링으로 간다.
         val guard = object : Runnable {
             override fun run() {
                 if (settled.compareAndSet(false, true)) {
+                    activeCommandId = null
+                    // 업로드처럼 취소 가능한 명령은 실행기 쪽 작업도 중단한다(스레드 인터럽트·장전 파일 정리).
+                    runCatching { runner.cancel(command.id) }
                     val outcome = CommandOutcome.Failure(
-                        "명령 실행 시간 초과(안전 타임아웃 ${commandGuardTimeoutMillis}ms)",
+                        "명령 실행 시간 초과(안전 타임아웃 ${guardMillis}ms)",
                         timedOut = true,
                     )
                     val ack = ackTracker.onFinished(command.id, AckState.TIMEOUT, outcome.error, clock())
@@ -388,10 +419,11 @@ class RelayPoller(
                 }
             }
         }
-        workerHandler?.postDelayed(guard, commandGuardTimeoutMillis.coerceAtLeast(1L))
+        workerHandler?.postDelayed(guard, guardMillis.coerceAtLeast(1L))
 
         runner.run(command) { outcome ->
             if (settled.compareAndSet(false, true)) {
+                activeCommandId = null
                 workerHandler?.removeCallbacks(guard)
                 val ack = ackTracker.finishFromOutcome(command.id, outcome, clock())
                 val dispatch = Runnable { onCommandSettled(client, command, outcome, ack, httpStatus) }
@@ -419,6 +451,9 @@ class RelayPoller(
         ack: CommandAckRecord?,
         httpStatus: Int,
     ) {
+        // 서비스 중지 뒤 늦게 도착한 콜백은 결과를 보내지 않고 버린다(중지 시 ACK는 이미 CANCELLED).
+        if (!running.get()) return
+        activeCommandId = null
         executing = false
         val now = System.currentTimeMillis()
         activeUntilMillis = DynamicPollPolicy.activeUntil(clock())
@@ -592,7 +627,10 @@ class RelayPoller(
         const val MIN_INTERVAL_MILLIS = DynamicPollPolicy.MIN_INTERVAL_MILLIS
         /** 호환 별칭 — 활성 모드의 유휴 간격(예전 `POLL_INTERVAL_MILLIS` 자리, 이제 7초). */
         const val POLL_INTERVAL_MILLIS = IDLE_INTERVAL_MILLIS
-        /** 한 명령이 poller 안에서 붙잡힐 수 있는 최대 시간 — 넘기면 TIMEOUT으로 닫는다(batch 30초 상한 + 여유). */
+        /**
+         * 일반 명령이 poller 안에서 붙잡힐 수 있는 최대 시간 — 넘기면 TIMEOUT으로 닫는다(batch 30초 상한 + 여유).
+         * `upload_file`·`set_file_input`은 [CommandGuardPolicy.UPLOAD_EXECUTION_BUDGET_MILLIS](95초)를 쓴다.
+         */
         const val MAX_COMMAND_EXECUTION_MILLIS = 45_000L
         /** v0.7.1 — 한 tick에서 대기열 결과를 재전송하는 최대 건수(긴 막힘 방지). */
         const val MAX_FLUSH_PER_TICK = 5

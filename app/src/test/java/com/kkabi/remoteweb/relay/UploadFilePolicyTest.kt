@@ -141,6 +141,47 @@ class UploadFilePolicyTest {
     }
 
     @Test
+    fun `v0_8_1 — 제어문자·짝 없는 서로게이트·혼합 MIME·허용 밖 키·본문을 거부한다`() {
+        // 정상 경계값은 통과한다.
+        assertNull(UploadFilePolicy.validateCommandArgs(validArgs() + ("filename" to "a".repeat(UploadFilePolicy.MAX_FILENAME_LENGTH))))
+        assertNull(UploadFilePolicy.validateCommandArgs(validArgs() + ("selector" to "a".repeat(UploadFilePolicy.MAX_SELECTOR_LENGTH))))
+        assertNull(UploadFilePolicy.validateCommandArgs(validArgs() + ("size" to 1)))
+        assertNull(UploadFilePolicy.validateCommandArgs(validArgs() + ("size" to UploadFilePolicy.MAX_FILE_BYTES)))
+        assertNull(UploadFilePolicy.validateCommandArgs(validArgs() + ("timeout_ms" to 15_000) + ("timeoutMs" to 15_000)))
+        assertNull(UploadFilePolicy.validateCommandArgs(validArgs() + ("mime" to "Application/PDF; x=1")))
+        assertNull(UploadFilePolicy.validateCommandArgs(validArgs() + ("mime" to "text/plain; charset=\"utf-8\"")))
+
+        val bad: List<Pair<String, Map<String, Any?>>> = listOf(
+            "filename 개행" to (validArgs() + ("filename" to "a\nb.txt")),
+            "filename NUL" to (validArgs() + ("filename" to "a\u0000b.txt")),
+            "filename DEL" to (validArgs() + ("filename" to "a\u007fb.txt")),
+            "filename 짝 없는 서로게이트" to (validArgs() + ("filename" to "a\ud800.txt")),
+            "selector NUL" to (validArgs() + ("selector" to "#a\u0000b")),
+            "selector 개행" to (validArgs() + ("selector" to "#a\nb")),
+            "selector 짝 없는 서로게이트" to (validArgs() + ("selector" to "#a\udc00b")),
+            "mime 혼합" to (validArgs() + ("mime" to "image/png, image/jpeg")),
+            "mime 공백 혼합" to (validArgs() + ("mime" to "image/png text/plain")),
+            "mime 빈 파라미터" to (validArgs() + ("mime" to "image/png;")),
+            "mime 오류 파라미터" to (validArgs() + ("mime" to "image/png; charset")),
+            "mime 제어문자" to (validArgs() + ("mime" to "image/png; charset=ut\u0000f-8")),
+            "mime 과다 길이" to (validArgs() + ("mime" to ("image/png; x=" + "a".repeat(UploadFilePolicy.MAX_MIME_LENGTH)))),
+            "size 0" to (validArgs() + ("size" to 0)),
+            "size 음수" to (validArgs() + ("size" to -1)),
+            "size 상한 초과" to (validArgs() + ("size" to UploadFilePolicy.MAX_FILE_BYTES + 1)),
+            "size 소수" to (validArgs() + ("size" to 1.5)),
+            "size 문자열" to (validArgs() + ("size" to "1024")),
+            "timeout_ms·timeoutMs 불일치" to (validArgs() + ("timeout_ms" to 15_000) + ("timeoutMs" to 20_000)),
+            "파일 본문 data" to (validArgs() + ("data" to "QUJD")),
+            "허용 밖 키" to (validArgs() + ("extra" to "nope")),
+        )
+        for ((label, args) in bad) {
+            assertNotNull("거부돼야 한다: $label", UploadFilePolicy.validateCommandArgs(args))
+        }
+        assertEquals("text/plain", UploadFilePolicy.normalizeMime("text/plain; charset=\"utf-8\""))
+        assertNull(UploadFilePolicy.validateCommandArgs(validArgs() + ("mime" to "text/plain; charset=\"utf-8\"")))
+    }
+
+    @Test
     fun `timeout_ms는 기본 15초이고 허용 범위로 맞춘다`() {
         assertEquals(15_000L, UploadFilePolicy.resolveTimeoutMs(emptyMap()))
         assertEquals(20_000L, UploadFilePolicy.resolveTimeoutMs(mapOf("timeout_ms" to 20_000)))

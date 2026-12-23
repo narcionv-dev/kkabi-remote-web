@@ -42,6 +42,18 @@ object UploadFilePolicy {
     /** 정제 뒤 저장·결과에 쓰는 파일 이름 상한. */
     const val MAX_SANITIZED_FILENAME_LENGTH = 120
     const val MAX_SELECTOR_LENGTH = 2_000
+    /** MIME 원문(파라미터 포함) 상한 — Worker `MAX_UPLOAD_MIME_LENGTH`와 같은 값. */
+    const val MAX_MIME_LENGTH = 128
+
+    /** `upload_file` 명령 args가 가질 수 있는 키 — 파일 본문(data)은 Worker `POST /upload`로만 보낸다. */
+    private val COMMAND_ARG_KEYS = setOf(
+        "file_id", "filename", "mime", "selector", "timeout_ms", "timeoutMs", "size",
+    )
+
+    /** MIME 파라미터 한 개 — `token=token` 또는 `token="quoted-safe"`만 허용한다. */
+    private val MIME_PARAM_PATTERN = Regex(
+        "^[A-Za-z0-9!#$&^_.+-]+=(?:[A-Za-z0-9!#$&^_.+-]+|\"[A-Za-z0-9 !#$&^_.+*/=?@\\[\\]-]*\")$",
+    )
 
     /** `file_id`는 16바이트 랜덤의 소문자 16진수 32자리. */
     val FILE_ID_PATTERN = Regex("^[a-f0-9]{32}$")
@@ -70,13 +82,42 @@ object UploadFilePolicy {
 
     fun isValidFileId(raw: String?): Boolean = raw != null && FILE_ID_PATTERN.matches(raw)
 
+    /** 제어문자(`\u0000-\u001F`, `\u007F`)나 짝이 맞지 않는 UTF-16 서로게이트가 있는지. (Worker와 같은 규칙) */
+    private fun hasControlOrUnpaired(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val code = text[i].code
+            if (code < 0x20 || code == 0x7F) return true
+            if (code in 0xD800..0xDBFF) {
+                val next = if (i + 1 < text.length) text[i + 1].code else 0
+                if (next !in 0xDC00..0xDFFF) return true
+                i += 1
+            } else if (code in 0xDC00..0xDFFF) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
     /**
      * MIME 정규화 — 소문자·파라미터 제거 후 화이트리스트와 비교한다.
-     * 허용 목록에 없으면 `null`.
+     * 허용 목록에 없거나 형식이 비정상이면 `null`.
+     *
+     * v0.8.1 강화: 혼합 MIME(`image/png, text/html`)·제어문자(CR/LF 등)·짝 없는 서로게이트·
+     * 빈/형식 오류 파라미터(`image/png;`, `image/png; charset`)·128자 초과를 거부한다(Worker와 같은 규칙).
      */
     fun normalizeMime(raw: String?): String? {
-        val base = raw?.substringBefore(';')?.trim()?.lowercase() ?: return null
-        return base.takeIf { it in ALLOWED_MIME_TYPES }
+        if (raw == null) return null
+        if (raw.isEmpty() || raw.length > MAX_MIME_LENGTH) return null
+        if (hasControlOrUnpaired(raw)) return null
+        val parts = raw.split(';')
+        val base = parts[0].trim().lowercase()
+        if (base !in ALLOWED_MIME_TYPES) return null
+        for (part in parts.drop(1)) {
+            if (!MIME_PARAM_PATTERN.matches(part.trim())) return null
+        }
+        return base
     }
 
     /**
@@ -122,23 +163,54 @@ object UploadFilePolicy {
         return if (last.isHighSurrogate()) text.substring(0, text.length - 1) else text
     }
 
-    /** `upload_file` 명령 인자 검증 — 문제가 있으면 이유, 없으면 null. (Worker와 같은 규칙) */
+    /**
+     * `upload_file` 명령 인자 검증 — 문제가 있으면 이유, 없으면 null. (Worker `validateUploadCommandArgs`와 같은 규칙)
+     *
+     * v0.8.1 강화: 허용되지 않은 키(특히 파일 본문 `data`)·제어문자·짝 없는 서로게이트·혼합 MIME·
+     * 크기 상한(`size`)·서로 다른 `timeout_ms`/`timeoutMs` 를 거부한다.
+     */
     fun validateCommandArgs(args: Map<String, Any?>): String? {
+        if (args["data"] != null) {
+            return "upload_file 인자에는 파일 본문(data)을 넣을 수 없습니다 — POST /upload로 먼저 올리세요"
+        }
+        for (key in args.keys) {
+            if (key !in COMMAND_ARG_KEYS) return "upload_file에는 허용되지 않은 인자가 있습니다: $key"
+        }
+
         val fileId = args["file_id"] as? String
         if (!isValidFileId(fileId)) return "upload_file의 file_id는 32자리 소문자 16진수여야 합니다"
+
         val filename = args["filename"] as? String
         if (filename == null || filename.trim().isEmpty() || filename.length > MAX_FILENAME_LENGTH) {
             return "upload_file의 filename은 1~$MAX_FILENAME_LENGTH 자 문자열이어야 합니다"
         }
+        if (hasControlOrUnpaired(filename)) {
+            return "upload_file의 filename에는 제어문자나 잘못된 유니코드를 넣을 수 없습니다"
+        }
+
         if (normalizeMime(args["mime"] as? String) == null) {
             return "upload_file의 mime은 ${ALLOWED_MIME_TYPES.joinToString(", ")} 중 하나여야 합니다"
         }
+
         if (args.containsKey("selector")) {
             val selector = args["selector"] as? String
                 ?: return "upload_file의 selector는 비어 있지 않은 문자열이어야 합니다"
             if (selector.trim().isEmpty()) return "upload_file의 selector는 비어 있지 않은 문자열이어야 합니다"
             if (selector.length > MAX_SELECTOR_LENGTH) return "selector가 너무 깁니다"
+            if (hasControlOrUnpaired(selector)) {
+                return "upload_file의 selector에는 제어문자나 잘못된 유니코드를 넣을 수 없습니다"
+            }
         }
+
+        if (args.containsKey("size")) {
+            val size = args["size"]
+            val value = (size as? Number)?.toDouble()
+            val whole = value?.takeIf { it.isFinite() }?.toLong()
+            if (value == null || whole == null || value != whole.toDouble() || whole <= 0L || whole > MAX_FILE_BYTES) {
+                return "upload_file의 size는 1~$MAX_FILE_BYTES 사이의 정수(bytes)여야 합니다"
+            }
+        }
+
         for (key in listOf("timeout_ms", "timeoutMs")) {
             if (!args.containsKey(key) || args[key] == null) continue
             val raw = (args[key] as? Number)?.toDouble()
@@ -146,6 +218,11 @@ object UploadFilePolicy {
             if (raw == null || timeout == null || raw != timeout.toDouble() || timeout < MIN_TIMEOUT_MS || timeout > MAX_TIMEOUT_MS) {
                 return "upload_file의 $key 는 ${MIN_TIMEOUT_MS}~${MAX_TIMEOUT_MS} 사이의 정수(ms)여야 합니다"
             }
+        }
+        val low = (args["timeout_ms"] as? Number)?.toLong()
+        val alias = (args["timeoutMs"] as? Number)?.toLong()
+        if (low != null && alias != null && low != alias) {
+            return "upload_file의 timeout_ms와 timeoutMs가 서로 다릅니다 — 하나만 보내세요"
         }
         return null
     }
