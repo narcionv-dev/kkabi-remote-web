@@ -3,6 +3,7 @@ package com.kkabi.remoteweb.relay
 import android.os.Handler
 import android.os.HandlerThread
 import com.kkabi.remoteweb.state.DynamicPollPolicy
+import com.kkabi.remoteweb.state.PollCapGuard
 import com.kkabi.remoteweb.state.PollPhase
 import com.kkabi.remoteweb.state.PollReport
 import com.kkabi.remoteweb.state.RemoteMode
@@ -107,6 +108,9 @@ sealed class RelayStatus {
  *   맡긴다.
  * - 간격은 [DynamicPollPolicy]를 따른다: 명령 실행 중이거나 마지막 명령 완료 뒤 **30초 유예 창**
  *   (`activeUntil`) 안이면 0.75초, 유휴면 7초, 저전력 대기(`sleep`·`standby`)면 30초.
+ *   **v0.8.4 폴링 상한** — [PollCapGuard]가 빠른(0.75초) 구간에 상한을 건다: 연속 빈 응답
+ *   8회(약 6초) 또는 한 번 열린 빠른 폴링 구간 누적 60초를 넘기면 3초 이상으로 내리고,
+ *   마지막 명령 뒤 60초 동안 조용하면 다시 0.75초 burst를 허용한다(정상 명령 응답 속도 유지).
  * - **commandId ACK(v0.7.0 P0-3)**: `QUEUED → RECEIVED → RUNNING → SUCCEEDED/FAILED/TIMEOUT/CANCELLED/EXPIRED`를
  *   [CommandAckTracker]에 로컬로만 기록하고(전이마다 Worker에 쓰지 않는다), 최종 결과만 `POST /result` **1회**로
  *   보낸다. 같은 id는 다시 실행하지 않는다(idempotency). `expiresAt`이 지난 명령은 실행하지 않고 `EXPIRED`로
@@ -160,6 +164,12 @@ class RelayPoller(
     @Volatile
     private var standby: Boolean = false
 
+    /** v0.8.4 — 0.75초 초고빈도 폴링 상한 가드(연속 빈 응답·누적 burst 상한). */
+    private val pollCap = PollCapGuard()
+
+    /** v0.8.4 — 상한 상태 변화를 링버퍼에 한 번만 남기기 위한 마지막 사유. */
+    private var lastCapReason: String? = null
+
     /** v0.7.1 — 마지막으로 Worker에 성공(2xx) 응답을 받은 시각(epoch ms, 0이면 없음). ANDROID 연결 축에 쓴다. */
     @Volatile
     private var lastHttpOkAtMillis: Long = 0L
@@ -188,9 +198,12 @@ class RelayPoller(
      * 지금 모드에서 실제로 다음 확인까지 기다릴 간격(ms).
      * 화면·`state` 응답의 `pollIntervalMillis`가 이 값이다.
      */
-    fun currentIntervalMillis(mode: RemoteMode = if (standby) RemoteMode.STANDBY else RemoteMode.ACTIVE): Long =
-        DynamicPollPolicy.intervalMillis(clock(), activeUntilMillis, executing, mode.standby)
+    fun currentIntervalMillis(mode: RemoteMode = if (standby) RemoteMode.STANDBY else RemoteMode.ACTIVE): Long {
+        val now = clock()
+        val base = DynamicPollPolicy.intervalMillis(now, activeUntilMillis, executing, mode.standby)
             .coerceAtLeast(MIN_INTERVAL_MILLIS)
+        return pollCap.previewInterval(now, base, mode.standby)
+    }
 
     /**
      * 다음 확인을 기다리지 않고 **바로 한 번** 확인한다(모드 변경·`resume` 직후).
@@ -207,6 +220,8 @@ class RelayPoller(
         // 시작 직후 30초 동안은 빠른 확인(0.75초)으로 명령을 빨리 받는다.
         activeUntilMillis = DynamicPollPolicy.activeUntil(clock())
         executing = false
+        pollCap.reset()
+        lastCapReason = null
         val worker = HandlerThread("relay-poll").also { it.start() }
         thread = worker
         val workerHandler = Handler(worker.looper)
@@ -232,6 +247,8 @@ class RelayPoller(
         executing = false
         activeUntilMillis = 0L
         standby = false
+        pollCap.reset()
+        lastCapReason = null
         onStatus(RelayStatus.Stopped)
     }
 
@@ -273,7 +290,6 @@ class RelayPoller(
 
         val response = client.fetchNext(buildHints())
         val httpStatus = httpStatusOf(response)
-        val interval = intervalFor(config)
         if (response is RelayResponse.Ok) {
             markHttpOk()
         } else if (response is RelayResponse.Failed && response.retryable) {
@@ -282,6 +298,7 @@ class RelayPoller(
         when (val step = PollPlanner.plan(response, recentIds)) {
             PollStep.Idle -> {
                 backoff.reset()
+                val interval = intervalFor(config, emptyPoll = true)
                 onStatus(
                     RelayStatus.Idle(
                         atMillis = System.currentTimeMillis(),
@@ -299,12 +316,14 @@ class RelayPoller(
                 val record = duplicate?.let { ackTracker.terminalFor(it.id) }
                 if (duplicate != null && record != null) {
                     backoff.reset()
+                    pollCap.noteCommand(clock())
                     val body = ResultPayload.encodeDuplicate(record, duplicate, clock())
                     RemoteRingLog.ring.add(RingLogKind.COMMAND_DUPLICATE, "resend result for ${duplicate.cmd.wire} id=${duplicate.id}")
                     deliverResult(client, body, httpStatus, config)
                     return
                 }
                 logPollOutcome("SKIP")
+                val interval = intervalFor(config, emptyPoll = true)
                 onStatus(
                     RelayStatus.Idle(
                         atMillis = System.currentTimeMillis(),
@@ -317,6 +336,7 @@ class RelayPoller(
 
             is PollStep.Error -> {
                 // 재시도할 실패면 백오프를 먼저 계산해 "몇 초 뒤 재시도"를 화면에 같이 남긴다.
+                val interval = intervalFor(config, emptyPoll = true)
                 val delayMillis = if (step.retryable) backoff.nextDelayMillis() else interval
                 onStatus(
                     RelayStatus.Error(
@@ -341,11 +361,13 @@ class RelayPoller(
                     // 이미 끝난 명령이면 기존 결과를 재전송한다(재실행 X). 아직 실행 중이면 그냥 건너뛴다.
                     val record = ackTracker.terminalFor(command.id)
                     if (record != null) {
+                        pollCap.noteCommand(clock())
                         val body = ResultPayload.encodeDuplicate(record, command, now)
                         RemoteRingLog.ring.add(RingLogKind.COMMAND_DUPLICATE, "resend result for ${command.cmd.wire} id=${command.id}")
                         deliverResult(client, body, httpStatus, config)
                         return
                     }
+                    val interval = intervalFor(config, emptyPoll = true)
                     onStatus(
                         RelayStatus.Idle(
                             atMillis = System.currentTimeMillis(),
@@ -356,6 +378,7 @@ class RelayPoller(
                     schedule(interval)
                     return
                 }
+                pollCap.noteCommand(clock())
                 logPollOutcome("CMD")
                 RemoteRingLog.ring.add(RingLogKind.COMMAND_PICKUP, "${command.cmd.wire} id=${command.id}")
                 if (expiresAt > 0L && now > expiresAt) {
@@ -586,10 +609,25 @@ class RelayPoller(
         RemoteRingLog.ring.add(RingLogKind.POLL, "poll $outcome")
     }
 
-    /** 지금 설정(모드)과 유예 창·실행 여부로 정한 다음 확인 간격. */
-    private fun intervalFor(config: RelayPollSettings): Long =
-        DynamicPollPolicy.intervalMillis(clock(), activeUntilMillis, executing, config.mode.standby)
+    /**
+     * 지금 설정(모드)·유예 창·실행 여부로 정한 다음 확인 간격에 v0.8.4 폴링 상한([PollCapGuard])을 적용한다.
+     * [emptyPoll]이 true면 방금 응답이 명령 없는 빈 응답이었음을 상한 가드에 알린다.
+     */
+    private fun intervalFor(config: RelayPollSettings, emptyPoll: Boolean = false): Long {
+        val now = clock()
+        val base = DynamicPollPolicy.intervalMillis(now, activeUntilMillis, executing, config.mode.standby)
             .coerceAtLeast(MIN_INTERVAL_MILLIS)
+        val interval = pollCap.nextInterval(now, base, config.mode.standby, emptyPoll)
+        val reason = pollCap.capReason()
+        if (reason != lastCapReason) {
+            lastCapReason = reason
+            RemoteRingLog.ring.add(
+                RingLogKind.POLL,
+                if (reason == null) "poll cap cleared" else "poll cap: $reason",
+            )
+        }
+        return interval
+    }
 
     /** 응답의 HTTP 상태 코드. 응답을 받지 못했으면 0. */
     private fun httpStatusOf(response: RelayResponse): Int = when (response) {

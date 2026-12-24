@@ -1,10 +1,11 @@
-# AI/CHECKLIST-v081-device — v0.8.1 실기기 검증표 (`versionCode 11`)
+# AI/CHECKLIST-v081-device — v0.8.1 실기기 검증표 (`versionCode 11` → `v0.8.4` `versionCode 14` 추가 항목 포함)
 
 `kkabi-remote-web 안정화 및 SQLite Durable Objects 전환 통합 개발 지시서`의 **§6 실기기 14항목**과
 **§3 `dataSync` FGS 생명주기 기록 항목**, **`upload_file` (`Uri.fromFile` + `allowFileAccess=false`) 첨부 검증**을
-한 곳에 모은 실기기 검증표다.
+한 곳에 모은 실기기 검증표다. **v0.8.4**에서 `v0.8.3 upload_file` 실기기 성공 여부와
+`앱 전면 + OLED 블랙 오버레이 dataSync 6시간 초과 폴링 유지` 항목을 추가했다(둘 다 **`미확인`**).
 
-> **상태 원칙**: 이 문서의 14항목 상태는 **모두 `미확인`**이다. 코드·단위 테스트만으로 확인된 것은
+> **상태 원칙**: 이 문서의 14항목과 v0.8.4 추가 항목(A·B) 상태는 **모두 `미확인`**이다. 코드·단위 테스트만으로 확인된 것은
 > "코드 확인"이지 실기기 확인이 아니다 — 검수자가 실기기에서 직접 확인한 항목만 `확인`/`실패`로 바꾼다.
 > 이 PR(v0.8.1)은 APK를 사람에게 전달하지 않으며, 병합 뒤 까비 측 최종 빌드로 검수한다.
 > 업로드 첨부의 세부 절차·실패 대안은 [`AI/CHECKLIST-upload.md`](CHECKLIST-upload.md)를 함께 본다.
@@ -28,6 +29,13 @@
 | 13 | 명령 유실 방지 | 결과 전송 실패 시 `ResultQueue`(상한 200·2M자) 보관·재전송, 같은 `commandId`로 소비자 재조회 규칙 | **미확인** |  |
 | 14 | `needs_login` | 로그인 만료·`login.asp` 복귀 감지 시 `needs_login` 표시·사람 호출 흐름(로드맵 2순위 — 현재 구현 여부와 실동작 기록) | **미확인** |  |
 
+### v0.8.4 추가 확인 항목 (실기기 — 모두 `미확인`)
+
+| # | 항목 | 확인 내용 | 상태 | 비고(확인 시각·기기·근거) |
+| --- | --- | --- | --- | --- |
+| A | `v0.8.3 upload_file` 실기기 성공 | `v0.8.3` 실제 터치 트리거(`dispatchPointTap`)로 같은 업로드 페이지에서 파일 선택기가 열리고 `onShowFileChooser` → 첨부·저장까지 성공하는지(12-24 실패했던 페이지에서 재확인) | **미확인** |  |
+| B | 앱 전면 + OLED 블랙 오버레이 `dataSync` 6시간 초과 폴링 유지 | 앱이 항상 앞에 있는 상태(`ActivityVisibility.visible`) + OLED `BLACK_OVERLAY` 켜짐으로 재생 위장 없이 Android 15 `dataSync` 누적 6시간을 넘겨도 폴링이 유지되는지. 앱을 앞으로 가져오면 한도가 초기화되는지도 기록 | **미확인** |  |
+
 ## 2. `dataSync` FGS 생명주기 기록표 (지시서 §3)
 
 실기기에서 서비스 수명주기 동안 아래 값을 시간순으로 기록한다(ADB `dumpsys activity service com.kkabi.remoteweb`,
@@ -41,6 +49,7 @@
 | 네트워크 끊김 |  |  |  |  |  |  |  |  |  |  |  |  |  |
 | 네트워크 복귀 |  |  |  |  |  |  |  |  |  |  |  |  |  |
 | `onTimeout` |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| **앱 전면 + OLED 블랙 오버레이 6시간 초과** | **미확인** | `dataSync` | **미확인** | **미확인** | **미확인** | **미확인** | **미확인** | **미확인** | **미확인** | **미확인** | **미확인** | **미확인** | **미확인** |
 | 사용자 `중지` |  |  |  |  |  |  |  |  |  |  |  |  |  |
 | 서비스 종료 |  |  |  |  |  |  |  |  |  |  |  |  |  |
 
@@ -54,6 +63,7 @@
 - **watchdog**: `HUNG`/`RECOVERED`/`reload`/`recreate` 상태·시각.
 - **배터리 최적화**: OS 절전(Doze·앱 대기) 예외 여부·제한 상태.
 - **화면 꺼짐 / 최소 밝기 / OLED**: `screenAwake`·`keepScreenOn`·`brightnessApplied`·`dimScreen`·`blackOverlay` 값.
+- **앱 전면 + OLED 블랙 오버레이 6시간 초과 행**: 앱 화면이 항상 앞에 있고 OLED `BLACK_OVERLAY`를 켠 상태에서 재생 위장(`mediaPlayback` 재분류) 없이 `dataSync` 누적 6시간을 넘겨 폴링이 유지되는지, `onTimeout`이 오면 정리·사용자 알림·`stopSelf`가 되는지, 앱을 앞으로 가져오면 한도가 초기화되는지 기록한다. 실기기 확인 전까지 **`미확인`**이다.
 
 ## 3. `upload_file` 첨부 체크리스트 — `Uri.fromFile` + `allowFileAccess=false`
 
@@ -63,6 +73,7 @@
 | 항목 | 확인 내용 | 상태 |
 | --- | --- | --- |
 | 업로드 왕복 | `POST /upload` → `upload_file` → `GET /file/:id`(단발 소비) → `onShowFileChooser` → 결과 `{ file_id, filename, mime, size, attached:true }` | **미확인** |
+| `v0.8.3 upload_file` 실기기 성공 | `v0.8.3` 실제 터치 트리거(`fileChooserTapScript` + `dispatchPointTap`)로 12-24 실패했던 같은 페이지에서 선택기가 열려 첨부·저장까지 성공하는지 | **미확인** |
 | `Uri.fromFile` 첨부 | `allowFileAccess=false`·`allowContentAccess=false`에서 `Uri.fromFile`로 전달한 파일을 웹페이지가 실제로 읽음(이미지 미리보기·`input.files[0].name/size` 일치) | **미확인** |
 | Android 8~15 | Android 8.0(26)~15(35)·구/신 WebView 버전별 첨부 성공 여부 기록 | **미확인** |
 | 선택기 `null` 해제 | 대기 없는 `onShowFileChooser`·타임아웃·취소 뒤 `onReceiveValue(null)`로 해제, 다음 업로드 정상(먹통 없음) | **미확인** |

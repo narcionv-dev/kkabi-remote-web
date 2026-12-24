@@ -222,6 +222,20 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 
 **DoD**: `upload_file` 정상 경로(최대 90초)가 45초 poller 가드에서 잘리지 않고 95초 안에 결과를 보내며, 타임아웃·중지 시 실행기 작업이 취소되어 선택기 콜백 `null`·임시 파일 정리가 보장되고, 잘못된 `upload_file` 인자는 명확한 400으로 거부되며, 실기기 검증 체크리스트가 저장소 문서로 남는다. `AndroidManifest.xml`·권한 7종·`worker/src/store.ts`·명령 계약 유지.
 
+### ⑬ v0.8.4 폴링 상한·`onTimeout` 정리·`CancelSlot` 경합 보강 (`v0.8.4`, `versionCode 14`, `fix/v084-fgs-timeout-poll-cap`)
+
+노션 「리모트웹」 `Vooy`(`일꾼`) 2026-12-24 18:10 KST 댓글 4가지와 PR #15 검수 비차단 메모 반영. `main` `3634588`(v0.8.3) 기준, Android + 체크리스트 범위.
+
+- [x] **① 0.75초 폴링 상한·백오프 가드** — `state/PollCapGuard.kt` 신규(순수 Kotlin) + `DynamicPollPolicy` 상수(`MAX_EMPTY_FAST_POLLS=8`·`MAX_FAST_BURST_MILLIS=60_000`·`FALLBACK_INTERVAL_MILLIS=3_000`·`FAST_RESET_QUIET_MILLIS=60_000`). `RelayPoller`가 빠른(0.75초) 간격 요청 시 연속 빈 응답 8회(약 6초) 또는 빠른 구간 누적 60초를 넘기면 3초 이상으로 내리고, 마지막 명령 뒤 60초 조용하면 다시 burst 허용. 명령 응답 속도 유지, 상한 진입·해제는 `POLL` 링버퍼 1회, `state.pollIntervalMillis`도 상한 반영.
+- [x] **② `onTimeout` 정리·알림 보강** — `RemoteService.onTimeout`이 토렌트 안전 일시정지 → `stopAndCleanup(TIMEOUT_PAUSE_MESSAGE)`(폴링·명령·`CancelSlot`·watchdog·락·WebView 정리) → `showTimeoutNotification()`(상주 1001과 분리된 1002·채널 `remote_web_timeout`·`IMPORTANCE_DEFAULT`, 민감값 없음, 탭 시 앱 열기) → `stopSelf(startId)` 순서. `mediaPlayback` 재분류·매니페스트 변경 0줄.
+- [x] **③ `CancelSlot` 좁은 경합** — `relay/CancelSlot.kt`로 분리(`CancelSlotRegistry`), `cancel()`은 슬롯을 지우지 않고 `slot.cancel()`만 호출. `set()`/`cancel()` 어떤 순서·동시성에도 취소 동작 정확히 1회(`synchronized`), `uploadFile` 취소 동작이 `once.fail`로 결과를 닫아 슬롯 정리.
+- [x] **④ 체크리스트** — `AI/CHECKLIST-v081-device.md`에 `v0.8.3 upload_file` 실기기 성공 여부(**미확인**), 앱 전면 + OLED 블랙 오버레이 `dataSync` 6시간 초과 폴링 유지(**미확인**) 항목·§2 기록표 행·§3 업로드 표 행 추가.
+- [x] **버전·문서** — `versionCode 13 → 14`, `versionName "0.8.3" → "0.8.4"`, `README.md`·`AI/CHANGELOG.md`·`AI/TASKS.md` 갱신. `AndroidManifest.xml`·`worker/`·`contracts/` 0줄.
+- [x] **테스트** — Android **568/568**(+17: `PollCapGuardTest` 12·`CancelSlotTest` 5) · `lintDebug` 0 errors(8 warnings, 기준 동일) · `assembleDebug` 35,388,201 bytes(`versionCode 14`/`0.8.4`, 로컬 검증용 — 전달 없음) · 권한 7종 유지.
+- [ ] 실기기 확인(까비 검수): `v0.8.3 upload_file` 성공 여부, 앱 전면 + OLED 블랙 오버레이 6시간 초과 폴링·`onTimeout` 알림·`stopSelf` 동작.
+
+**DoD**: 0.75초 폴링이 연속 빈 응답·장시간 활성에서도 고착되지 않고(상한 시 3초 이상, 조용하면 burst 복귀), `onTimeout`이 서비스·명령·락·WebView를 정리하고 민감값 없는 사용자 알림 뒤 `stopSelf`하며, `CancelSlot` 취소가 늦은 등록에도 정확히 한 번 전달되고, 체크리스트에 실기기 미확인 항목이 명시된다. 매니페스트·권한 7종·Worker·계약 유지.
+
 ## 3. 진행 기록
 
 | 날짜 | 내용 | 상태 |
@@ -240,6 +254,7 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 | 2026-12-22 | ⑩ v0.7.0 PR A — 최저 밝기·슬립 버그 수정+OLED `BLACK_OVERLAY`·WebView watchdog(`onRenderProcessGone`·JS 대화상자 자동 닫기)·`state` 타임아웃 fallback+viewport 메타·`commandId` ACK 타임라인(Worker PR B #11 계약)·`click`/`tap_selector` 실제 좌표 통일 (`feat/v070-android-brightness-oled-tap`, `main` `9f03901` 기준) — 앱 테스트 412개·`lintDebug` 오류 0·`versionCode 8`/`0.7.0`·권한 7종 유지·`worker/` 0줄 | PR 검수 대기 |
 | 2026-12-23 | ⑪ 원격 파일 업로드(`v0.8.0`/`versionCode 10`, `feat/v080-remote-file-upload`, `main` `c72b0e4` 기준) — Worker `POST /upload`·`GET /file/:id`(단발 소비·`file:<id>` 임시 키 TTL 600초·claim 경합 방어)·명령 22종(`upload_file`/`set_file_input`)·`contracts/commands.json` 0.8.0·Android `UploadFilePolicy`/`UploadFileDownloader`/`FileUploadController`/`onShowFileChooser`(필수 `null` 해제·60초 뒤/즉시/24시간 고아 정리) — Worker 100개·앱 492개·`lintDebug` 오류 0(경고 5)·`assembleDebug` 35,343,564 bytes·권한 7종 유지(매니페스트 0줄) | PR 검수 대기 |
 | 2026-12-23 | ⑫ v0.8.1 가드 3건(`versionCode 11`/`0.8.1`, `fix/v081-upload-guards`, `main` `9cff71b` 기준) — `CommandGuardPolicy`(일반 45초·업로드 95초·`expiresAt` 상한)+poller 취소(`CommandRunner.cancel`)·`validateUploadCommandArgs` 강화(혼합 MIME·제어문자·키 화이트리스트·`size`·timeout 불일치 400)·`AI/CHECKLIST-upload.md`(`FileProvider` 대안 메모) — Worker **106/106**·앱 **506개**·`lintDebug` 0 errors·권한 7종 유지·`worker/src/store.ts` 0줄 | PR 검수 대기 |
+| 2026-12-24 | ⑬ v0.8.4 (`versionCode 14`/`0.8.4`, `fix/v084-fgs-timeout-poll-cap`, `main` `3634588` 기준) — 0.75초 폴링 상한(`PollCapGuard`: 연속 빈 응답 8회·누적 60초 → 3초 이상, 조용 60초 후 burst 복귀) · `onTimeout` 토렌트 일시정지→정리→사용자 알림(`remote_web_timeout`, 민감값 없음)→`stopSelf(startId)` · `CancelSlot` 경합 보강(`CancelSlotRegistry`·정확히 1회) · 체크리스트 `미확인` 2항목+기록표 행 — 앱 **568/568**·`lintDebug` 0 errors(8 warnings)·`assembleDebug` 35,388,201 bytes·권한 7종 유지·`AndroidManifest.xml`/`worker/`/`contracts/` 0줄 | PR 검수 대기 |
 
 ## 4. 참고
 

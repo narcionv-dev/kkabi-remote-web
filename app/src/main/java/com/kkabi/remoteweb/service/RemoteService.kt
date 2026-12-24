@@ -130,6 +130,12 @@ class RemoteService : Service() {
 
         private const val CHANNEL_ID = "remote_web_service"
         private const val NOTIFICATION_ID = 1001
+        /** v0.8.4 — Android 15 `dataSync` 6시간 제한 `onTimeout` 뒤에도 남는 사용자 알림(상주 알림과 분리). */
+        private const val TIMEOUT_CHANNEL_ID = "remote_web_timeout"
+        private const val TIMEOUT_NOTIFICATION_ID = 1002
+
+        /** v0.8.4 — `onTimeout` 일시 중지 안내(상태 줄·알림 공통, 민감값 없음). */
+        const val TIMEOUT_PAUSE_MESSAGE = "백그라운드 6시간 제한으로 일시 중지됨 — 앱을 열어 재개하세요"
         private const val TICK_MILLIS = 1_000L
         private const val WATCHDOG_TICK_MILLIS = 1_000L
         private const val WAKE_LOCK_TAG = "kkabiRemoteWeb:playback"
@@ -362,14 +368,23 @@ class RemoteService : Service() {
     /**
      * Android 15+: `dataSync` Foreground Service의 하루 6시간 한도가 끝나면 시스템이 부른다.
      * 여기서 정리하지 않으면 프로세스가 강제 종료된다. 남은 상태를 알리고 스스로 멈춘다.
+     *
+     * v0.8.4 — 순서를 명시한다:
+     * ① 토렌트를 먼저 안전 일시정지하고, [stopAndCleanup]으로 진행 중 폴링·실행 중 명령
+     *    (`CancelSlot` 취소 포함)·watchdog·WakeLock·WebView를 정리한다.
+     * ② 정리 뒤에도 남는 사용자 알림을 띄운다(상주 알림과 다른 ID·채널, URL·토큰 등 민감값 없음).
+     * ③ Android 15는 `onTimeout` 뒤 몇 초 안에 `stopSelf()`를 부르지 않으면 예외를 내므로
+     *    정리·알림을 마친 뒤 `startId`로 바로 닫는다.
+     * 한도는 사용자가 앱을 앞으로 가져오면(foreground) 초기화되므로 "다시 시작"이 아니라
+     * "앱을 열어 재개"를 안내한다. `mediaPlayback`으로 폴링을 재분류해 제한을 우회하지 않는다.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
-        RemoteWebState.store.update {
-            it.copy(lastCommand = "시스템 제한으로 중지됨(Android 15 dataSync 6시간) — 다시 시작해 주세요")
-        }
-        // 안전 일시정지 + 메타데이터·리줌 저장 — 다음 시작에서 torrent_resume으로 이어 받는다.
+        // ① 안전 일시정지 + 메타데이터·리줌 저장 — 다음 시작에서 torrent_resume으로 이어 받는다.
         runCatching { torrentManager?.pauseAllForTimeout() }
-        stopAndCleanup("시스템 제한 종료")
+        stopAndCleanup(TIMEOUT_PAUSE_MESSAGE)
+        // ② 사용자에게 보이는 알림 — cleanup의 상주 알림(1001) 취소 뒤에 띄워 남긴다.
+        showTimeoutNotification()
+        // ③ 정리·알림 뒤 시스템 제한 시간 안에 서비스를 닫는다(이미 정리했어도 startId로 닫는다).
         stopSelf(startId)
     }
 
@@ -1076,6 +1091,48 @@ class RemoteService : Service() {
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
+        // v0.8.4 — dataSync 6시간 제한으로 멈췄을 때만 뜨는 사용자 알림 채널(중요도 기본).
+        val timeoutChannel = NotificationChannel(
+            TIMEOUT_CHANNEL_ID,
+            getString(R.string.notif_channel_timeout_name),
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = getString(R.string.notif_channel_timeout_desc)
+            setShowBadge(true)
+        }
+        manager.createNotificationChannel(timeoutChannel)
+    }
+
+    /**
+     * v0.8.4 — `onTimeout` 뒤 상주 알림을 걷어내도 남는 사용자 알림. 알림을 누르면 앱 화면을 열어
+     * dataSync 한도를 초기화하고 재개할 수 있게 한다. URL·토큰 등 민감값은 넣지 않는다.
+     */
+    private fun showTimeoutNotification() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val openIntent = Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val openPending = PendingIntent.getActivity(
+            this,
+            2,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val text = getString(R.string.notif_timeout_text)
+        val notification = NotificationCompat.Builder(this, TIMEOUT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(getString(R.string.notif_timeout_title))
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setAutoCancel(true)
+            .setContentIntent(openPending)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .build()
+        runCatching { NotificationManagerCompat.from(this).notify(TIMEOUT_NOTIFICATION_ID, notification) }
     }
 
     private fun buildNotification(snapshot: RemoteSnapshot): Notification {
