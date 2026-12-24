@@ -4,5 +4,5 @@
   "zip_url": "https://raw.githubusercontent.com/narcionv-dev/kkabi-remote-web/v2.0.0/dist/s21-worker.zip",
   "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
   "min_python": "3.8",
-  "notes": "샘플 매니페스트입니다. ref 는 고정 릴리스 태그 또는 커밋 SHA(7~40 hex)이며 zip_url 경로에 같은 ref 가 들어가야 합니다. 실제 배포 시 version·ref·zip_url·sha256 을 새 zip 에 맞게 바꾸세요."
+  "notes": "샘플 매니페스트입니다. ref 는 항상 필수이며 릴리스 태그 또는 커밋 SHA(7~40 hex)이고 zip_url 경로에 같은 ref 가 들어가야 합니다. zip 에 VERSION 파일이 있으면 manifest.version 과 정확히 같아야 합니다(없는 기존 zip 은 허용). 실제 배포 시 version·ref·zip_url·sha256 을 새 zip 에 맞게 바꾸세요."
 }

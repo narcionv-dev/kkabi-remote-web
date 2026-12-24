@@ -16,6 +16,8 @@ from worker import (
     EXIT_CONFIG, EXIT_OK, EXIT_RESTART_REQUIRED, Worker, load_worker_config, main,
 )
 
+TELEGRAM_TOKEN = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
+
 
 class DummyModule(BaseModule):
     metadata = ModuleMetadata(name="dummy", title="더미", default_interval_seconds=60,
@@ -256,6 +258,139 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("s21-worker v", sends[0]["text"])
         # 비인가 /pause 는 무시되어 일시정지되지 않는다
         self.assertFalse(w.state["control"]["paused"])
+
+    def test_telegram_poll_timeout_configured_and_clamped(self):
+        polls = []
+
+        def handler(method, url, headers, body, timeout):
+            if "/getUpdates" in url:
+                polls.append((body, timeout))
+            return fakes.json_response({"ok": True, "result": []})
+
+        env = {"TELEGRAM_BOT_TOKEN": TELEGRAM_TOKEN, "TELEGRAM_CHAT_ID": "555"}
+        cases = ((30, 30), (999, 50), (-5, 0), ("bad", 25), (None, 25))
+        for configured, expected in cases:
+            with self.subTest(configured=configured):
+                cfg = dict(self.config, telegram_commands={
+                    "enabled": True, "poll_timeout_seconds": configured})
+                w = Worker(cfg, env, self.base, modules={"dummy": self.dummy},
+                           transport=fakes.FakeTransport(handler), now_fn=lambda: self.now,
+                           resolver=fakes.public_resolver, log=self.logs.append)
+                self.assertEqual(w.telegram_poll_timeout(), expected)
+                w.run_once(poll_telegram=True)
+                self.assertEqual(polls[-1][0]["timeout"], expected)
+                self.assertEqual(polls[-1][1], max(25.0, expected + 5.0))
+
+    def test_default_config_poll_timeout_enables_long_polling(self):
+        self.assertEqual(worker_mod.DEFAULT_CONFIG["telegram_commands"]["poll_timeout_seconds"], 25)
+
+    # ------------------------------------------------------------------ 선택 AI 브리지 경로
+
+    def test_ai_bridge_helpers_disabled_by_default(self):
+        self.assertFalse(self.worker.llm_enabled())
+        self.assertFalse(self.worker.handoff_enabled())
+        ok, message = self.worker.ask_llm("질문")
+        self.assertFalse(ok)
+        self.assertIn("비활성", message)
+        ok2, message2 = self.worker.post_handoff("내용")
+        self.assertFalse(ok2)
+        self.assertIn("비활성", message2)
+        self.assertEqual(self.emitted_transport_requests, [])
+
+    def test_telegram_ask_and_handoff_disabled_by_default_no_network(self):
+        reqs = []
+
+        def handler(method, url, headers, body, timeout):
+            reqs.append({"method": method, "url": url, "body": body})
+            if "/getUpdates" in url:
+                return fakes.json_response({"ok": True, "result": [
+                    {"update_id": 100, "message": {"chat": {"id": 555}, "text": "/ask hello"}},
+                    {"update_id": 101, "message": {"chat": {"id": 555}, "text": "/handoff hello"}},
+                ]})
+            return fakes.json_response({"ok": True, "result": []})
+
+        env = {"TELEGRAM_BOT_TOKEN": TELEGRAM_TOKEN, "TELEGRAM_CHAT_ID": "555"}
+        w = Worker(self.config, env, self.base, modules={"dummy": self.dummy},
+                   transport=fakes.FakeTransport(handler), now_fn=lambda: self.now,
+                   resolver=fakes.public_resolver, log=self.logs.append)
+        w.run_once(poll_telegram=True)
+        sends = [r["body"]["text"] for r in reqs if "/sendMessage" in r["url"]]
+        self.assertEqual(len(sends), 2)
+        self.assertTrue(all("비활성" in s for s in sends), sends)
+        urls = [r["url"] for r in reqs]
+        self.assertFalse(any(("api.openai.com" in u or "api.github.com" in u
+                              or "api.notion.com" in u) for u in urls))
+
+    def test_llm_call_path_enabled_via_telegram_and_command(self):
+        reqs = []
+
+        def handler(method, url, headers, body, timeout):
+            reqs.append({"method": method, "url": url, "headers": headers, "body": body})
+            if url.endswith("/chat/completions"):
+                prompt = body["messages"][-1]["content"]
+                return fakes.json_response({"choices": [{"message": {"content": f"답:{prompt}"}}]})
+            if "/getUpdates" in url:
+                return fakes.json_response({"ok": True, "result": [
+                    {"update_id": 200,
+                     "message": {"chat": {"id": 555}, "text": "/ask 질문A"}}]})
+            return fakes.json_response({"ok": True, "result": []})
+
+        env = {"TELEGRAM_BOT_TOKEN": TELEGRAM_TOKEN, "TELEGRAM_CHAT_ID": "555",
+               "LLM_API_KEY": "sk-testsecretkey0123456789abcdef"}
+        w = Worker(self.config, env, self.base, modules={"dummy": self.dummy},
+                   transport=fakes.FakeTransport(handler), now_fn=lambda: self.now,
+                   resolver=fakes.public_resolver, log=self.logs.append)
+        self.assertTrue(w.llm_enabled())
+        w.run_once(poll_telegram=True)
+        sends = [r["body"]["text"] for r in reqs if "/sendMessage" in r["url"]]
+        self.assertEqual(sends, ["답:질문A"])
+        llm_calls = [r for r in reqs if r["url"].endswith("/chat/completions")]
+        self.assertEqual(len(llm_calls), 1)
+        self.assertEqual(llm_calls[0]["url"], "https://api.openai.com/v1/chat/completions")
+        self.assertIn("Bearer sk-testsecretkey", llm_calls[0]["headers"]["Authorization"])
+        # 제어판 commands.json 경로
+        self.write_commands([{"id": "ai1", "command": "ask_llm", "args": {"prompt": "질문B"}}])
+        w.run_once(poll_telegram=False)
+        self.assertTrue(any("답:질문B" in e for e in w.emitted))
+        self.assertEqual(len([r for r in reqs if r["url"].endswith("/chat/completions")]), 2)
+
+    def test_handoff_call_path_enabled_via_telegram_and_command(self):
+        reqs = []
+        issue_url = "https://api.github.com/repos/narcionv-dev/kkabi-remote-web/issues/42/comments"
+
+        def handler(method, url, headers, body, timeout):
+            reqs.append({"method": method, "url": url, "headers": headers, "body": body})
+            if url == issue_url:
+                return fakes.json_response({"id": 1}, status=201)
+            if "/getUpdates" in url:
+                return fakes.json_response({"ok": True, "result": [
+                    {"update_id": 300,
+                     "message": {"chat": {"id": 555}, "text": "/handoff 텔레그램지시"}}]})
+            return fakes.json_response({"ok": True, "result": []})
+
+        env = {"TELEGRAM_BOT_TOKEN": TELEGRAM_TOKEN, "TELEGRAM_CHAT_ID": "555",
+               "HANDOFF_ENABLED": "true", "GITHUB_TOKEN": "ghp_githubtoken0123456789abcdef"}
+        cfg = dict(self.config)
+        cfg["handoff"] = {"enabled": True, "github_repo": "narcionv-dev/kkabi-remote-web",
+                          "github_issue_number": 42, "cooldown_seconds": 0}
+        w = Worker(cfg, env, self.base, modules={"dummy": self.dummy},
+                   transport=fakes.FakeTransport(handler), now_fn=lambda: self.now,
+                   resolver=fakes.public_resolver, log=self.logs.append)
+        self.assertTrue(w.handoff_enabled())
+        w.run_once(poll_telegram=True)
+        comments = [r for r in reqs if r["url"] == issue_url]
+        self.assertEqual(len(comments), 1)
+        self.assertTrue(comments[0]["body"]["body"].startswith("[S21일꾼] "))
+        self.assertIn("텔레그램지시", comments[0]["body"]["body"])
+        self.assertEqual(w.state["handoff"]["last_post_at"], self.now)
+        # 제어판 commands.json 경로 (idempotency key 포함)
+        self.write_commands([{"id": "h1", "command": "handoff",
+                              "args": {"text": "커맨드지시", "key": "key-1"}}])
+        w.run_once(poll_telegram=False)
+        comments = [r for r in reqs if r["url"] == issue_url]
+        self.assertEqual(len(comments), 2)
+        self.assertIn("커맨드지시", comments[1]["body"]["body"])
+        self.assertIn("key-1", w.state["handoff"]["sent_keys"])
 
     # ------------------------------------------------------------------ 상태 저장 / 상태 텍스트
 

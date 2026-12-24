@@ -3,10 +3,14 @@
 
 까비 2026-12-25 04:19 검수 요구 3종을 모두 반영했다.
 1. 기본값 `auto_update.enabled=false` — 켜지 않으면 아무 것도 하지 않는다.
-2. 매니페스트의 고정 릴리스 태그/커밋 SHA(`ref`)를 검증한다 (`pinned_ref` 로 고정 가능,
-   zip_url 경로에 해당 ref 가 실제로 들어 있는지 확인).
+2. 매니페스트의 고정 릴리스 태그/커밋 SHA(`ref`)를 **항상 필수**로 검증한다
+   (`pinned_ref` 설정 여부와 무관). `zip_url` 경로에 그 ref 가 실제로 들어 있는지도 확인하고,
+   `pinned_ref` 를 설정하면 manifest.ref 와 정확히 같아야 한다.
 3. 버전 다운그레이드 차단 — 원격 버전이 현재보다 낮으면 `force` 여도 적용하지 않는다.
 4. 업그레이드 실패/롤백 후 1시간 재시도 쿨다운(`rollback_cooldown_seconds: 3600`).
+5. zip 내부 `VERSION` 파일(루트 또는 단일 최상위 폴더)이 있으면 앞뒤 공백을 제거한 값이
+   `manifest.version` 과 정확히 같아야 한다. 없으면 기존(legacy) zip 호환을 위해 허용하지만,
+   불일치는 적용 전에 거부하고 실패 쿨다운을 기록한다.
 
 공통 보호 장치
 - HTTPS + allow_hosts + SSRF 가드(DNS 포함) + 리다이렉트 매 홉 검증(최대 3회)
@@ -251,20 +255,16 @@ def validate_manifest(raw: Any, allow_hosts: Sequence[str], *,
     if not isinstance(sha, str) or not SHA256_PATTERN.match(sha.strip()):
         raise UpdateError("manifest.sha256 must be exactly 64 hex characters")
 
-    ref: Optional[str] = None
-    if raw.get("ref") is not None:
-        ref = validate_ref(raw.get("ref"))
+    raw_ref = raw.get("ref")
+    if raw_ref is None:
+        raise UpdateError("manifest.ref is required (release tag or commit SHA)")
+    ref = validate_ref(raw_ref)
     pinned = pinned_ref.strip() if isinstance(pinned_ref, str) and pinned_ref.strip() else None
     if pinned is not None:
         pinned_norm = validate_ref(pinned, field_name="pinned_ref")
-        if ref is None:
-            raise UpdateError("manifest.ref is required when pinned_ref is configured")
-        same = (ref.lower() == pinned_norm.lower())
-        if not same:
+        if ref.lower() != pinned_norm.lower():
             raise UpdateError(f"manifest.ref does not match pinned_ref ({pinned_norm})")
-        if not _ref_in_url(zip_url, pinned_norm):
-            raise UpdateError("zip_url does not point at the pinned ref")
-    elif ref is not None and require_ref_in_url and not _ref_in_url(zip_url, ref):
+    if require_ref_in_url and not _ref_in_url(zip_url, ref):
         raise UpdateError("zip_url does not point at manifest.ref")
 
     min_python = raw.get("min_python")
@@ -435,6 +435,27 @@ def extract_zip_bytes(zip_bytes: bytes, dest_dir: Path, *,
     if len(candidates) == 1:
         return candidates[0]
     raise UpdateError(f"archive has no {ENTRY_VERSION_FILE} at its root")
+
+
+def read_package_version(staged_root: Path) -> Optional[str]:
+    """zip 에 포함된 VERSION 파일의 앞뒤 공백을 제거한 내용을 돌려준다 (없으면 None).
+
+    zip 루트 또는 단일 최상위 폴더 안의 VERSION 을 본다. VERSION 이 없는 기존 zip 은
+    호환을 위해 허용하고, 파일이 있으면 run_update_check 가 manifest.version 과 대조한다.
+    """
+    root = Path(staged_root)
+    candidates: List[Path] = [root / "VERSION"]
+    parent = root.parent
+    if parent.name.startswith(".update-staging-"):
+        candidates.append(parent / "VERSION")
+    for path in candidates:
+        if path.is_file():
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                    return handle.read(256).strip()
+            except OSError:
+                raise UpdateError("could not read VERSION from package") from None
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -715,6 +736,13 @@ def run_update_check(config: Dict[str, Any], *, base_dir: Optional[Path] = None,
         staging_parent = Path(tempfile.mkdtemp(prefix=".update-staging-", dir=str(base)))
         try:
             staged_root = extract_zip_bytes(zip_bytes, staging_parent)
+            package_version = read_package_version(staged_root)
+            if package_version is not None and package_version != remote:
+                return fail(
+                    "version_mismatch",
+                    f"zip VERSION {package_version[:40]!r} does not match "
+                    f"manifest.version {remote!r}",
+                )
             if upd["verify_tests"]:
                 log("[UPDATE] running staged unittest before applying")
                 if test_runner is not None:

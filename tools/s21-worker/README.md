@@ -53,16 +53,16 @@ python3 worker.py                   # 상시 실행
 |---|---|
 | `worker.py` | 메인 루프: 활성 모듈 스케줄 실행, `commands.json` 처리, 텔레그램 명령 폴링, 선택 자동 업데이트, atomic 상태 저장 |
 | `modules/base.py` | 공통 모듈 인터페이스: `check(config, state) -> (alerts, new_state)`, `ModuleMetadata(name, default_interval_seconds, enabled_by_default)` |
-| `modules/github_watcher.py` | GitHub PR/CI/커밋 감시 (독립형, `GITHUB_TOKEN` 있을 때 기본 활성) |
+| `modules/github_watcher.py` | GitHub PR/CI/커밋 감시 (독립형, `GITHUB_TOKEN` 있을 때 기본 활성). 403/429 backoff 대기는 실제 `sleep_fn`(기본 `time.sleep`, 주입 가능·상한 `max_backoff_seconds` 기본 30초) 사용 |
 | `modules/ddalkak_watcher.py` | 공식 `https://ddalkak.work/events.json` 감시, `requires.*` 5종 필터, `exclude_expired`, retry-safe `seen_ids` (기본 활성) |
 | `modules/notion_watcher.py` | Notion 페이지/댓글 읽기 전용 감시 (**기본 비활성**, `NOTION_TOKEN`+`page_ids` 설정 시 활성) — 1호 `s21-notion-watcher` 자리 |
 | `modules/site_health.py` | 라이브 URL(option-pro·kkabi-office·rx-receipt·contact) HTTPS 상태 코드·지연·연속 실패 알림 (기본 활성, SSRF 가드) |
 | `security.py` | `SecretRedactor`, SSRF 가드(HTTPS/allow_hosts/IP·사설망 차단/DNS/리다이렉트 매 홉 검증), 안전 HTTP 전송 |
-| `auto_update.py` | 하드닝 자동 업데이트 (기본 비활성, ref 고정, 다운그레이드 차단, 1시간 쿨다운, SHA-256, 스테이징 테스트, 원자적 교체·롤백) |
+| `auto_update.py` | 하드닝 자동 업데이트 (기본 비활성, `ref` 항상 필수, 다운그레이드 차단, 1시간 쿨다운, SHA-256, zip `VERSION` 대조, 스테이징 테스트, 원자적 교체·롤백) |
 | `command_runner.py` | 공유 제어판 허용 명령 실행기 (화이트리스트 + idempotent 처리 기록) |
-| `telegram_bot.py` | 선택적 텔레그램 long-polling 2-way 명령 (`/status` `/digest` `/ddalkak` `/check` `/pause` `/resume`) |
-| `llm_client.py` | 선택 AI 브리지 — OpenAI 호환 / Gemini REST (키 없으면 비활성) |
-| `ai_handoff.py` | 선택 `[S21일꾼]` 핸드오프 포스터 — Notion 댓글 / GitHub 이슈·PR 댓글 (기본 비활성) |
+| `telegram_bot.py` | 선택적 텔레그램 long-polling 2-way 명령 (`/status` `/digest` `/ddalkak` `/check` `/pause` `/resume` `/ask` `/handoff`). `poll_timeout_seconds` 를 getUpdates 에 전달(0~50초 클램프) |
+| `llm_client.py` | 선택 AI 브리지 — OpenAI 호환 / Gemini REST (키 없으면 비활성). `worker.py` 의 `ask_llm` 경로(텔레그램 `/ask`, commands.json `ask_llm`)로만 호출 |
+| `ai_handoff.py` | 선택 `[S21일꾼]` 핸드오프 포스터 — Notion 댓글 / GitHub 이슈·PR 댓글 (기본 비활성). `worker.py` 의 `post_handoff` 경로(텔레그램 `/handoff`, commands.json `handoff`)로만 호출 |
 | `storage.py` | `.env` 파싱, 원자적 JSON 상태 저장(`tmp` → `fsync` → `os.replace`) |
 | `config.example.json` / `.env.example` / `manifest.example.json` / `commands.example.json` | 예시 설정 |
 | `test_*.py` | 오프라인 `unittest` 모음 |
@@ -89,12 +89,15 @@ python3 worker.py                   # 상시 실행
    - 리다이렉트는 직접 따라가며 **매 홉 재검증 (최대 3회)**
 3. **하드닝 `auto_update.py`**
    - `enabled: false` 기본값
-   - 매니페스트 `ref`(고정 릴리스 태그 또는 7~40자 커밋 SHA) 검증 + `zip_url` 경로에 그 ref 가 실제로 들어있는지 확인. `pinned_ref` 를 설정하면 더 엄격하게 고정
+   - 매니페스트 `ref`(릴리스 태그 또는 7~40자 커밋 SHA)는 **항상 필수**이며 형식 검증 + `zip_url` 경로에 그 ref 가 실제로 들어있는지 확인. `pinned_ref` 를 설정하면 `manifest.ref` 와 정확히 일치해야 함
+   - **zip 내부 `VERSION` 대조** — zip 루트 또는 단일 최상위 폴더에 `VERSION` 파일이 있으면 앞뒤 공백을 제거한 값이 `manifest.version` 과 정확히 같아야 함(불일치는 적용 전 `version_mismatch` 거부 + 1시간 쿨다운). `VERSION` 파일이 없는 기존(legacy) zip 은 호환을 위해 허용
    - **버전 다운그레이드 차단** — 원격 버전 < 현재 버전이면 `force:true` 여도 `downgrade_blocked`
-   - **1시간 재시도 쿨다운** — 업그레이드 실패·롤백·스테이징 테스트 실패 후 `rollback_cooldown_seconds: 3600` 동안 재시도 안 함 (`auto_update_state.json` 에 기록)
+   - **1시간 재시도 쿨다운** — 업그레이드 실패·롤백·스테이징 테스트 실패·VERSION 불일치 후 `rollback_cooldown_seconds: 3600` 동안 재시도 안 함 (`auto_update_state.json` 에 기록)
    - HTTPS allowlist + 정확한 SHA-256 일치 + 임시 폴더 `unittest` 통과 + 원자적 교체/롤백
    - `.env`, `config.json`, `state.json`, `auto_update_state.json`, `commands.json` 은 zip 에 들어 있어도 절대 덮어쓰지 않음
    - 스테이징 테스트에는 비밀 환경변수를 제거하고 넘김
+4. **GitHub backoff 대기** — `github_watcher` 의 403/429 재시도 backoff 는 no-op 이 아니라 실제 `sleep_fn`(기본 `time.sleep`, 생성자 주입 가능)으로 대기하며 `max_backoff_seconds`(기본 30초, 상한 60초)로 제한됨. 단위 테스트는 가짜 sleep 을 주입해 즉시 종료
+5. **텔레그램 long polling** — `telegram_commands.poll_timeout_seconds`(기본 25초)를 `getUpdates` 의 `timeout` 로 전달하며 0~50초로 클램프. `0` 이면 long polling 없이 매 루프마다 확인
 - SSH 없음, 임의 shell 실행 없음, `WORKER_TRIGGER_ENABLED=false` 유지.
 - 알림·조회 외에 외부로 개인정보를 보내지 않음 (딸깍 응모 폼 제출 없음 — 알림만).
 
@@ -125,6 +128,8 @@ python3 worker.py                   # 상시 실행
 | `set_interval` | `{"module": "…", "seconds": 10..86400}` | 모듈 주기 변경 |
 | `self_update` | `{}` 또는 `{"dry_run": true, "force": false}` | 안전 자동 업데이트 1회 확인 |
 | `run_module` | `{"module": "…"}` | 해당 모듈 즉시 1회 실행 |
+| `ask_llm` | `{"prompt": "…"}` | (선택 AI 브리지) `LLM_API_KEY` 가 있을 때만 LLM 호출. 없으면 비활성 응답만 돌려주고 네트워크 호출 없음 |
+| `handoff` | `{"text": "…", "key": "…"}` | (선택 핸드오프) `HANDOFF_ENABLED=true` 와 대상·토큰이 있을 때만 게시. 없으면 비활성 응답만 |
 
 - 화이트리스트 외 명령·알 수 없는 인자·타입 오류는 실행하지 않고 `rejected` 로 기록.
 - 명령 `id` 를 `state.json → processed_commands` 에 기록해 같은 ID 는 두 번 실행하지 않음 (idempotent).
@@ -134,7 +139,7 @@ python3 worker.py                   # 상시 실행
 
 1. `tools/s21-worker/` 변경 후 테스트 통과 확인.
 2. 릴리스 태그(예 `v2.0.1`)를 만들고 `dist/s21-worker.zip` 배포.
-3. `manifest.json` 의 `version`, `ref`, `zip_url`, `sha256` 갱신 (ref 는 태그 또는 커밋 SHA).
+3. `manifest.json` 의 `version`, `ref`, `zip_url`, `sha256` 갱신 (`ref` 는 항상 필수 — 태그 또는 커밋 SHA, `zip_url` 경로에 같은 ref 포함). 배포 zip 에 `VERSION` 파일을 넣는다면 앞뒤 공백을 제거한 값이 `manifest.version` 과 정확히 같아야 함
 4. 워커 config 의 `auto_update.enabled` 를 `true`, `manifest_url` 을 매니페스트 URL 로 설정.
 5. 워커가 주기적으로 확인 → SHA-256 → 스테이징 테스트 → 교체 → `exit 75` 로 supervisor 재시작.
 
@@ -164,10 +169,27 @@ python3 worker.py                   # 상시 실행
 | `/check <url>` | SSRF 가드 통과한 URL 상태·지연 확인 |
 | `/pause [분]` | 모듈 일시정지 |
 | `/resume` | 일시정지 해제 |
+| `/ask <질문>` | (선택 AI 브리지) `LLM_API_KEY` 가 있을 때만 LLM 호출. 없으면 비활성 안내 |
+| `/handoff <메시지>` | (선택 핸드오프) `HANDOFF_ENABLED=true` + 대상·토큰이 있을 때만 게시. 없으면 비활성 안내 |
+
+- `telegram_commands.poll_timeout_seconds`(기본 25초)는 `getUpdates` long-polling `timeout` 으로 전달되며 **0~50초**로 클램프됩니다. HTTP 타임아웃은 `max(봇 타임아웃 25초, poll timeout + 5초)`입니다.
+- `/ask`·`/handoff` 는 허용된 `TELEGRAM_CHAT_ID` 채팅에서 온 메시지에만 반응하며, 기본 비활성 상태에서는 네트워크 호출 없이 “비활성” 안내만 답합니다.
 
 ---
 
-## 6. 선택 AI 브리지 활성화
+## 6. 선택 AI 브리지 활성화 (기본 비활성 · 명시적 opt-in 경로)
+
+두 기능 모두 **기본 비활성**이고, 켜지 않으면 어떤 경로로도 외부 호출을 하지 않습니다.
+`worker.py` 는 아래의 명시적 경로를 제공합니다.
+
+| 기능 | 활성 조건 | 호출 경로 |
+|---|---|---|
+| LLM 브리지 (`llm_client.py`) | `.env` 의 `LLM_API_KEY` 가 비어 있지 않음 | 텔레그램 `/ask <질문>` · `commands.json` `ask_llm {"prompt": "…"}` |
+| `[S21일꾼]` 핸드오프 (`ai_handoff.py`) | `.env` `HANDOFF_ENABLED=true` + `NOTION_TOKEN`/`GITHUB_TOKEN` + `config.json → handoff` 대상 | 텔레그램 `/handoff <메시지>` · `commands.json` `handoff {"text": "…", "key": "…"}` |
+
+- 둘 다 꺼져 있을 때 위 명령을 보내면 “비활성” 안내만 답하고 네트워크 호출은 0건입니다.
+- `worker.py --status` 의 `AI 브리지(LLM)` · `AI 핸드오프([S21일꾼])` 줄이 실제 활성 상태를 보여 줍니다.
+- `handoff` 상태(최근 게시 시각·idempotency key)는 `state.json → handoff` 에 저장됩니다.
 
 ### LLM (`llm_client.py`)
 `.env` 에 아래를 넣으면 활성화됩니다. `LLM_API_KEY` 가 비어 있으면 완전 비활성(네트워크 호출 없음).
@@ -180,6 +202,10 @@ LLM_BASE_URL=            # 비우면 기본 엔드포인트
 LLM_TIMEOUT_SECONDS=20   # 1..60
 LLM_MAX_TOKENS=512       # 최대 2048 상한
 ```
+
+활성화되면 허용된 텔레그램 채팅에서 `/ask 질문` 을 보내거나, `commands.json` 에
+`{"id": "ai-1", "command": "ask_llm", "args": {"prompt": "질문"}}` 를 넣으면 됩니다.
+응답은 텔레그램으로 전송됩니다.
 
 ### `[S21일꾼]` 핸드오프 (`ai_handoff.py`)
 기본 비활성. 켜려면 `.env` 에 `HANDOFF_ENABLED=true`, `NOTION_TOKEN` 또는 `GITHUB_TOKEN` 을 넣고
@@ -195,6 +221,8 @@ LLM_MAX_TOKENS=512       # 최대 2048 상한
 }
 ```
 
+활성화되면 텔레그램 `/handoff 메시지` 또는 `commands.json` 의 `handoff` 명령으로 게시됩니다.
+
 - 메시지에는 자동으로 `[S21일꾼] ` 접두어가 붙습니다.
 - 같은 `idempotency_key` 는 재게시하지 않고, 쿨다운 내 재게시도 막습니다.
 
@@ -208,5 +236,7 @@ python3 -m unittest discover -s tools/s21-worker -v
 ```
 
 오프라인(네트워크 없음)으로 전부 통과합니다. 모듈, SSRF 차단, 버전 다운그레이드 차단,
-1시간 롤백 쿨다운, 허용 명령 검증, 비인가 `chat_id` 거부, AI 브리지 기본 비활성 및 mock 호출,
+1시간 롤백 쿨다운, manifest `ref` 필수 검증, zip `VERSION` 대조(일치·불일치·없음),
+github_watcher backoff sleep(주입·상한·기본 time.sleep), 텔레그램 poll timeout 전달·클램프,
+허용 명령 검증, 비인가 `chat_id` 거부, AI 브리지 기본 비활성 및 활성화된 `ask_llm`/`handoff` 호출 경로,
 비밀값 가리기, atomic 상태 저장을 포함합니다.

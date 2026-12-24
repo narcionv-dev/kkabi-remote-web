@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import fakes
 from modules.base import ModuleConfigError
@@ -194,6 +195,49 @@ class GitHubWatcherTests(unittest.TestCase):
         module.check(self.cfg, {})
         joined = "\n".join(self.logs)
         self.assertNotIn("ghp_supersecrettoken123", joined)
+
+    # ------------------------------------------------------------------ backoff sleep
+
+    def test_backoff_uses_injected_sleep_fn(self):
+        sleeps = []
+        self.world.set("o/r", sha="1" * 40, status=429)
+        module = GitHubWatcherModule(
+            {"GITHUB_TOKEN": "ghp_testtoken0123456789"},
+            transport=self.transport, now_fn=lambda: self.now, log=self.logs.append,
+            sleep_fn=sleeps.append,
+        )
+        _, state = module.check(self.cfg, {})
+        self.assertEqual(state["last_summary"]["errors"], 1)
+        # backoff_base=1.0, max_retries=2 → 1.0s, 2.0s 대기를 실제로 호출한다
+        self.assertEqual(sleeps, [1.0, 2.0])
+
+    def test_backoff_sleep_is_capped(self):
+        sleeps = []
+        self.world.set("o/r", sha="1" * 40, status=429)
+        module = GitHubWatcherModule(
+            {"GITHUB_TOKEN": "ghp_testtoken0123456789"},
+            transport=self.transport, now_fn=lambda: self.now, log=self.logs.append,
+            sleep_fn=sleeps.append,
+        )
+        cfg = dict(self.cfg, backoff_base_seconds=100.0, max_backoff_seconds=5.0)
+        module.check(cfg, {})
+        self.assertEqual(sleeps, [5.0, 5.0])
+
+    def test_backoff_defaults_to_time_sleep(self):
+        self.world.set("o/r", sha="1" * 40, status=429)
+        module = GitHubWatcherModule(
+            {"GITHUB_TOKEN": "ghp_testtoken0123456789"},
+            transport=self.transport, now_fn=lambda: self.now, log=self.logs.append,
+        )
+        with mock.patch("modules.github_watcher.time.sleep") as fake_sleep:
+            module.check(self.cfg, {})
+        self.assertEqual([c.args[0] for c in fake_sleep.call_args_list], [1.0, 2.0])
+
+    def test_negative_max_backoff_rejected(self):
+        self.world.set("o/r", sha="1" * 40)
+        cfg = dict(self.cfg, max_backoff_seconds=-1)
+        with self.assertRaises(ModuleConfigError):
+            self.module.check(cfg, {})
 
 
 if __name__ == "__main__":

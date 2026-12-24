@@ -13,6 +13,8 @@ s21-worker 를 지시할 수 있다. 실행기는 화이트리스트에 있는 �
   set_interval  {"module": "<module>", "seconds": 10..86400}
   self_update   {} | {"dry_run": bool, "force": bool}
   run_module    {"module": "<module>"}
+  ask_llm       {"prompt": "..."}            (선택 AI 브리지 — LLM_API_KEY 가 있을 때만 동작)
+  handoff       {"text": "...", "key": "..."}  (선택 [S21일꾼] 핸드오프 — HANDOFF_ENABLED=true 일 때만 동작)
 
 그 밖의 명령·알 수 없는 인자·타입 오류는 실행하지 않고 `rejected` 로 기록한다.
 """
@@ -26,6 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 ALLOWED_COMMANDS: Tuple[str, ...] = (
     "digest", "check_url", "pause", "resume", "set_interval", "self_update", "run_module",
+    "ask_llm", "handoff",
 )
 COMMAND_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 ALLOWED_MODULES: Tuple[str, ...] = ("github_watcher", "ddalkak_watcher", "notion_watcher", "site_health")
@@ -122,6 +125,24 @@ def validate_command(command: str, args: Any, allowed_modules: Sequence[str]) ->
     if command == "run_module":
         _check_keys(parsed, ("module",))
         return {"module": _want_module(parsed, allowed_modules)}
+    if command == "ask_llm":
+        _check_keys(parsed, ("prompt",))
+        prompt = parsed.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 4000:
+            raise CommandValidationError("prompt must be a non-empty string (<=4000 chars)")
+        return {"prompt": prompt.strip()}
+    if command == "handoff":
+        _check_keys(parsed, ("text", "key"))
+        text = parsed.get("text")
+        if not isinstance(text, str) or not text.strip() or len(text) > 1800:
+            raise CommandValidationError("text must be a non-empty string (<=1800 chars)")
+        out: Dict[str, Any] = {"text": text.strip(), "key": None}
+        if "key" in parsed:
+            key = parsed.get("key")
+            if not isinstance(key, str) or not key.strip() or len(key) > 128:
+                raise CommandValidationError("key must be a non-empty string (<=128 chars)")
+            out["key"] = key.strip()
+        return out
     raise CommandValidationError(f"unknown command (not in allowlist): {command!r}")
 
 

@@ -3,8 +3,9 @@
 
 - 활성 모듈을 주기(interval_seconds)에 맞춰 실행하고, 알림은 텔레그램으로 보낸다.
 - 공유 제어판 commands.json 의 허용 명령을 처리한다 (command_runner.py).
-- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume).
+- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff).
 - 선택적 안전 자동 업데이트 (기본 비활성, auto_update.py).
+- 선택적 AI 브리지 경로: `ask_llm` / `handoff` (기본 비활성 — LLM_API_KEY·HANDOFF_ENABLED 설정 시에만).
 - 상태는 state.json 에 atomic write. `WORKER_TRIGGER_ENABLED=false` 는 건드리지 않는다
   (Shell 명령 실행·SSH 기능 없음).
 
@@ -32,6 +33,7 @@ from storage import (
 )
 
 import auto_update
+import ai_handoff
 import command_runner
 import llm_client
 import telegram_bot
@@ -50,6 +52,11 @@ EXIT_CONFIG = 2
 EXIT_RESTART_REQUIRED = 75
 
 DEFAULT_POLL_SLICE_SECONDS = 1
+DEFAULT_TELEGRAM_POLL_TIMEOUT_SECONDS = 25
+LLM_SYSTEM_PROMPT = (
+    "당신은 갤럭시 S21 Termux 에서 도는 s21-worker 의 업무 보조입니다. "
+    "간결하고 사실만 한국어로 답하세요."
+)
 DEFAULT_CONFIG: Dict[str, Any] = {
     "version": 1,
     "poll_slice_seconds": 1,
@@ -61,7 +68,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "security": {"allow_hosts": ["narcion-spec.github.io", "narcionv-dev.github.io", "ddalkak.work"]},
     "commands": {"enabled": True, "commands_file": "commands.json"},
-    "telegram_commands": {"enabled": True, "poll_timeout_seconds": 0},
+    "telegram_commands": {"enabled": True,
+                          "poll_timeout_seconds": DEFAULT_TELEGRAM_POLL_TIMEOUT_SECONDS},
     "auto_update": {"enabled": False},
     "handoff": {"enabled": False},
 }
@@ -145,6 +153,13 @@ class Worker:
         else:
             self.modules = self._build_modules()
 
+        # 선택 AI 브리지 경로 — 키/스위치가 없으면 둘 다 비활성 상태로 남는다.
+        self.llm_client = self._build_llm_client()
+        self.handoff_poster = ai_handoff.HandoffPoster(
+            self.env, self.config, transport=self.transport,
+            now_fn=self.now_fn, log=self.log,
+        )
+
         self.bot = telegram_bot.TelegramCommandBot(
             str(env.get("TELEGRAM_BOT_TOKEN") or ""),
             str(env.get("TELEGRAM_CHAT_ID") or ""),
@@ -183,6 +198,56 @@ class Worker:
             "notion_watcher": NotionWatcherModule(self.env, **common),
             "site_health": SiteHealthModule(self.env, **common),
         }
+
+    def _build_llm_client(self) -> Optional[llm_client.LLMClient]:
+        try:
+            cfg = llm_client.load_llm_config(self.env)
+        except llm_client.LLMConfigError as exc:
+            self.log(f"[WARN] LLM config: {exc}")
+            return None
+        if not cfg.enabled:
+            return None
+        return llm_client.LLMClient(cfg, transport=self.transport,
+                                    resolver=self.resolver, log=self.log)
+
+    # ---------------------------------------------------------------- 선택 AI 브리지
+
+    def llm_enabled(self) -> bool:
+        return self.llm_client is not None and self.llm_client.enabled
+
+    def handoff_enabled(self) -> bool:
+        return self.handoff_poster.enabled()
+
+    def ask_llm(self, prompt: str) -> Tuple[bool, str]:
+        """명시적 opt-in 경로 — LLM_API_KEY 가 있어야만 외부 LLM 을 호출한다."""
+        if not self.llm_enabled():
+            return False, "AI 브리지(LLM) 비활성 — .env 의 LLM_API_KEY 를 채우면 활성화됩니다."
+        question = str(prompt or "").strip()
+        if not question:
+            return False, "질문이 비어 있어요."
+        try:
+            answer = self.llm_client.complete(question, system=LLM_SYSTEM_PROMPT)
+        except llm_client.LLMError as exc:
+            return False, f"LLM 호출 실패: {exc}"
+        return True, answer or "(빈 응답)"
+
+    def post_handoff(self, text: str, idempotency_key: Optional[str] = None) -> Tuple[bool, str]:
+        """명시적 opt-in 경로 — HANDOFF_ENABLED=true + 대상/토큰이 있어야만 게시한다."""
+        if not self.handoff_poster.enabled():
+            return False, ("AI 핸드오프 비활성 — HANDOFF_ENABLED=true 와 "
+                           "NOTION_TOKEN/GITHUB_TOKEN·대상(notion_page_id 또는 github_repo/issue)이 필요합니다.")
+        body = str(text or "").strip()
+        if not body:
+            return False, "핸드오프 내용이 비어 있어요."
+        result, new_state = self.handoff_poster.post(
+            self.state, body, idempotency_key=idempotency_key,
+        )
+        if isinstance(new_state, dict) and isinstance(new_state.get("handoff"), dict):
+            self.state["handoff"] = new_state["handoff"]
+        if result.status in ("sent", "partial"):
+            self.save()
+        ok = result.status in ("sent", "partial")
+        return ok, f"handoff: {result.status} — {result.message}"
 
     def now(self) -> float:
         return float(self.now_fn())
@@ -385,6 +450,12 @@ class Worker:
                           f"delivered={summary['delivered']}")
         return False, f"{summary.get('module')} 실패: {summary.get('error')}"
 
+    def _cmd_ask_llm(self, args: Dict[str, Any]) -> Tuple[bool, str]:
+        return self.ask_llm(args["prompt"])
+
+    def _cmd_handoff(self, args: Dict[str, Any]) -> Tuple[bool, str]:
+        return self.post_handoff(args["text"], idempotency_key=args.get("key"))
+
     def _build_command_handlers(self) -> Dict[str, Callable[[Dict[str, Any]], Tuple[bool, str]]]:
         return {
             "digest": self._cmd_digest,
@@ -394,6 +465,8 @@ class Worker:
             "set_interval": self._cmd_set_interval,
             "self_update": self._cmd_self_update,
             "run_module": self._cmd_run_module,
+            "ask_llm": self._cmd_ask_llm,
+            "handoff": self._cmd_handoff,
         }
 
     def process_commands(self) -> List[command_runner.CommandResult]:
@@ -454,8 +527,23 @@ class Worker:
             _ok, message = self._cmd_resume({})
             return message
 
+        def ask(arg: str) -> str:
+            question = (arg or "").strip()
+            if not question:
+                return "사용법: /ask <질문>"
+            _ok, message = self.ask_llm(question)
+            return message
+
+        def handoff(arg: str) -> str:
+            body = (arg or "").strip()
+            if not body:
+                return "사용법: /handoff <메시지>"
+            _ok, message = self.post_handoff(body)
+            return message
+
         return {"status": status, "digest": digest, "ddalkak": ddalkak,
-                "check": check, "pause": pause, "resume": resume}
+                "check": check, "pause": pause, "resume": resume,
+                "ask": ask, "handoff": handoff}
 
     def telegram_enabled(self) -> bool:
         cfg = self.config.get("telegram_commands")
@@ -463,9 +551,18 @@ class Worker:
             return False
         return self.bot.configured and not self.dry_run
 
-    def poll_telegram(self, timeout: float = 0) -> int:
+    def telegram_poll_timeout(self) -> int:
+        cfg = self.config.get("telegram_commands")
+        raw = cfg.get("poll_timeout_seconds") if isinstance(cfg, dict) else None
+        return telegram_bot.clamp_poll_timeout(
+            raw, default=DEFAULT_TELEGRAM_POLL_TIMEOUT_SECONDS,
+        )
+
+    def poll_telegram(self, timeout: Optional[float] = None) -> int:
         if not self.telegram_enabled():
             return 0
+        if timeout is None:
+            timeout = self.telegram_poll_timeout()
         handled = self.bot.poll_once(self.state, self._bot_dispatchers(), timeout=timeout)
         if handled:
             self.save()
@@ -528,7 +625,7 @@ class Worker:
 
         if poll_telegram and self.telegram_enabled():
             try:
-                summary["telegram"] = self.poll_telegram(timeout=0)
+                summary["telegram"] = self.poll_telegram()
             except Exception as exc:
                 self.log(f"[ERROR] telegram poll: {type(exc).__name__}")
 
@@ -581,15 +678,8 @@ class Worker:
         except auto_update.UpdateConfigError:
             upd_text = "설정 오류"
         lines.append(f"자동 업데이트: {upd_text}")
-        try:
-            llm_cfg = llm_client.load_llm_config(self.env)
-            lines.append(f"AI 브리지(LLM): {'활성' if llm_cfg.enabled else '비활성'}")
-        except Exception:
-            lines.append("AI 브리지(LLM): 비활성")
-        handoff_cfg = self.config.get("handoff") if isinstance(self.config.get("handoff"), dict) else {}
-        handoff_on = (str(self.env.get("HANDOFF_ENABLED") or "false").lower() in ("1", "true", "yes", "on")
-                      and handoff_cfg.get("enabled", True) is not False)
-        lines.append(f"AI 핸드오프([S21일꾼]): {'활성' if handoff_on else '비활성'}")
+        lines.append(f"AI 브리지(LLM): {'활성' if self.llm_enabled() else '비활성'}")
+        lines.append(f"AI 핸드오프([S21일꾼]): {'활성' if self.handoff_enabled() else '비활성'}")
         return "\n".join(lines)
 
 
