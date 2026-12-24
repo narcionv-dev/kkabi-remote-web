@@ -1,0 +1,22 @@
+{
+  "repos": [
+    "narcionv-dev/kkabi-remote-web",
+    "narcionv-dev/kkabi-office",
+    "narcionv-dev/food-archive-android",
+    "narcionv-dev/comic-viewer-android",
+    "narcionv-dev/kkabi-workcam-android",
+    "narcionv-dev/kkabi-translator-android",
+    "narcionv-dev/ai-office"
+  ],
+  "default_branch": "main",
+  "poll_seconds": 120,
+  "dedupe_ttl_seconds": 600,
+  "max_alerts_per_run": 8,
+  "allowed_worker_commands": ["open", "state", "screenshot"],
+  "github_api_base": "https://api.github.com",
+  "telegram_api_base": "https://api.telegram.org",
+  "request_timeout_seconds": 15,
+  "rate_limit_warn_threshold": 50,
+  "max_retries": 2,
+  "backoff_base_seconds": 1.0
+}

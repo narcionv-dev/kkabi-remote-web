@@ -1,0 +1,10 @@
+# 실제 비밀값·상태 파일은 절대 커밋하지 않는다
+.env
+# 루트 .gitignore의 `.env.*` 예외 — 플레이스홀더 예시 파일만 커밋 허용
+!.env.example
+state.json
+state.json.corrupt
+state.json.tmp.*
+*.log
+__pycache__/
+*.pyc
