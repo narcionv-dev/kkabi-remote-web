@@ -1,6 +1,7 @@
 package com.kkabi.remoteweb.ui
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -8,6 +9,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.text.InputType
 import android.util.Log
 import android.view.View
@@ -51,6 +53,7 @@ import com.kkabi.remoteweb.state.RemoteSnapshot
 import com.kkabi.remoteweb.state.RemoteWebState
 import com.kkabi.remoteweb.state.ScreenAwakePolicy
 import com.kkabi.remoteweb.state.ScreenAwakeSettings
+import com.kkabi.remoteweb.state.ScreenWakeWindow
 import com.kkabi.remoteweb.state.ServicePhase
 import com.kkabi.remoteweb.state.StatusBadgePlan
 import com.kkabi.remoteweb.state.StatusChip
@@ -125,6 +128,20 @@ class MainActivity : AppCompatActivity() {
 
     /** 마지막으로 창에 적용한 screenBrightness — 상태·`state` 응답에 기록한다. */
     private var lastBrightnessApplied: Float? = null
+
+    /**
+     * v0.8.5 — 원격 안전 깨우기(`wakeup_requested`) 요청을 받으면 창에 `setShowWhenLocked(true)` +
+     * `setTurnScreenOn(true)`(API 26 은 같은 뜻의 창 플래그)을 건다. 서비스는 Activity 참조 없이
+     * [ScreenWakeWindow] 로만 요청한다(WeakReference — 누수 없음).
+     */
+    private val wakeWindowHost = object : ScreenWakeWindow.Host {
+        override fun onSafeWakeupRequested() {
+            runOnUiThread { applySafeWakeupWindow() }
+        }
+    }
+
+    /** v0.8.5 — 안전 깨우기 창 플래그를 걸어 둔 상태인가(잠금이 풀리면 되돌린다). */
+    private var wakeWindowFlagsApplied = false
 
     /** 경량 모드 체크박스를 리스너 없이 맞추기 위한 것(commands·자동 해제 폴백 포함). */
     private var syncingLightMode = false
@@ -219,6 +236,9 @@ class MainActivity : AppCompatActivity() {
         )
         blackOverlayView = overlay
 
+        // v0.8.5 — 원격 안전 깨우기 요청을 받을 창 등록(onDestroy 에서 해제).
+        ScreenWakeWindow.register(wakeWindowHost)
+
         RelaySettings.publish(this)
         render(RemoteWebState.store.snapshot())
         setUpScreenAwakeToggles()
@@ -245,7 +265,8 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         // v0.7.0 P0-5 — 화면 복귀 때마다 창 플래그·밝기 override를 다시 적용한다.
-        applyScreenAwake(RemoteWebState.store.snapshot())
+        // v0.8.5 — 저장값을 다시 읽어 BLACK_OVERLAY 수면 복구(강제 재적용)를 확실히 한다.
+        recoverScreenAwakeOnForeground()
     }
 
     override fun onPause() {
@@ -267,7 +288,8 @@ class MainActivity : AppCompatActivity() {
         RelaySettings.publish(this)
         RemoteWebState.store.addListener(stateListener)
         RemoteWebContainer.attachTo(binding.webHost)
-        applyScreenAwake(RemoteWebState.store.snapshot())
+        // v0.8.5 — 포그라운드 복귀(onStart/onResume) 때 저장값 기준 BLACK_OVERLAY 수면 복구.
+        recoverScreenAwakeOnForeground()
     }
 
     override fun onStop() {
@@ -285,6 +307,7 @@ class MainActivity : AppCompatActivity() {
         dismissRelayDialog()
         relayTestExecutor?.shutdownNow()
         relayTestExecutor = null
+        ScreenWakeWindow.unregister(wakeWindowHost)
         // 창이 사라지기 전에 화면 켜 둠·밝기 override를 기기 기본값(-1f)으로 정확히 돌린다.
         releaseScreenAwake()
         // 전역 싱글톤에 Activity 뷰 참조를 남기지 않는다.
@@ -610,14 +633,88 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * v0.8.5 — 포그라운드 복귀(`onStart`/`onResume`) 때 저장값을 다시 읽어 BLACK_OVERLAY 수면 복구를
+     * 확실히 한다. Activity 가 멈춰 있는 동안 원격 `sleep`·`oled:true`·자동 깨움으로 저장값
+     * `blackOverlay` 가 켜졌을 수 있으므로, 캐시·체크박스를 저장값으로 맞춘 뒤 서비스가 실행 중이면
+     * `keepScreenOn=true`·밝기 `0.004f`·검정 덮개를 강제로 다시 적용한다(`visibilityState=visible` 유지).
+     * 서비스가 멈췄으면[v0.7.1 불변] 저장값과 무관하게 검정 덮개를 내린다.
+     */
+    private fun recoverScreenAwakeOnForeground() {
+        val saved = ScreenAwakeStore.load(this)
+        if (saved != screenSettings) {
+            screenSettings = saved
+            syncedScreenAwake = saved.keepScreenOn
+            syncedDimScreen = saved.dimScreen
+            syncedBlackOverlay = saved.blackOverlay
+            syncingToggles = true
+            binding.keepScreenCheck.isChecked = saved.keepScreenOn
+            binding.dimScreenCheck.isChecked = saved.dimScreen
+            binding.blackOverlayCheck.isChecked = saved.blackOverlay
+            syncingToggles = false
+        }
+        applyScreenAwake(RemoteWebState.store.snapshot(), force = true)
+    }
+
+    /**
+     * v0.8.5 — 안전한 깨우기(`wakeup_requested`)일 때만 서비스가 부른다. PIN·패턴·비밀번호
+     * 잠금(`keyguard_secure`)은 서비스가 애초에 요청하지 않는다.
+     * API 27+ 는 `setShowWhenLocked`/`setTurnScreenOn`, API 26 은 같은 뜻의 창 플래그를 쓴다
+     * (둘 다 새 권한 없음 — `SYSTEM_ALERT_WINDOW`·`DISABLE_KEYGUARD` 없음).
+     */
+    @Suppress("DEPRECATION")
+    private fun applySafeWakeupWindow() {
+        if (isFinishing || isDestroyed) return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true)
+                setTurnScreenOn(true)
+            } else {
+                window.addFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+                )
+            }
+            wakeWindowFlagsApplied = true
+        }
+    }
+
+    /** v0.8.5 — 화면이 켜져 있고 잠금이 풀렸으면 안전 깨우기 창 플래그를 되돌린다. */
+    @Suppress("DEPRECATION")
+    private fun clearWakeWindowFlagsIfUnlocked() {
+        if (!wakeWindowFlagsApplied) return
+        val interactive = runCatching {
+            getSystemService(PowerManager::class.java)?.isInteractive ?: false
+        }.getOrDefault(false)
+        if (!interactive) return
+        val keyguardLocked = runCatching {
+            getSystemService(KeyguardManager::class.java)?.isKeyguardLocked ?: true
+        }.getOrDefault(true)
+        if (keyguardLocked) return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(false)
+                setTurnScreenOn(false)
+            } else {
+                window.clearFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+                )
+            }
+        }
+        wakeWindowFlagsApplied = false
+    }
+
+    /**
      * 창에 `FLAG_KEEP_SCREEN_ON`·`screenBrightness`·BLACK_OVERLAY를 적용한다(v0.7.0 P0-5).
      *
      * 실행 중이고 화면이 앞에 있을 때만 화면을 잡고, 그 밖에는 플래그를 지우고
      * `BRIGHTNESS_OVERRIDE_NONE`(-1f)으로 기기 기본 밝기를 되돌린다.
      * 밝기 값은 `0.004f~0.01f` 안전 최저값만 쓴다(`0f`는 기기·OS에 따라 꺼짐/무시로 처리될 수 있음).
      * Activity/Window 참조를 필드나 싱글톤에 보관하지 않고 그때그때 `window`만 쓴다.
+     *
+     * @param force v0.8.5 — 포그라운드 복귀 시 같은 값이어도 창 설정·BLACK_OVERLAY 덮개를 다시 적용한다.
      */
-    private fun applyScreenAwake(snapshot: RemoteSnapshot) {
+    private fun applyScreenAwake(snapshot: RemoteSnapshot, force: Boolean = false) {
         // 상태 갱신은 runOnUiThread로 늦게 도착할 수 있다 — 이미 끝나는 중인 화면이면 창을 건드리지 않는다.
         if (isFinishing || isDestroyed) return
         val plan = ScreenAwakePolicy.plan(screenSettings, active = screenActive, running = snapshot.running)
@@ -628,14 +725,15 @@ class MainActivity : AppCompatActivity() {
         }
         val target = ScreenAwakePolicy.brightnessOverride(plan)
         val attrs = window.attributes
-        if (attrs.screenBrightness != target) {
+        if (force || attrs.screenBrightness != target) {
             attrs.screenBrightness = target
             window.attributes = attrs
         }
         // 창 플래그와 함께 WebView 자체에도 keepScreenOn을 걸어 둔다(보강).
         RemoteWebContainer.setKeepScreenOn(screenActive && plan.keepScreenOn)
-        syncBlackOverlay(plan.blackOverlay)
+        syncBlackOverlay(plan.blackOverlay, force = force)
         recordBrightnessApplied(target, plan)
+        clearWakeWindowFlagsIfUnlocked()
     }
 
     /** 적용값·설정을 상태(`state` 응답)와 로그에 남긴다 — 값은 비밀이 아니라 이 줄만 남긴다. */
@@ -659,14 +757,18 @@ class MainActivity : AppCompatActivity() {
      * OLED BLACK_OVERLAY 뷰를 Activity 최상위에서 켜고/끈다. 켜면 상태·내비게이션 바를 숨기고
      * edge-to-edge로 바꿔 순수 검정이 화면 전체를 덮게 한다(Activity는 resumed 상태라 WebView의
      * `document.visibilityState`는 `visible` 그대로다). 끄면 시스템 바와 원래 레이아웃을 되돌린다.
+     *
+     * @param force v0.8.5 — 표시 중이어도 검정 덮개·숨긴 시스템 바를 다시 맞춘다(포그라운드 복귀 복구).
      */
-    private fun syncBlackOverlay(show: Boolean) {
-        if (blackOverlayShown == show) return
+    private fun syncBlackOverlay(show: Boolean, force: Boolean = false) {
         val overlay = blackOverlayView
         if (overlay == null) {
             blackOverlayShown = false
             return
         }
+        if (!force && blackOverlayShown == show) return
+        // 강제 모드라도 내릴 상태이고 이미 내려져 있으면 다시 건드리지 않는다.
+        if (force && !show && !blackOverlayShown) return
         blackOverlayShown = show
         runCatching {
             val controller = WindowInsetsControllerCompat(window, window.decorView)

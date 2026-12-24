@@ -1,5 +1,6 @@
 package com.kkabi.remoteweb.service
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -58,6 +59,10 @@ import com.kkabi.remoteweb.state.PlaybackProbe
 import com.kkabi.remoteweb.state.PlaybackStatus
 import com.kkabi.remoteweb.state.RemoteMode
 import com.kkabi.remoteweb.state.RemotePowerPlan
+import com.kkabi.remoteweb.state.ScreenWakeDecision
+import com.kkabi.remoteweb.state.ScreenWakePlan
+import com.kkabi.remoteweb.state.ScreenWakeWindow
+import com.kkabi.remoteweb.state.WakeResult
 import com.kkabi.remoteweb.state.RemoteSnapshot
 import com.kkabi.remoteweb.state.RemoteWebState
 import com.kkabi.remoteweb.state.ServiceLifecycle
@@ -189,6 +194,12 @@ class RemoteService : Service() {
     private val throttle = NotificationThrottle()
 
     private var wakeLock: PowerManager.WakeLock? = null
+
+    /** v0.8.5 — 마지막 원격 깨우기 판단 결과(`already_interactive`/`keyguard_secure`/`wakeup_requested`). */
+    private var lastWakeResult: String? = null
+
+    /** v0.8.5 — 화면 깨우기용 짧은 WakeLock(최대 5초, 타임아웃·콜백·정리에서 즉시 해제). */
+    private var wakeupLock: PowerManager.WakeLock? = null
     /** 토렌트 전용 `PARTIAL_WAKE_LOCK` — 활성 다운로드가 있을 때만 유지하고, 없으면 즉시 해제한다(§6.3). */
     private var torrentWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -469,6 +480,8 @@ class RemoteService : Service() {
         torrentStopDispatcher.dispatch(torrentManager)
         RemoteWebContainer.destroy()
         releaseLocks()
+        releaseWakeupLock()
+        lastWakeResult = null
         // v0.7.1 — 서비스 정지 시 BLACK_OVERLAY 저장값을 반드시 지운다(stale overlay 방지).
         // 이게 없으면 서비스를 멈춘 뒤 Activity를 열었을 때 저장된 blackOverlay=true 때문에 검은 화면이 남았다.
         val screenBefore = ScreenAwakeStore.load(this)
@@ -619,6 +632,70 @@ class RemoteService : Service() {
         RemoteWebState.store.update { it.copy(relayNote = status.label, poll = status.report) }
     }
 
+    // ---- v0.8.5 안전한 화면 깨우기 (권한 추가 0) ----------------------------------
+
+    /** 화면이 켜져 있는가(`PowerManager.isInteractive`) — 읽기 실패 시 깨우지 않는 쪽으로 본다. */
+    private fun isScreenInteractive(): Boolean = runCatching {
+        getSystemService(PowerManager::class.java)?.isInteractive ?: true
+    }.getOrDefault(true)
+
+    /** PIN·패턴·비밀번호 잠금이 있는가(`KeyguardManager.isKeyguardSecure`) — 권한 없이 읽는다. */
+    private fun isKeyguardSecure(): Boolean = runCatching {
+        getSystemService(KeyguardManager::class.java)?.isKeyguardSecure ?: true
+    }.getOrDefault(true)
+
+    /**
+     * v0.8.5 — 지금 화면·잠금 상태로 깨우기 판단만 내리고 결과를 기억한다(부수효과 없음).
+     * 저장값(BLACK_OVERLAY 등)을 먼저 반영한 뒤 [requestSafeWakeup]을 불러야 화면이 켜지자마자
+     * Activity 가 새 설정대로 복구된다.
+     */
+    private fun decideScreenWake(): ScreenWakeDecision {
+        val decision = ScreenWakePlan.decide(isScreenInteractive(), isKeyguardSecure())
+        lastWakeResult = decision.wakeResult
+        return decision
+    }
+
+    /**
+     * v0.8.5 — 판단이 `wakeup_requested` 일 때만 부른다(보안 잠금 `keyguard_secure` 는 절대 깨우지 않는다).
+     * Activity 창에 `setShowWhenLocked(true)` + `setTurnScreenOn(true)`(API 26 은 같은 창 플래그)을
+     * 요청하고, 기존 `WAKE_LOCK` 권한으로 **최대 5초**짜리 wakeup WakeLock 을 잡는다.
+     */
+    private fun requestSafeWakeup() {
+        // Activity 가 살아 있으면 그 창이 잠금화면 위 표시·화면 켜기를 건다(WeakReference — 누수 없음).
+        ScreenWakeWindow.request()
+        acquireWakeupLock()
+    }
+
+    /** v0.8.5 — 화면 깨우기용 짧은 WakeLock. 5초 타임아웃과 콜백, `cleanup` 에서 반드시 해제한다. */
+    @Suppress("DEPRECATION")
+    private fun acquireWakeupLock() {
+        releaseWakeupLock()
+        val power = getSystemService(PowerManager::class.java) ?: return
+        val lock = runCatching {
+            power.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                ScreenWakePlan.WAKEUP_LOCK_TAG,
+            ).apply { setReferenceCounted(false) }
+        }.getOrNull() ?: return
+        wakeupLock = lock
+        runCatching { lock.acquire(ScreenWakePlan.WAKEUP_LOCK_TIMEOUT_MILLIS) }
+        handler.postDelayed({ releaseWakeupLock() }, ScreenWakePlan.WAKEUP_LOCK_TIMEOUT_MILLIS)
+    }
+
+    /** v0.8.5 — wakeup WakeLock 을 즉시 해제한다(여러 번 불러도 안전). */
+    private fun releaseWakeupLock() {
+        val lock = wakeupLock ?: return
+        wakeupLock = null
+        runCatching { if (lock.isHeld) lock.release() }
+    }
+
+    /** 맨 끝 상태 문구에 붙일 깨우기 결과 안내(이미 켜져 있으면 빈 문자열). */
+    private fun wakeNote(decision: ScreenWakeDecision): String = when (decision.result) {
+        WakeResult.WAKEUP_REQUESTED -> " · 화면 켜기 요청"
+        WakeResult.KEYGUARD_SECURE -> " · 잠금화면(PIN/패턴) 해제 필요"
+        WakeResult.ALREADY_INTERACTIVE -> ""
+    }
+
     // ---- 전원·폴링 제어 (원격 sleep·wake·standby·resume) ----------------------------
 
     /**
@@ -628,8 +705,13 @@ class RemoteService : Service() {
      * 12-22 실기기 피드백("슬립 안됨")의 원인은 예전 `sleep`이 `FLAG_KEEP_SCREEN_ON`만 놓아서, 충전 중
      * (Stay awake)이거나 화면 꺼짐 시간이 긴 기기에서 화면이 그대로 켜져 있었기 때문이다. 이제는 검정
      * 덮개로 즉시 어두워지고(=`visibilityState=visible` 유지), 탭/롱프레스나 `wake`로 즉시 해제된다.
+     *
+     * v0.8.5 — 화면이 꺼져 있고 보안 잠금이 없으면(`wakeup_requested`) 저장값을 먼저 쓴 뒤 화면을
+     * 안전하게 깨워 **검정 덮개 아래로 바로 들어가게** 한다. 보안 잠금(`keyguard_secure`)이면
+     * 잠금화면을 건드리지 않고 결과만 보고한다.
      */
     private fun applySleep(standby: Boolean): Map<String, Any?> {
+        val decision = decideScreenWake()
         val next = RemotePowerPlan.onSleep(ScreenAwakeStore.load(this))
         ScreenAwakeStore.save(this, next)
         val nextMode = RemotePowerPlan.modeAfterSleep(standby, mode)
@@ -641,20 +723,28 @@ class RemoteService : Service() {
                 dimScreen = next.dimScreen,
                 blackOverlay = next.blackOverlay,
                 mode = nextMode,
-                lastCommand = if (nextMode.standby) {
+                lastCommand = (if (nextMode.standby) {
                     "원격 슬립: BLACK_OVERLAY ON · 저전력 대기(30초 폴링)"
                 } else {
                     "원격 슬립: BLACK_OVERLAY ON"
-                },
+                }) + wakeNote(decision),
             )
         }
         // 모드가 내려가도 폴러는 살아 있어 wake를 받을 수 있고, 바로 한 번 확인해 둔다.
         poller?.poke()
+        if (decision.requestWakeup) requestSafeWakeup()
         return currentStatus()
     }
 
-    /** `wake`: BLACK_OVERLAY를 끄고 화면 꺼짐 방지를 다시 잡아 활성(동적 폴링)으로 돌아온다. */
+    /**
+     * `wake`: BLACK_OVERLAY를 끄고 화면 꺼짐 방지를 다시 잡아 활성(동적 폴링)으로 돌아온다.
+     *
+     * v0.8.5 — 화면이 꺼져 있고 보안 잠금이 없으면(`wakeup_requested`) 저장값을 먼저 쓴 뒤
+     * 안전하게 화면을 깨운다. PIN·패턴 잠금(`keyguard_secure`)이면 잠금화면을 우회하지 않고
+     * `wakeResult="keyguard_secure"` 로 알려 준다(사람이 잠금 해제해야 함).
+     */
     private fun applyWake(): Map<String, Any?> {
+        val decision = decideScreenWake()
         val next = RemotePowerPlan.onWake(ScreenAwakeStore.load(this))
         ScreenAwakeStore.save(this, next)
         mode = RemoteMode.ACTIVE
@@ -665,11 +755,13 @@ class RemoteService : Service() {
                 dimScreen = next.dimScreen,
                 blackOverlay = next.blackOverlay,
                 mode = mode,
-                lastCommand = "원격 깨우기: BLACK_OVERLAY OFF · 화면 꺼짐 방지 ON · 활성(0.75~7초 폴링)",
+                lastCommand = "원격 깨우기: BLACK_OVERLAY OFF · 화면 꺼짐 방지 ON · 활성(0.75~7초 폴링)" +
+                    wakeNote(decision),
             )
         }
         ensureWakeLock()
         poller?.poke()
+        if (decision.requestWakeup) requestSafeWakeup()
         return currentStatus()
     }
 
@@ -679,8 +771,11 @@ class RemoteService : Service() {
      * v0.7.1 — **idempotent**: 목표 상태가 이미 BLACK_OVERLAY(또는 이미 꺼짐)면 설정을 다시 쓰거나
      * UI를 다시 건드리지 않고 성공으로 돌려준다(`idempotent:true`, `alreadyInState:true`).
      * `oled:true`가 여러 번·재연결 뒤에 다시 와도 안전하다.
+     * v0.8.5 — `oled:true` 는 이미 덮개가 켜져 있어도 화면이 꺼져 있고 보안 잠금이 없으면
+     * 검정 덮개 아래로 다시 안전하게 깨운다(보안 잠금은 건드리지 않는다).
      */
     private fun applyOled(enabled: Boolean): Map<String, Any?> {
+        val decision = if (enabled) decideScreenWake() else null
         val current = ScreenAwakeStore.load(this)
         val transition = RemotePowerPlan.oledTransition(current, enabled)
         val targetState = HealthPolicy.screenState(
@@ -689,6 +784,7 @@ class RemoteService : Service() {
             settings = transition.settings,
         )
         if (!transition.changed) {
+            if (decision?.requestWakeup == true) requestSafeWakeup()
             return linkedMapOf<String, Any?>(
                 "idempotent" to true,
                 "alreadyInState" to true,
@@ -700,10 +796,15 @@ class RemoteService : Service() {
             it.copy(
                 dimScreen = transition.settings.dimScreen,
                 blackOverlay = transition.settings.blackOverlay,
-                lastCommand = if (enabled) "원격 BLACK_OVERLAY ON" else "원격 BLACK_OVERLAY OFF",
+                lastCommand = if (enabled) {
+                    "원격 BLACK_OVERLAY ON" + (decision?.let { wakeNote(it) } ?: "")
+                } else {
+                    "원격 BLACK_OVERLAY OFF"
+                },
             )
         }
         RemoteRingLog.ring.add(if (enabled) RingLogKind.OLED_ON else RingLogKind.OLED_OFF, "oled enabled=$enabled")
+        if (decision?.requestWakeup == true) requestSafeWakeup()
         return linkedMapOf<String, Any?>(
             "idempotent" to true,
             "alreadyInState" to false,
@@ -730,7 +831,7 @@ class RemoteService : Service() {
         poller?.poke()
     }
 
-    /** 서비스·화면·모드의 지금 상태. `state` 응답의 `serviceRunning`·`screenAwake`·`standby`·`activityVisible`(+`torrent`·`pollIntervalMillis`·`activeUntil`·`lightMode`·`blackOverlay`·`dimScreen`·`brightnessApplied`·`commandAck`·`watchdog`·`secretBackend`). */
+    /** 서비스·화면·모드의 지금 상태. `state` 응답의 `serviceRunning`·`screenAwake`·`standby`·`activityVisible`(+`torrent`·`pollIntervalMillis`·`activeUntil`·`lightMode`·`blackOverlay`·`dimScreen`·`brightnessApplied`·`commandAck`·`watchdog`·`secretBackend`·v0.8.5 `screenInteractive`·`keyguardSecure`·`wakeResult`). */
     private fun currentStatus(): Map<String, Any?> {
         val activePoller = poller
         val pollInterval = activePoller?.currentIntervalMillis(mode)
@@ -769,6 +870,10 @@ class RemoteService : Service() {
             ringLog = RemoteRingLog.ring.toStateList(),
             traffic = trafficStatus(),
             powerGuard = powerGuardStatus(),
+            // v0.8.5 — 화면·잠금 상태와 마지막 깨우기 판단 결과(전달한 값만 state 응답에 실린다).
+            screenInteractive = isScreenInteractive(),
+            keyguardSecure = isKeyguardSecure(),
+            wakeResult = lastWakeResult,
         )
     }
 

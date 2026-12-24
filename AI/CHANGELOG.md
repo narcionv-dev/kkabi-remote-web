@@ -2,6 +2,54 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-25 · v0.8.5 슬립·자동 깨움 — 화면 꺼짐 안전 깨우기 · OLED `BLACK_OVERLAY` 수면 복구 (`0.8.5` / `versionCode 15`) · `feat/v085-sleep-wake-overlay`
+
+**범위**: `main` `e1b246f` 기준. ① 원격 `wake`·`sleep`·`oled:true` 가 화면 꺼짐 상태에서 하는 안전 깨우기 판단과 실행, ② OLED `BLACK_OVERLAY` 수면 복구(포그라운드 복귀 시 강제 재적용 · 화면 꺼짐에서 덮개 아래로 바로 깨우기), ③ `state` 선택 상태 보고(`screenInteractive`·`keyguardSecure`·`wakeResult`).
+**유지 제약(검증됨)**: `AndroidManifest.xml` 권한 7종 **그대로**(`INTERNET`·`ACCESS_NETWORK_STATE`·`FOREGROUND_SERVICE`·`FOREGROUND_SERVICE_DATA_SYNC`·`FOREGROUND_SERVICE_MEDIA_PLAYBACK`·`POST_NOTIFICATIONS`·`WAKE_LOCK`) — **권한 추가 0종**(`SYSTEM_ALERT_WINDOW`·`AccessibilityService`·`DISABLE_KEYGUARD` 없음), `AndroidManifest.xml`·`worker/`·`contracts/`·`.github/workflows/`·`tools/` **0줄 변경**, APK 첨부 없음(PR 단계·로컬 검증만).
+
+### ① 화면 꺼짐 안전 깨우기 — `state/ScreenWakePlan.kt` 신규 · `state/ScreenWakeWindow.kt` 신규 · `RemoteService` · `MainActivity`
+
+- **`ScreenWakePlan.decide(screenInteractive, keyguardSecure)`**(순수 Kotlin, JVM 테스트) — 원격 깨우기 결과를 `already_interactive`(화면이 이미 켜짐 — OS 깨우기 없음) · `keyguard_secure`(화면 꺼짐 + PIN·패턴·비밀번호 잠금 — **절대 우회하지 않고** 요청 없음) · `wakeup_requested`(화면 꺼짐 + 잠금 없음 — 안전한 깨우기 요청) 세 가지로 판단한다. `WAKEUP_LOCK_TIMEOUT_MILLIS = 5_000L`, `WAKEUP_LOCK_TAG = "kkabiRemoteWeb:wakeup"`.
+- **`RemoteService`** — `wake`·`sleep`·`oled:true`(idempotent 경로 포함)에서 판단을 내려 `lastWakeResult` 로 기억하고, `wakeup_requested` 일 때만 ① `ScreenWakeWindow.request()`로 Activity 창에 `setShowWhenLocked(true)` + `setTurnScreenOn(true)`(API 27+, API 26 은 `FLAG_SHOW_WHEN_LOCKED`/`FLAG_TURN_SCREEN_ON`)을 요청하고, ② 기존 `WAKE_LOCK` 권한으로 `SCREEN_BRIGHT_WAKE_LOCK or ACQUIRE_CAUSES_WAKEUP` **최대 5초** wakeup WakeLock을 잡는다(`acquire(5000)` 타임아웃 + 5초 뒤 콜백 해제, `cleanup`/`onDestroy`에서 즉시 해제). 저장값(BLACK_OVERLAY·keepScreenOn)을 **먼저** 반영한 뒤 깨우므로 화면이 켜지자마자 Activity 가 새 설정대로 복구된다.
+- **`ScreenWakeWindow`** — 서비스는 Activity·Window 참조를 갖지 않는다는 규칙 그대로 `WeakReference<Host>` 만 둔다. `MainActivity` 는 `onCreate` 에서 등록→ `onDestroy` 에서 해제하고, 콜백은 메인 스레드로 옮겨 `applySafeWakeupWindow()` 를 실행한다. 화면이 켜지고 잠금이 풀리면 `clearWakeWindowFlagsIfUnlocked()` 로 창 플래그를 되돌린다.
+- **상태 문구** — `wakeup_requested` 면 `원격 깨우기… · 화면 켜기 요청` / `keyguard_secure` 면 `… · 잠금화면(PIN/패턴) 해제 필요` 를 `lastCommand` 에 붙인다(민감값 없음).
+
+### ② OLED `BLACK_OVERLAY` 수면 복구 — `ScreenAwake.kt` · `MainActivity`
+
+- **`ScreenAwakePolicy.foregroundPlan(saved, serviceRunning)` · `overlayRecoveryNeeded(currentlyShown, saved, serviceRunning)`** — 포그라운드 복귀(`onStart`/`onResume`) 계획. 서비스 실행 중이고 저장값 `blackOverlay=true` 면 `keepScreenOn=true`·밝기 `OVERLAY_BRIGHTNESS(0.004f)`·검정 덮개를 되살린다. 서비스가 멈췄으면(v0.7.1 불변) 저장값과 무관하게 덮개를 내린다.
+- **`MainActivity.recoverScreenAwakeOnForeground()`** — `onStart`/`onResume` 마다 `ScreenAwakeStore.load()` 로 저장값을 **다시 읽어** 캐시·체크박스를 맞추고(멈춰 있는 동안 원격 `sleep`·`oled:true`·자동 깨움으로 바뀐 값을 반영), `applyScreenAwake(snapshot, force = true)` 로 `FLAG_KEEP_SCREEN_ON`·`screenBrightness`·`syncBlackOverlay(show, force)`(검정 뷰 VISIBLE·시스템 바 재숨김)를 **같은 값이어도** 다시 적용한다.
+- 서비스 정지(`cleanup`)의 `RemotePowerPlan.onServiceStop` 저장값 정리와 스냅샷 `blackOverlay=false` 는 그대로 — stale black screen 없음.
+
+### ③ 선택 상태 보고 — `RemotePowerPlan.statusData`
+
+- `screenInteractive: Boolean?` · `keyguardSecure: Boolean?` · `wakeResult: String?` 를 **전달했을 때만** `state` 응답에 싣는다 — 기존 호출부·테스트의 키 집합은 그대로(값을 안 넘기면 키 없음). `RemoteService.currentStatus()` 는 `screenInteractive`·`keyguardSecure`(실시간)·`wakeResult`(마지막 판단, 없으면 생략)를 넘긴다.
+
+### 테스트 — `ScreenWakePlanTest.kt` 신규 15건
+
+- `already_interactive`(잠금 여부 무관) · `keyguard_secure`(**절대 깨우지 않음**) · `wakeup_requested`(`showWhenLocked`·`turnScreenOn`) · `wakeResult` 문자열 · wakeup WakeLock 5초 이하 · `WakeResult` wire 왕복 · 포그라운드 복귀 `blackOverlay` 복구(keepScreenOn·0.004f·덮개) · 복구 필요 여부 · 서비스 정지 stale overlay 제거(v0.7.1) · `statusData` 선택 키 미전달 시 없음/전달 시 포함 · `ScreenWakeWindow` WeakReference 등록·해제.
+
+### 버전·문서
+
+- `app/build.gradle.kts` `versionCode 14 → 15`, `versionName "0.8.4" → "0.8.5"`. `README.md`·`AI/TASKS.md`·`AI/CHANGELOG.md`·`AI/CHECKLIST-v081-device.md` 갱신.
+
+### 검증 결과
+
+| 항목 | 결과 |
+| --- | --- |
+| `./gradlew --no-daemon testDebugUnitTest` (Gradle 8.9 / JDK 17, offline) | 통과 — **583/583**, 실패 0 (기준 568 + 신규 15) |
+| `./gradlew --no-daemon lintDebug` | 통과 — **0 errors**, 5 warnings(오프라인 기준: DiscouragedApi·ChromeOsAbiSupport·SetJavaScriptEnabled·DataExtractionRules·ObsoleteSdkInt — 모두 기존) |
+| `./gradlew --no-daemon assembleDebug` | 성공 — **35,388,201 bytes**, `versionCode 15` / `versionName 0.8.5`(로컬 검증용 — 전달 없음) |
+| `aapt2 dump badging` | `versionCode='15' versionName='0.8.5'` · 앱 권한 **7종 유지**, 위험 권한 0 |
+| 금지 범위 | `AndroidManifest.xml`·`worker/`·`contracts/`·`.github/workflows/`·`tools/` **0줄 변경** |
+
+### 남은 미확인 (실기기 — 모두 `미확인`)
+
+- **실기기 `SCREEN_OFF` 검증(물리 S21 필요)**: 화면 꺼짐 + 스와이프/잠금 없음에서 `sleep`·`wake`·`oled:true` 가 화면을 켜고 `BLACK_OVERLAY`/일반 화면으로 바로 들어오는지, `document.visibilityState=visible` 유지·폴링 계속.
+- 화면 꺼짐 + PIN·패턴 잠금에서 `keyguard_secure` 로만 보고되고 잠금화면을 건드리지 않는지.
+- 잠금이 풀린 뒤 `showWhenLocked`/`turnScreenOn` 플래그가 정리되는지(API 26 폴백 포함).
+- Activity 가 이미 사라진 경우(최근 앱에서 닫힘) wakeup WakeLock 으로 화면만 켜지는 동작.
+- 기존 실기기 14항목·v0.8.4 추가 항목의 `미확인` 전부.
+
 ## 2026-12-24 · v0.8.4 폴링 상한·`onTimeout` 정리·`CancelSlot` 경합 보강 (`0.8.4` / `versionCode 14`) · `fix/v084-fgs-timeout-poll-cap`
 
 **범위**: `main` `3634588`(v0.8.3) 기준. 노션 「리모트웹」 `Vooy`(`일꾼`) 2026-12-24 18:10 KST 댓글 4가지와 PR #15 검수 비차단 메모(`CancelSlot` 경합) 반영 — ① DO+REST 1단계 0.75초 폴링 상한·백오프 가드, ② Android 15 `dataSync` 6시간 제한 `onTimeout` 정리·사용자 알림 보강, ③ `CancelSlot` 좁은 경합 최소 수정, ④ 실기기 체크리스트 `미확인` 항목 추가.

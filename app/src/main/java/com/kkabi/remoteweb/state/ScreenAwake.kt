@@ -102,6 +102,27 @@ object ScreenAwakePolicy {
     }
 
     /**
+     * v0.8.5 — Activity 가 포그라운드로 돌아올 때(`onStart`/`onResume`) 저장값에서 다시 계산하는 계획.
+     *
+     * Activity 가 멈춰 있는 동안 원격 `sleep`·`oled:true`(또는 자동 깨움)로 저장값 `blackOverlay` 가
+     * 켜졌다면, 복귀하자마자 `keepScreenOn=true`·밝기 [OVERLAY_BRIGHTNESS](0.004f)·검정 덮개를
+     * 다시 적용해 `document.visibilityState=visible` 을 유지한다. 서비스가 멈췄으면(v0.7.1 불변)
+     * 저장값과 무관하게 검정 덮개를 내린다.
+     */
+    fun foregroundPlan(saved: ScreenAwakeSettings, serviceRunning: Boolean): ScreenAwakePlan =
+        plan(saved, active = true, running = serviceRunning)
+
+    /**
+     * v0.8.5 — 지금 창에 덮개가 꺼져 있는데 저장값(`blackOverlay=true`)·서비스 실행 중이라
+     * 포그라운드 복귀 때 다시 덮어야 하는가.
+     */
+    fun overlayRecoveryNeeded(
+        currentlyShown: Boolean,
+        saved: ScreenAwakeSettings,
+        serviceRunning: Boolean,
+    ): Boolean = !currentlyShown && foregroundPlan(saved, serviceRunning).blackOverlay
+
+    /**
      * `WindowManager.LayoutParams.screenBrightness`에 넣을 값.
      * 계획에 밝기가 없으면 `-1f`(기기 기본 밝기)로 되돌린다 — 앱이 밝기를 덮어쓰지 않게.
      */

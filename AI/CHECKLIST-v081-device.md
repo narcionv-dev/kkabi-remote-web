@@ -1,11 +1,12 @@
-# AI/CHECKLIST-v081-device — v0.8.1 실기기 검증표 (`versionCode 11` → `v0.8.4` `versionCode 14` 추가 항목 포함)
+# AI/CHECKLIST-v081-device — v0.8.1 실기기 검증표 (`versionCode 11` → `v0.8.5` `versionCode 15` 추가 항목 포함)
 
 `kkabi-remote-web 안정화 및 SQLite Durable Objects 전환 통합 개발 지시서`의 **§6 실기기 14항목**과
 **§3 `dataSync` FGS 생명주기 기록 항목**, **`upload_file` (`Uri.fromFile` + `allowFileAccess=false`) 첨부 검증**을
 한 곳에 모은 실기기 검증표다. **v0.8.4**에서 `v0.8.3 upload_file` 실기기 성공 여부와
-`앱 전면 + OLED 블랙 오버레이 dataSync 6시간 초과 폴링 유지` 항목을 추가했다(둘 다 **`미확인`**).
+`앱 전면 + OLED 블랙 오버레이 dataSync 6시간 초과 폴링 유지` 항목을 추가했고(둘 다 **`미확인`**),
+**v0.8.5**에서 화면 꺼짐(`SCREEN_OFF`) `sleep`/`wake`/`oled:true` 안전 깨우기와 `BLACK_OVERLAY` 수면 복구 항목을 추가했다(모두 **`미확인`**).
 
-> **상태 원칙**: 이 문서의 14항목과 v0.8.4 추가 항목(A·B) 상태는 **모두 `미확인`**이다. 코드·단위 테스트만으로 확인된 것은
+> **상태 원칙**: 이 문서의 14항목과 v0.8.4 추가 항목(A·B), v0.8.5 추가 항목(C~F) 상태는 **모두 `미확인`**이다. 코드·단위 테스트만으로 확인된 것은
 > "코드 확인"이지 실기기 확인이 아니다 — 검수자가 실기기에서 직접 확인한 항목만 `확인`/`실패`로 바꾼다.
 > 이 PR(v0.8.1)은 APK를 사람에게 전달하지 않으며, 병합 뒤 까비 측 최종 빌드로 검수한다.
 > 업로드 첨부의 세부 절차·실패 대안은 [`AI/CHECKLIST-upload.md`](CHECKLIST-upload.md)를 함께 본다.
@@ -35,6 +36,15 @@
 | --- | --- | --- | --- | --- |
 | A | `v0.8.3 upload_file` 실기기 성공 | `v0.8.3` 실제 터치 트리거(`dispatchPointTap`)로 같은 업로드 페이지에서 파일 선택기가 열리고 `onShowFileChooser` → 첨부·저장까지 성공하는지(12-24 실패했던 페이지에서 재확인) | **미확인** |  |
 | B | 앱 전면 + OLED 블랙 오버레이 `dataSync` 6시간 초과 폴링 유지 | 앱이 항상 앞에 있는 상태(`ActivityVisibility.visible`) + OLED `BLACK_OVERLAY` 켜짐으로 재생 위장 없이 Android 15 `dataSync` 누적 6시간을 넘겨도 폴링이 유지되는지. 앱을 앞으로 가져오면 한도가 초기화되는지도 기록 | **미확인** |  |
+
+### v0.8.5 추가 확인 항목 (실기기 — 물리 S21 필요, 모두 `미확인`)
+
+| # | 항목 | 확인 내용 | 상태 | 비고(확인 시각·기기·근거) |
+| --- | --- | --- | --- | --- |
+| C | `SCREEN_OFF` + 잠금 없음에서 `wake` | 화면이 진짜 꺼진 상태(`PowerManager.isInteractive=false`, 스와이프/잠금 없음)에서 원격 `wake` → `wakeResult="wakeup_requested"` · `setShowWhenLocked(true)`+`setTurnScreenOn(true)`(API 26 은 같은 창 플래그) · 최대 5초 wakeup WakeLock 으로 화면이 켜지고 `visibilityState=visible`·활성 폴링 복귀 | **미확인** |  |
+| D | `SCREEN_OFF` + 잠금 없음에서 `sleep`/`oled:true` | 화면이 꺼진 상태에서 원격 `sleep` 또는 `oled:true` → 검정 `BLACK_OVERLAY` 아래로 바로 깨어나 `keepScreenOn=true`·밝기 `0.004f`·폴링 지속(이미 덮개가 켜져 있어도 다시 깨우는지 포함) | **미확인** |  |
+| E | `SCREEN_OFF` + PIN·패턴 잠금에서 깨우기 | 화면 꺼짐 + 보안 잠금(`isKeyguardSecure=true`)에서 `wake`/`sleep`/`oled:true` → `wakeResult="keyguard_secure"` 로만 보고되고 잠금화면을 건드리지 않음(우회 없음). 사람이 잠금 해제한 뒤에만 `BLACK_OVERLAY` 가 보임 | **미확인** |  |
+| F | 포그라운드 복귀 `BLACK_OVERLAY` 복구·플래그 정리 | 서비스 실행 중·저장값 `blackOverlay=true` 에서 Activity 가 `onStart`/`onResume` 으로 돌아오면 `keepScreenOn=true`·밝기 `0.004f`·검정 덮개·시스템 바 숨김 재적용(일시 중단 뒤 복구 포함). 잠금이 풀린 뒤 `showWhenLocked`/`turnScreenOn` 플래그 정리. 서비스 정지 뒤에는 검은 화면이 남지 않음(v0.7.1) | **미확인** |  |
 
 ## 2. `dataSync` FGS 생명주기 기록표 (지시서 §3)
 

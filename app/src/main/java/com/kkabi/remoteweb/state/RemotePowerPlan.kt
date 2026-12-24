@@ -70,6 +70,9 @@ object RemotePowerPlan {
      * - `commandAck`: 마지막 명령 ACK 레코드(`id`·`cmd`·`state`·타임스탬프)
      * - `watchdog`: WebView watchdog 상태(`phase`·`hungCount`·`recoveredCount`…)
      * - `secretBackend`: 토큰 저장소 백엔드(`encrypted`/`memory` — `memory`면 경고)
+     * - `screenInteractive`: 화면이 켜져 있는가(v0.8.5 — `PowerManager.isInteractive`)
+     * - `keyguardSecure`: PIN·패턴·비밀번호 잠금이 있는가(v0.8.5 — `KeyguardManager.isKeyguardSecure`)
+     * - `wakeResult`: 마지막 원격 깨우기 판단(`already_interactive`/`keyguard_secure`/`wakeup_requested`, v0.8.5)
      */
     fun statusData(
         serviceRunning: Boolean,
@@ -91,6 +94,9 @@ object RemotePowerPlan {
         ringLog: List<Map<String, Any?>>? = null,
         traffic: Map<String, Any?>? = null,
         powerGuard: Map<String, Any?>? = null,
+        screenInteractive: Boolean? = null,
+        keyguardSecure: Boolean? = null,
+        wakeResult: String? = null,
     ): Map<String, Any?> {
         val data = linkedMapOf<String, Any?>(
             "serviceRunning" to serviceRunning,
@@ -115,6 +121,10 @@ object RemotePowerPlan {
         if (ringLog != null) data["ringLog"] = ringLog
         if (traffic != null) data["traffic"] = traffic
         if (powerGuard != null) data["powerGuard"] = powerGuard
+        // v0.8.5 — 화면·잠금 상태와 마지막 깨우기 판단은 전달했을 때만 싣는다(기존 키 집합 유지).
+        if (screenInteractive != null) data["screenInteractive"] = screenInteractive
+        if (keyguardSecure != null) data["keyguardSecure"] = keyguardSecure
+        if (wakeResult != null) data["wakeResult"] = wakeResult
         // 토렌트 요약은 전달됐을 때만 싣는다(기존 호출부·테스트의 키 집합 유지).
         // 엔진이 없는 경우의 0 요약은 StateProbe.merge가 채운다.
         if (torrent != null) data["torrent"] = torrent.toStateMap()
