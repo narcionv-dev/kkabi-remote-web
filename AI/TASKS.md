@@ -236,6 +236,20 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 
 **DoD**: 0.75초 폴링이 연속 빈 응답·장시간 활성에서도 고착되지 않고(상한 시 3초 이상, 조용하면 burst 복귀), `onTimeout`이 서비스·명령·락·WebView를 정리하고 민감값 없는 사용자 알림 뒤 `stopSelf`하며, `CancelSlot` 취소가 늦은 등록에도 정확히 한 번 전달되고, 체크리스트에 실기기 미확인 항목이 명시된다. 매니페스트·권한 7종·Worker·계약 유지.
 
+### ⑭ v0.8.5 슬립·자동 깨움 — 화면 꺼짐 안전 깨우기 · OLED `BLACK_OVERLAY` 수면 복구 (`v0.8.5`, `versionCode 15`, `feat/v085-sleep-wake-overlay`)
+
+`main` `e1b246f` 기준, Android + 문서·체크리스트 범위. 권한 추가 0종(기존 7종 그대로), `AndroidManifest.xml`·`worker/`·`contracts/`·`.github/workflows/`·`tools/` 0줄.
+
+- [x] **① 화면 꺼짐 안전 깨우기** — `state/ScreenWakePlan.kt`(순수): `already_interactive`(화면 켜짐) · `keyguard_secure`(PIN·패턴 잠금 — **절대 우회 안 함**, 요청 없음) · `wakeup_requested`(화면 꺼짐 + 잠금 없음 — `setShowWhenLocked(true)`+`setTurnScreenOn(true)`, API 26 은 같은 창 플래그 + 최대 5초 wakeup WakeLock). `state/ScreenWakeWindow.kt`(WeakReference 다리) · `RemoteService`(`wake`/`sleep`/`oled:true`에서 판단·저장값 먼저 반영 뒤 깨우기) · `MainActivity`(창 플래그 적용·잠금 풀리면 해제).
+- [x] **② OLED `BLACK_OVERLAY` 수면 복구** — `ScreenAwakePolicy.foregroundPlan`·`overlayRecoveryNeeded`, `MainActivity.recoverScreenAwakeOnForeground()`가 `onStart`/`onResume` 마다 저장값을 다시 읽어 실행 중·`blackOverlay=true` 면 `keepScreenOn`·밝기 `0.004f`·검정 덮개를 강제 재적용. 서비스 정지 시 저장값 정리·덮개 제거(v0.7.1 불변) 유지.
+- [x] **③ 상태 보고(선택 키)** — `RemotePowerPlan.statusData`에 `screenInteractive`·`keyguardSecure`·`wakeResult` 를 넘긴 경우에만 추가. `RemoteService.currentStatus()`가 실시간 화면·잠금 값과 마지막 판단을 넘김.
+- [x] **④ 테스트·체크리스트** — `ScreenWakePlanTest` 15건 신규. `AI/CHECKLIST-v081-device.md`에 v0.8.5 실기기 `SCREEN_OFF` 확인 항목을 **`미확인`** 으로 추가.
+- [x] **버전·문서** — `versionCode 14 → 15`, `versionName "0.8.4" → "0.8.5"`, `README.md`·`AI/CHANGELOG.md`·`AI/TASKS.md` 갱신.
+- [x] **검증** — Android **583/583**(+15: `ScreenWakePlanTest`) · `lintDebug` 0 errors(5 warnings, 오프라인 기준 기존) · `assembleDebug` 35,388,201 bytes(`versionCode 15`/`0.8.5`, 로컬 검증용 — 전달 없음) · 권한 7종 유지.
+- [ ] 실기기 확인(까비 검수 — 물리 S21): 진짜 `SCREEN_OFF` 상태에서 `sleep`/`wake`/`oled:true` 안전 깨우기·`BLACK_OVERLAY` 복구·잠금 없음/잠금 있음 분기·`visibilityState=visible` 유지.
+
+**DoD**: 실제 화면 꺼짐에서 잠금이 없으면 `wake`·`sleep`·`oled:true` 가 안전하게 화면을 켜(최대 5초 wakeup WakeLock + `setShowWhenLocked`/`setTurnScreenOn`) `BLACK_OVERLAY` 수면으로 바로 들어가고, PIN·패턴 잠금이면 절대 우회하지 않고 `keyguard_secure` 로 보고하며, 포그라운드 복귀 시 저장값 `blackOverlay` 면 밝기 `0.004f`·검정 덮개를 되살리고, 서비스 정지 시 덮개가 남지 않는다. 권한 7종·매니페스트·Worker·계약 유지.
+
 ## 3. 진행 기록
 
 | 날짜 | 내용 | 상태 |
@@ -255,6 +269,7 @@ PR A는 네이티브 `libtorrent4j` 의존성과 `TorrentManager` 구현을 **�
 | 2026-12-23 | ⑪ 원격 파일 업로드(`v0.8.0`/`versionCode 10`, `feat/v080-remote-file-upload`, `main` `c72b0e4` 기준) — Worker `POST /upload`·`GET /file/:id`(단발 소비·`file:<id>` 임시 키 TTL 600초·claim 경합 방어)·명령 22종(`upload_file`/`set_file_input`)·`contracts/commands.json` 0.8.0·Android `UploadFilePolicy`/`UploadFileDownloader`/`FileUploadController`/`onShowFileChooser`(필수 `null` 해제·60초 뒤/즉시/24시간 고아 정리) — Worker 100개·앱 492개·`lintDebug` 오류 0(경고 5)·`assembleDebug` 35,343,564 bytes·권한 7종 유지(매니페스트 0줄) | PR 검수 대기 |
 | 2026-12-23 | ⑫ v0.8.1 가드 3건(`versionCode 11`/`0.8.1`, `fix/v081-upload-guards`, `main` `9cff71b` 기준) — `CommandGuardPolicy`(일반 45초·업로드 95초·`expiresAt` 상한)+poller 취소(`CommandRunner.cancel`)·`validateUploadCommandArgs` 강화(혼합 MIME·제어문자·키 화이트리스트·`size`·timeout 불일치 400)·`AI/CHECKLIST-upload.md`(`FileProvider` 대안 메모) — Worker **106/106**·앱 **506개**·`lintDebug` 0 errors·권한 7종 유지·`worker/src/store.ts` 0줄 | PR 검수 대기 |
 | 2026-12-24 | ⑬ v0.8.4 (`versionCode 14`/`0.8.4`, `fix/v084-fgs-timeout-poll-cap`, `main` `3634588` 기준) — 0.75초 폴링 상한(`PollCapGuard`: 연속 빈 응답 8회·누적 60초 → 3초 이상, 조용 60초 후 burst 복귀) · `onTimeout` 토렌트 일시정지→정리→사용자 알림(`remote_web_timeout`, 민감값 없음)→`stopSelf(startId)` · `CancelSlot` 경합 보강(`CancelSlotRegistry`·정확히 1회) · 체크리스트 `미확인` 2항목+기록표 행 — 앱 **568/568**·`lintDebug` 0 errors(8 warnings)·`assembleDebug` 35,388,201 bytes·권한 7종 유지·`AndroidManifest.xml`/`worker/`/`contracts/` 0줄 | PR 검수 대기 |
+| 2026-12-25 | ⑭ v0.8.5 (`versionCode 15`/`0.8.5`, `feat/v085-sleep-wake-overlay`, `main` `e1b246f` 기준) — `ScreenWakePlan`(already_interactive·keyguard_secure·wakeup_requested, 최대 5초 wakeup WakeLock·`setShowWhenLocked`/`setTurnScreenOn`, 권한 추가 0) · `ScreenWakeWindow`(WeakReference) · `RemoteService`(wake/sleep/oled:true 안전 깨우기) · `MainActivity`(포그라운드 복귀 `BLACK_OVERLAY` 강제 복구) · `statusData` 선택 키 `screenInteractive`·`keyguardSecure`·`wakeResult` — 앱 **583/583**(+15)·`lintDebug` 0 errors(5 warnings)·`assembleDebug` 35,388,201 bytes·권한 7종 유지·`AndroidManifest.xml`/`worker/`/`contracts/` 0줄 · 실기기 `SCREEN_OFF` 확인 `미확인` | PR 검수 대기 |
 
 ## 4. 참고
 
