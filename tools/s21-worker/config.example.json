@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "poll_slice_seconds": 1,
+  "modules": {
+    "github_watcher": {
+      "enabled": true,
+      "interval_seconds": 120,
+      "repos": [
+        "narcionv-dev/kkabi-remote-web",
+        "narcionv-dev/kkabi-office",
+        "narcionv-dev/food-archive-android",
+        "narcionv-dev/comic-viewer-android",
+        "narcionv-dev/kkabi-workcam-android",
+        "narcionv-dev/kkabi-translator-android",
+        "narcionv-dev/ai-office"
+      ],
+      "default_branch": "main",
+      "dedupe_ttl_seconds": 600,
+      "max_alerts_per_run": 8,
+      "github_api_base": "https://api.github.com",
+      "request_timeout_seconds": 15,
+      "rate_limit_warn_threshold": 50,
+      "max_retries": 2,
+      "backoff_base_seconds": 1.0
+    },
+    "ddalkak_watcher": {
+      "enabled": true,
+      "interval_seconds": 1800,
+      "url": "https://ddalkak.work/events.json",
+      "allow_hosts": ["ddalkak.work"],
+      "exclude_expired": true,
+      "require_no_login": true,
+      "require_no_identity": true,
+      "require_no_captcha": true,
+      "require_no_sns": true,
+      "require_no_app": true,
+      "only_one_click": false,
+      "exclude_hosts": [],
+      "max_alerts_per_poll": 10,
+      "dedupe_ttl_seconds": 86400,
+      "digest_max_events": 30,
+      "request_timeout_seconds": 15,
+      "max_retries": 2,
+      "backoff_base_seconds": 1.0,
+      "max_redirects": 3
+    },
+    "notion_watcher": {
+      "enabled": false,
+      "interval_seconds": 300,
+      "page_ids": [],
+      "watch_page_edits": true,
+      "watch_comments": true,
+      "max_comments": 30,
+      "request_timeout_seconds": 15,
+      "max_alert_chars": 300
+    },
+    "site_health": {
+      "enabled": true,
+      "interval_seconds": 300,
+      "targets": [
+        {"name": "option-pro", "url": "https://narcion-spec.github.io/option-pro/"},
+        {"name": "kkabi-office", "url": "https://narcionv-dev.github.io/kkabi-office/"},
+        {"name": "rx-receipt", "url": "https://narcion-spec.github.io/option-pro/rx-receipt/"},
+        {"name": "contact", "url": "https://narcionv-dev.github.io/kkabi-office/contact/"}
+      ],
+      "allow_hosts": ["narcion-spec.github.io", "narcionv-dev.github.io"],
+      "timeout_seconds": 10,
+      "max_redirects": 3,
+      "failure_threshold": 2
+    }
+  },
+  "security": {
+    "allow_hosts": [
+      "narcion-spec.github.io",
+      "narcionv-dev.github.io",
+      "ddalkak.work"
+    ]
+  },
+  "commands": {
+    "enabled": true,
+    "commands_file": "commands.json"
+  },
+  "telegram_commands": {
+    "enabled": true,
+    "poll_timeout_seconds": 0
+  },
+  "auto_update": {
+    "enabled": false,
+    "manifest_url": "",
+    "pinned_ref": "",
+    "check_interval_seconds": 300,
+    "allow_hosts": [
+      "raw.githubusercontent.com",
+      "github.com",
+      "objects.githubusercontent.com",
+      "narcion-spec.github.io",
+      "narcionv-dev.github.io"
+    ],
+    "verify_tests": true,
+    "test_timeout_seconds": 120,
+    "request_timeout_seconds": 30,
+    "max_redirects": 3,
+    "rollback_cooldown_seconds": 3600
+  },
+  "handoff": {
+    "enabled": false,
+    "notion_page_id": "",
+    "github_repo": "",
+    "github_issue_number": 0,
+    "cooldown_seconds": 60
+  }
+}

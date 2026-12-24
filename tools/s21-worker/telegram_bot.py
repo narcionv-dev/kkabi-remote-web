@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""telegram_bot.py — 선택적 텔레그램 2-way 명령 핸들러 (long polling).
+
+`TELEGRAM_CHAT_ID` 로 설정된 단 하나의 채팅에서 온 명령만 처리한다.
+허용 명령: /status, /digest, /ddalkak, /check <url>, /pause, /resume
+- 다른 chat_id 에서 온 업데이트는 조용히 무시한다 (핸들러 호출 없음).
+- 봇 토큰이 포함된 URL 은 로그에 남기지 않는다 (예외는 타입만).
+- getUpdates offset 을 상태에 저장해 같은 업데이트를 다시 처리하지 않는다.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from security import SecretRedactor, UrllibTransport
+
+VERSION = "2.0.0"
+TELEGRAM_MAX_CHARS = 4096
+
+ALLOWED_BOT_COMMANDS = ("status", "digest", "ddalkak", "check", "pause", "resume")
+
+
+def telegram_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def truncate_text(text: str, limit: int = TELEGRAM_MAX_CHARS) -> str:
+    text = str(text)
+    if telegram_len(text) <= limit:
+        return text
+    suffix = "…"
+    budget = max(1, limit - telegram_len(suffix))
+    out = ""
+    for ch in text:
+        if telegram_len(out + ch) > budget:
+            break
+        out += ch
+    return out.rstrip() + suffix
+
+
+def parse_bot_command(text: Any) -> Tuple[str, str]:
+    """'/check https://...' → ('check', 'https://...'). 명령이 아니면 ('', '')."""
+    if not isinstance(text, str):
+        return "", ""
+    stripped = text.strip()
+    if not stripped.startswith("/"):
+        return "", ""
+    first, _, rest = stripped.partition(" ")
+    first = first.split("@", 1)[0].lstrip("/").lower()
+    return first, rest.strip()
+
+
+class TelegramCommandBot:
+    def __init__(self, bot_token: str, chat_id: str, *,
+                 api_base: str = "https://api.telegram.org",
+                 timeout: float = 25, transport: Any = None,
+                 log: Optional[Callable[[str], None]] = None) -> None:
+        self._bot_token = str(bot_token or "").strip()
+        self._chat_id = str(chat_id or "").strip()
+        self.api_base = str(api_base or "https://api.telegram.org").rstrip("/")
+        self.timeout = float(timeout)
+        self.transport = transport or UrllibTransport()
+        self.log = log or (lambda msg: None)
+        self.redactor = SecretRedactor([self._bot_token, self._chat_id])
+        self.unauthorized_ignored = 0
+
+    @property
+    def configured(self) -> bool:
+        return bool(self._bot_token and self._chat_id)
+
+    def _url(self, method: str) -> str:
+        return f"{self.api_base}/bot{self._bot_token}/{method}"
+
+    def _post(self, method: str, payload: Dict[str, Any], timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        if not self.configured:
+            self.log("[WARN] telegram bot is not configured")
+            return None
+        try:
+            resp = self.transport.request(
+                "POST", self._url(method), {"Content-Type": "application/json"},
+                payload, self.timeout if timeout is None else timeout,
+            )
+        except Exception as exc:
+            self.log(f"[WARN] telegram bot {method} failed: {type(exc).__name__}")
+            return None
+        if not (200 <= int(resp.status) < 300):
+            self.log(f"[WARN] telegram bot {method} HTTP {resp.status}")
+            return None
+        try:
+            data = resp.json()
+        except ValueError:
+            self.log(f"[WARN] telegram bot {method} invalid JSON")
+            return None
+        if not isinstance(data, dict) or not data.get("ok"):
+            self.log(f"[WARN] telegram bot {method} returned ok!=true")
+            return None
+        return data
+
+    def send_message(self, text: str) -> bool:
+        data = self._post("sendMessage", {
+            "chat_id": self._chat_id,
+            "text": truncate_text(text),
+            "disable_web_page_preview": True,
+        })
+        return data is not None
+
+    def _authorized(self, update: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(update, dict):
+            return None
+        message = update.get("message")
+        if not isinstance(message, dict):
+            return None
+        chat = message.get("chat")
+        if not isinstance(chat, dict):
+            return None
+        chat_id = str(chat.get("id") or "").strip()
+        if chat_id != self._chat_id:
+            return None
+        return message
+
+    def _help_text(self) -> str:
+        return (
+            "허용 명령: /status · /digest · /ddalkak · /check <url> · /pause · /resume"
+        )
+
+    def dispatch(self, message: Dict[str, Any], dispatchers: Dict[str, Callable[..., str]]) -> Tuple[bool, str]:
+        """권한이 확인된 메시지 하나를 처리하고 (handled, reply) 를 돌려준다."""
+        text = message.get("text")
+        command, arg = parse_bot_command(text)
+        if not command:
+            return False, ""
+        if command not in ALLOWED_BOT_COMMANDS:
+            return True, self._help_text()
+        handler = dispatchers.get(command)
+        if handler is None:
+            return True, "해당 명령을 처리할 수 없어요."
+        try:
+            if command in ("check", "pause"):
+                reply = handler(arg)
+            else:
+                reply = handler()
+        except Exception as exc:
+            reply = f"명령 처리 실패: {type(exc).__name__}"
+        return True, self.redactor.redact(str(reply or ""))[:TELEGRAM_MAX_CHARS]
+
+    def poll_once(self, state: Dict[str, Any], dispatchers: Dict[str, Callable[..., str]], *,
+                  timeout: float = 0, limit: int = 20) -> int:
+        """getUpdates 를 한 번 호출해 처리한 메시지 수를 돌려준다. state 를 제자리 갱신."""
+        if not self.configured:
+            return 0
+        offset = state.get("telegram_update_offset")
+        payload: Dict[str, Any] = {
+            "timeout": int(timeout), "limit": int(limit), "allowed_updates": ["message"],
+        }
+        if isinstance(offset, int):
+            payload["offset"] = offset
+        data = self._post("getUpdates", payload, timeout=max(self.timeout, float(timeout) + 5.0))
+        if not data:
+            return 0
+        updates = data.get("result")
+        if not isinstance(updates, list):
+            return 0
+        handled = 0
+        for update in updates:
+            if not isinstance(update, dict):
+                continue
+            update_id = update.get("update_id")
+            if isinstance(update_id, int):
+                state["telegram_update_offset"] = update_id + 1
+            message = self._authorized(update)
+            if message is None:
+                self.unauthorized_ignored += 1
+                self.log("[WARN] unauthorized telegram update ignored")
+                continue
+            did_handle, reply = self.dispatch(message, dispatchers)
+            if did_handle and reply:
+                self.send_message(reply)
+                handled += 1
+        return handled
+
+    def notify_text(self, text: str, state: Optional[Dict[str, Any]] = None) -> bool:
+        return self.send_message(text)
