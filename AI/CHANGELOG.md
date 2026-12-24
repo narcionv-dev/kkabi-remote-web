@@ -2,6 +2,53 @@
 
 형식: 날짜 · 버전 · 브랜치/커밋 · 통과 항목 · 남은 점검.
 
+## 2026-12-24 · v0.8.4 폴링 상한·`onTimeout` 정리·`CancelSlot` 경합 보강 (`0.8.4` / `versionCode 14`) · `fix/v084-fgs-timeout-poll-cap`
+
+**범위**: `main` `3634588`(v0.8.3) 기준. 노션 「리모트웹」 `Vooy`(`일꾼`) 2026-12-24 18:10 KST 댓글 4가지와 PR #15 검수 비차단 메모(`CancelSlot` 경합) 반영 — ① DO+REST 1단계 0.75초 폴링 상한·백오프 가드, ② Android 15 `dataSync` 6시간 제한 `onTimeout` 정리·사용자 알림 보강, ③ `CancelSlot` 좁은 경합 최소 수정, ④ 실기기 체크리스트 `미확인` 항목 추가.
+**유지 제약(검증됨)**: `AndroidManifest.xml`(권한 7종·`foregroundServiceType="dataSync|mediaPlayback"`)** 0줄 변경**, `worker/`·`contracts/` **0줄 변경**, `FgsTypePlan`의 "재생 중에만 `mediaPlayback`" 분류 그대로(폴링을 `mediaPlayback`으로 재분류해 제한을 우회하지 않음), APK 첨부 없음(PR 단계·로컬 검증만).
+
+### ① 0.75초 폴링 상한·백오프 가드 — `state/PollCapGuard.kt` 신규 · `DynamicPollPolicy` · `RelayPoller`
+
+- **`DynamicPollPolicy` 상수 추가** — `MAX_EMPTY_FAST_POLLS = 8`(빠른 폴링 중 연속 빈 응답 허용 횟수), `MAX_FAST_BURST_MILLIS = 60_000`(한 번 열린 빠른 폴링 구간 누적 상한), `FALLBACK_INTERVAL_MILLIS = 3_000`(상한 시 최소 간격), `FAST_RESET_QUIET_MILLIS = 60_000`(상한을 풀기 전 조용한 시간). 기존 0.75초/7초/30초/30초/500ms 규칙은 그대로.
+- **`PollCapGuard`(순수 Kotlin)** — `nextInterval(now, base, standby, emptyPoll)`이 `DynamicPollPolicy`가 정한 간격을 받아: 빠른(0.75초) 간격 요청 구간에서 ② 연속 빈 응답이 8회면(=약 6초) 또는 ① 한 번 열린 빠른 구간이 누적 60초를 넘기면 `max(base, 3초)`로 내린다. 명령(`noteCommand`)을 받으면 빈 응답 횟수는 0으로 풀려 연달아 오는 명령은 그대로 0.75초로 받는다. 원래 간격이 유휴(7초 등)이고 마지막 명령 뒤 60초가 지나면 상한과 burst를 풀어 다음 명령부터 다시 0.75초 burst를 허용한다. `previewInterval`은 상태를 바꾸지 않고 화면·`state` 표시용 간격만 계산한다.
+- **`RelayPoller`** — 빈 응답(Idle·Skip 비중복·Error)은 `intervalFor(config, emptyPoll = true)`, 명령 수신(Run·중복 결과 재전송)은 `pollCap.noteCommand(...)`로 알린다. 상한 진입·해제는 링버퍼 `POLL`에 한 번만 남긴다(`poll cap: …`/`poll cap cleared`). `currentIntervalMillis`(=`state.pollIntervalMillis`)도 `previewInterval`로 상한을 반영한다. `start()`/`stop()`에서 가드를 초기화한다.
+
+### ② Android 15 `dataSync` 6시간 제한 `onTimeout` 정리·알림 — `RemoteService` · `strings.xml`
+
+- **`onTimeout(startId, fgsType)` 순서 명시** — ① 토렌트 `pauseAllForTimeout()` → `stopAndCleanup(TIMEOUT_PAUSE_MESSAGE)`으로 진행 중 폴링·실행 중 명령(`RelayPoller.stop` → `CommandRunner.cancel` → `CancelSlot` 취소)·watchdog·WakeLock·WebView 정리 → ② `showTimeoutNotification()`으로 상주 알림(1001)과 분리된 사용자 알림(1002, 채널 `remote_web_timeout`, `IMPORTANCE_DEFAULT`) → ③ `stopSelf(startId)`.
+- **상태·알림 문구** — `TIMEOUT_PAUSE_MESSAGE = "백그라운드 6시간 제한으로 일시 중지됨 — 앱을 열어 재개하세요"`. 알림 제목 "까비리모트 일시 중지됨", 본문 "백그라운드 6시간 제한으로 명령 확인이 멈췄습니다. 앱을 열면 한도가 초기화되고 다시 이어서 시작할 수 있습니다." — **URL·토큰 등 민감값 없음**, 알림 탭 시 `MainActivity` 열림(`setAutoCancel(true)`). Android 13+ `POST_NOTIFICATIONS` 미허용이면 알림만 건너뛴다.
+- 동작 변경 없음 확인: `AndroidManifest.xml`의 `foregroundServiceType="dataSync|mediaPlayback"`와 권한 7종, `FgsTypePlan`(재생 중에만 `mediaPlayback`) 변경 0줄.
+
+### ③ `CancelSlot` 좁은 경합 보강 — `relay/CancelSlot.kt` 신규(분리) · `WebCommandRunner`
+
+- PR #15 검수 메모: `cancel()`이 맵에서 슬롯을 먼저 지워 `uploadFile()`의 `set{}` 등록보다 취소가 먼저 오면 취소 동작이 전달되지 않던 좁은 경합. 이제 `CancelSlotRegistry.cancel()`은 슬롯을 지우지 않고 `slot.cancel()`만 부른다 — 슬롯은 결과가 한 번 닫히거나(`OnceCallback` delegate의 `remove`) 조기에 빠질 때만 지운다.
+- `CancelSlot`을 `synchronized`로 보강해 `set()`/`cancel()`이 어떤 순서·동시에 겹쳐도 취소 동작을 **정확히 한 번**만 실행한다(기존엔 양쪽이 동시에 실행할 수 있었음). `uploadFile` 취소 동작은 `once.fail("명령 실행이 취소되었습니다")`로 결과를 닫아 취소 슬롯을 정리한다(가드 타임아웃·서비스 중지 경로에서는 이미 settled/!running이라 무시).
+
+### ④ 체크리스트 — `AI/CHECKLIST-v081-device.md`
+
+- v0.8.4 추가 확인 항목 2개를 모두 **`미확인`**으로 추가: **A** `v0.8.3 upload_file` 실기기 성공 여부(12-24 실패했던 같은 페이지에서 실제 터치 트리거로 선택기·첨부·저장까지), **B** 앱이 항상 앞에 있는 상태 + OLED `BLACK_OVERLAY`로 `dataSync` 6시간 초과 폴링 유지.
+- §2 FGS 생명주기 기록표에 `앱 전면 + OLED 블랙 오버레이 6시간 초과` 행(모든 칸 **`미확인`**), §3 업로드 표에 `v0.8.3 upload_file` 실기기 성공 행(**`미확인`**) 추가.
+
+### 버전·문서
+
+- `app/build.gradle.kts` `versionCode 13 → 14`, `versionName "0.8.3" → "0.8.4"`. `README.md`·`AI/TASKS.md`·`AI/CHANGELOG.md` 갱신.
+
+### 검증 결과
+
+| 항목 | 결과 |
+| --- | --- |
+| `./gradlew --no-daemon testDebugUnitTest` (Gradle 8.9 / JDK 17, offline) | 통과 — **568/568**, 실패 0 (기준 551 + 신규 17: `PollCapGuardTest` 12 · `CancelSlotTest` 5) |
+| `./gradlew --no-daemon lintDebug` | 통과 — **0 errors**, 8 warnings(기준과 동일: GradleDependency 3·DiscouragedApi·ChromeOsAbiSupport·SetJavaScriptEnabled·DataExtractionRules·ObsoleteSdkInt) |
+| `./gradlew --no-daemon assembleDebug` | 성공 — 35,388,201 bytes, `versionCode 14` / `versionName 0.8.4`(로컬 검증용 — 전달 없음) |
+| `aapt2 dump badging` | `versionCode='14' versionName='0.8.4'` · 앱 권한 **7종 유지**(INTERNET·ACCESS_NETWORK_STATE·FOREGROUND_SERVICE·FOREGROUND_SERVICE_DATA_SYNC·FOREGROUND_SERVICE_MEDIA_PLAYBACK·POST_NOTIFICATIONS·WAKE_LOCK), 위험 권한 0 |
+| 금지 파일 | `worker/`·`contracts/`·`AndroidManifest.xml` **0줄 변경** |
+
+### 남은 미확인 (실기기 — 모두 `미확인`)
+
+- `v0.8.3 upload_file` 실제 터치 트리거 실기기 성공 여부(12-24 실패한 같은 페이지).
+- 앱이 항상 앞에 있는 상태 + OLED `BLACK_OVERLAY`로 `dataSync` 6시간 초과 폴링 유지·`onTimeout` 정리·알림·`stopSelf` 실동작, 앱 전면 시 한도 초기화.
+- 실기기 14항목·업로드 첨부 체크리스트 기존 `미확인` 항목 전부.
+
 ## 2026-12-24 · v0.8.3 `upload_file` 실제 터치 트리거 (`0.8.3` / `versionCode 13`) · `fix/v083-upload-chooser-tap`
 
 **범위**: `main` `865031c`(v0.8.2) 기준 **`upload_file` 파일 선택기 타임아웃 결함** 수정 — v0.8.0~0.8.2가 JS `el.click()`으로 `input[type=file]`을 열던 트리거를 `tap_selector`와 같은 **실제 터치**(`dispatchPointTap`, `MotionEvent` DOWN/UP)로 바꾼다.

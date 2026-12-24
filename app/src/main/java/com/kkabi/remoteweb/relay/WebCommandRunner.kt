@@ -24,7 +24,6 @@ import com.kkabi.remoteweb.web.RemoteSettings
 import com.kkabi.remoteweb.web.RemoteWebContainer
 import com.kkabi.remoteweb.web.ScreenCapture
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -41,26 +40,6 @@ interface CommandRunner {
      * 반환값은 취소할 실행을 찾았는지. 기본 구현은 할 일 없음(false).
      */
     fun cancel(commandId: String): Boolean = false
-}
-
-/** 실행 중인 명령 하나의 취소 창구 — 어느 스레드에서 불려도 안전하다. */
-private class CancelSlot {
-    @Volatile
-    private var action: (() -> Unit)? = null
-
-    @Volatile
-    private var cancelled: Boolean = false
-
-    /** 나중에 등록된 취소 동작. 이미 취소됐으면 즉시 실행한다. */
-    fun set(newAction: () -> Unit) {
-        action = newAction
-        if (cancelled) runCatching { newAction() }
-    }
-
-    fun cancel() {
-        cancelled = true
-        action?.let { runCatching { it() } }
-    }
 }
 
 /**
@@ -91,12 +70,11 @@ class WebCommandRunner(
     private val fileDownloader: RemoteFileDownloader = RelayFileDownloader(context),
 ) : CommandRunner {
 
-    /** 실행 중인 명령 id별 취소 창구(v0.8.1) — 결과가 한 번 닫히면 지운다. */
-    private val cancelSlots = ConcurrentHashMap<String, CancelSlot>()
+    /** 실행 중인 명령 id별 취소 창구(v0.8.1, v0.8.4 경합 보강) — 결과가 한 번 닫히면 지운다. */
+    private val cancelSlots = CancelSlotRegistry()
 
     override fun run(command: RelayCommand, callback: (CommandOutcome) -> Unit) {
-        val slot = CancelSlot()
-        cancelSlots[command.id] = slot
+        cancelSlots.register(command.id)
         val once = OnceCallback(delegate = { outcome ->
             cancelSlots.remove(command.id)
             callback(outcome)
@@ -110,11 +88,7 @@ class WebCommandRunner(
         }
     }
 
-    override fun cancel(commandId: String): Boolean {
-        val slot = cancelSlots.remove(commandId) ?: return false
-        slot.cancel()
-        return true
-    }
+    override fun cancel(commandId: String): Boolean = cancelSlots.cancel(commandId)
 
     private fun execute(command: RelayCommand, once: OnceCallback, allowLightRetry: Boolean = true) {
         val invalid = CommandParser.validate(command)
@@ -211,10 +185,13 @@ class WebCommandRunner(
 
         // v0.8.1 — poller 가드 타임아웃·서비스 중지로 취소되면 내려받기 스레드를 끊고,
         // 장전된 업로드는 메인 스레드에서 취소한다(임시 파일 즉시 삭제 + 늦은 파일 선택기는 null 해제).
-        cancelSlots[command.id]?.set {
+        // v0.8.4 — 슬롯은 맵에 남아 있으므로 이 등록 전에 취소가 먼저 와도 set{}이 즉시 실행된다.
+        // 취소는 결과를 한 번 닫아(once.fail) 취소 슬롯을 정리한다 — 실행기가 이미 닫았으면 무시된다.
+        cancelSlots.slot(command.id)?.set {
             cancelled.set(true)
             downloadThread.get()?.interrupt()
             downloadCancel()
+            once.fail("명령 실행이 취소되었습니다")
             mainHandler.post {
                 stagedFile.get()?.let { UploadFilePolicy.deleteStagedFile(cacheRoot, it) }
                 uploads.cancelActive(fileId, "명령 실행이 취소되었습니다")

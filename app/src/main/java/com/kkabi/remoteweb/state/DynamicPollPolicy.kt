@@ -15,6 +15,12 @@ package com.kkabi.remoteweb.state
  * 유예 창은 마지막 명령이 **끝난 시각**부터 30초다([activeUntil]). 명령을 하나 받을 때마다
  * 창이 다시 30초로 늘어나므로 연달아 보내는 작업은 0.75초 간격으로 이어진다.
  *
+ * **v0.8.4 0.75초 폴링 상한** — DO+REST 1단계에서 0.75초 폴링이 하루 종일 이어지면 115,200회/일로
+ * 무료 요청 한도를 넘기 쉽다. 그래서 초고빈도(0.75초) 구간에는 [PollCapGuard]가 두 상한을 건다:
+ * ① 빠른 폴링 중 연속 빈 응답 [MAX_EMPTY_FAST_POLLS]회, ② 한 번 열린 빠른 폴링 구간 누적
+ * [MAX_FAST_BURST_MILLIS]. 상한에 걸리면 [FALLBACK_INTERVAL_MILLIS](3초) 이상으로 내리고,
+ * 마지막 명령 뒤 [FAST_RESET_QUIET_MILLIS] 동안 조용하면 새 burst를 허용한다.
+ *
  * Android 클래스에 기대지 않아 JVM 단위 테스트로 그대로 검증한다.
  */
 object DynamicPollPolicy {
@@ -33,6 +39,18 @@ object DynamicPollPolicy {
 
     /** 폴링 간격으로 허용하는 하한(ms) — 실수로 0에 가까운 간격을 만들지 않는다. */
     const val MIN_INTERVAL_MILLIS = 500L
+
+    /** v0.8.4 — 한 번 열린 빠른(0.75초) 폴링 구간의 누적 상한(ms). 넘기면 3초 이상으로 내린다. */
+    const val MAX_FAST_BURST_MILLIS = 60_000L
+
+    /** v0.8.4 — 빠른 폴링 중 연속 빈 응답(명령 없음) 허용 횟수. 넘기면 3초 이상으로 내린다. */
+    const val MAX_EMPTY_FAST_POLLS = 8
+
+    /** v0.8.4 — 상한에 걸렸을 때의 최소 간격(ms) — 기본 유휴 7초보다 빠르되 3초 아래로는 내리지 않는다. */
+    const val FALLBACK_INTERVAL_MILLIS = 3_000L
+
+    /** v0.8.4 — 상한을 풀기 전 필요한 조용한 시간(ms). 마지막 명령 뒤 이만큼 지나야 새 burst를 연다. */
+    const val FAST_RESET_QUIET_MILLIS = 60_000L
 
     /** 명령이 [completedAtMillis]에 끝났을 때 유예 창이 끝나는 시각. */
     fun activeUntil(completedAtMillis: Long): Long = completedAtMillis + GRACE_WINDOW_MILLIS
