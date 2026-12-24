@@ -1,0 +1,212 @@
+# s21-worker — 갤럭시 S21(Termux) 통합 워커
+
+공기계 **갤럭시 S21 Termux**에서 돌아가는 통합 감시·제어 워커입니다.
+기존 3호 `s21-github-watcher` 와 2호 `s21-ddalkak-watcher` 를 하나의 모듈 플랫폼으로
+합치고, Notion 감시 · 라이브 사이트 상태 점검 · 공유 제어판 명령 · 텔레그램 2-way 명령 ·
+안전 자동 업데이트 · 선택 AI 브리지를 더했습니다.
+
+- **Python 표준 라이브러리만 사용** (`pip install` 불필요, Termux `pkg install python` 만)
+- **하드코딩된 비밀값 없음** — 토큰은 `.env`/환경변수에서만 읽고 로그에 남기지 않음
+- **`WORKER_TRIGGER_ENABLED=false` 유지** — SSH·임의 shell 실행 기능 없음
+- 이 폴더 파일만으로 자체 완결 (다른 폴더 import 없음)
+
+> ⚠️ 이 폴더는 `app/`, `worker/`, `contracts/`, `.github/workflows/`, `AI/`,
+> `tools/s21-github-watcher/` 를 전혀 수정하지 않고 `tools/s21-worker/` 만 추가합니다.
+
+---
+
+## 1. 빠른 시작 (Termux)
+
+```bash
+cd ~/storage/downloads
+mkdir -p s21-worker && cd s21-worker
+# 이 폴더의 파일을 복사/압축 해제한 뒤
+cp config.example.json config.json
+cp .env.example .env && chmod 600 .env
+nano .env            # GITHUB_TOKEN · TELEGRAM_BOT_TOKEN · TELEGRAM_CHAT_ID 입력
+
+python3 -m unittest discover -v     # 전체 테스트 (오프라인)
+python3 worker.py --status          # 현재 상태
+python3 worker.py --once            # 1회 실행 (cron/supervisor 용)
+python3 worker.py                   # 상시 실행
+```
+
+`.env` 핵심 키:
+
+| 키 | 설명 |
+|---|---|
+| `GITHUB_TOKEN` | fine-grained PAT(read-only: Contents / Pull requests / Actions). 있으면 `github_watcher` 기본 활성 |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | 알림 발송 + 2-way 명령. **이 chat_id 하나만 허용** |
+| `NOTION_TOKEN` | `notion_watcher`·핸드오프용 (기본 비활성) |
+| `LLM_API_KEY` | 비어 있으면 AI 브리지 완전 비활성 |
+| `HANDOFF_ENABLED` | 기본 `false` |
+| `WORKER_TRIGGER_ENABLED` | **항상 `false` 유지** |
+
+종료 코드 (supervisor 호환): `0` 정상 / `1` 런타임 오류 / `2` 설정 오류 /
+`75` 자동 업데이트 적용됨 → 재시작 필요.
+
+---
+
+## 2. 구조
+
+| 파일 | 역할 |
+|---|---|
+| `worker.py` | 메인 루프: 활성 모듈 스케줄 실행, `commands.json` 처리, 텔레그램 명령 폴링, 선택 자동 업데이트, atomic 상태 저장 |
+| `modules/base.py` | 공통 모듈 인터페이스: `check(config, state) -> (alerts, new_state)`, `ModuleMetadata(name, default_interval_seconds, enabled_by_default)` |
+| `modules/github_watcher.py` | GitHub PR/CI/커밋 감시 (독립형, `GITHUB_TOKEN` 있을 때 기본 활성) |
+| `modules/ddalkak_watcher.py` | 공식 `https://ddalkak.work/events.json` 감시, `requires.*` 5종 필터, `exclude_expired`, retry-safe `seen_ids` (기본 활성) |
+| `modules/notion_watcher.py` | Notion 페이지/댓글 읽기 전용 감시 (**기본 비활성**, `NOTION_TOKEN`+`page_ids` 설정 시 활성) — 1호 `s21-notion-watcher` 자리 |
+| `modules/site_health.py` | 라이브 URL(option-pro·kkabi-office·rx-receipt·contact) HTTPS 상태 코드·지연·연속 실패 알림 (기본 활성, SSRF 가드) |
+| `security.py` | `SecretRedactor`, SSRF 가드(HTTPS/allow_hosts/IP·사설망 차단/DNS/리다이렉트 매 홉 검증), 안전 HTTP 전송 |
+| `auto_update.py` | 하드닝 자동 업데이트 (기본 비활성, ref 고정, 다운그레이드 차단, 1시간 쿨다운, SHA-256, 스테이징 테스트, 원자적 교체·롤백) |
+| `command_runner.py` | 공유 제어판 허용 명령 실행기 (화이트리스트 + idempotent 처리 기록) |
+| `telegram_bot.py` | 선택적 텔레그램 long-polling 2-way 명령 (`/status` `/digest` `/ddalkak` `/check` `/pause` `/resume`) |
+| `llm_client.py` | 선택 AI 브리지 — OpenAI 호환 / Gemini REST (키 없으면 비활성) |
+| `ai_handoff.py` | 선택 `[S21일꾼]` 핸드오프 포스터 — Notion 댓글 / GitHub 이슈·PR 댓글 (기본 비활성) |
+| `storage.py` | `.env` 파싱, 원자적 JSON 상태 저장(`tmp` → `fsync` → `os.replace`) |
+| `config.example.json` / `.env.example` / `manifest.example.json` / `commands.example.json` | 예시 설정 |
+| `test_*.py` | 오프라인 `unittest` 모음 |
+
+### 모듈 활성화 규칙
+
+- `config.json` → `modules.<name>.enabled` 가 있으면 그 값, 없으면 `enabled_by_default`.
+- 필수 환경변수가 없으면 활성화되지 않음 (`github_watcher`: `GITHUB_TOKEN`, `notion_watcher`: `NOTION_TOKEN` + `page_ids` + 명시적 `enabled:true`).
+- 주기는 `modules.<name>.interval_seconds` 이며, 제어판 `set_interval` 이 상태의 덮어쓰기 값을 설정합니다.
+
+---
+
+## 3. 보안 가드레일
+
+까비 2026-12-25 04:19 검수 요구 3종을 모두 포함합니다.
+
+1. **비밀값 가리기 (`SecretRedactor`)** — 토큰(`ghp_…`, `github_pat_…`, 텔레그램 `bot…`),
+   `Authorization`/`Bearer`, API 키(`sk-…`, `AIza…`, `secret_…`)를 모든 로그·오류 메시지에서 `***` 로 치환.
+2. **SSRF 가드** (`security.py`, `check_url`·`site_health`·`ddalkak`·자동 업데이트 공통)
+   - HTTPS 만 허용, userinfo(`@`)·비기본 포트 금지
+   - IP 리터럴, `localhost`, `*.local/.internal/.home.arpa`, 사설/루프백/링크로컬/예약/멀티캐스트 IP 차단
+   - 호스트를 **DNS 해석한 모든 주소**가 공용 인터넷인지 확인 (DNS 리바인딩 방지)
+   - `allow_hosts` 엄격 검사 (빈 목록 = 전부 거부, `*` 금지)
+   - 리다이렉트는 직접 따라가며 **매 홉 재검증 (최대 3회)**
+3. **하드닝 `auto_update.py`**
+   - `enabled: false` 기본값
+   - 매니페스트 `ref`(고정 릴리스 태그 또는 7~40자 커밋 SHA) 검증 + `zip_url` 경로에 그 ref 가 실제로 들어있는지 확인. `pinned_ref` 를 설정하면 더 엄격하게 고정
+   - **버전 다운그레이드 차단** — 원격 버전 < 현재 버전이면 `force:true` 여도 `downgrade_blocked`
+   - **1시간 재시도 쿨다운** — 업그레이드 실패·롤백·스테이징 테스트 실패 후 `rollback_cooldown_seconds: 3600` 동안 재시도 안 함 (`auto_update_state.json` 에 기록)
+   - HTTPS allowlist + 정확한 SHA-256 일치 + 임시 폴더 `unittest` 통과 + 원자적 교체/롤백
+   - `.env`, `config.json`, `state.json`, `auto_update_state.json`, `commands.json` 은 zip 에 들어 있어도 절대 덮어쓰지 않음
+   - 스테이징 테스트에는 비밀 환경변수를 제거하고 넘김
+- SSH 없음, 임의 shell 실행 없음, `WORKER_TRIGGER_ENABLED=false` 유지.
+- 알림·조회 외에 외부로 개인정보를 보내지 않음 (딸깍 응모 폼 제출 없음 — 알림만).
+
+---
+
+## 4. 공유 제어판 — 까바·까비 모두 지시 가능
+
+두 피클 모두 `narcionv-dev/kkabi-remote-web` 저장소를 통해 업데이트/명령을 올릴 수 있습니다.
+워커는 같은 폴더의 `commands.json`(config `commands.commands_file`)을 읽습니다.
+
+```json
+{
+  "commands": [
+    {"id": "2026-12-25-001", "command": "digest", "args": {"module": "ddalkak_watcher"}},
+    {"id": "2026-12-25-002", "command": "check_url", "args": {"url": "https://narcion-spec.github.io/option-pro/"}}
+  ]
+}
+```
+
+허용 명령 **ONLY** (`command_runner.py`):
+
+| 명령 | 인자 | 동작 |
+|---|---|---|
+| `digest` | `{}` 또는 `{"module": "ddalkak_watcher"\|"all"}` | 현재 조건 충족 이벤트 요약 전송 |
+| `check_url` | `{"url": "https://…"}` | SSRF 가드 통과한 URL 상태·지연 확인 |
+| `pause` | `{}` 또는 `{"minutes": 1..1440}` | 모듈 실행 일시정지 |
+| `resume` | `{}` | 일시정지 해제 |
+| `set_interval` | `{"module": "…", "seconds": 10..86400}` | 모듈 주기 변경 |
+| `self_update` | `{}` 또는 `{"dry_run": true, "force": false}` | 안전 자동 업데이트 1회 확인 |
+| `run_module` | `{"module": "…"}` | 해당 모듈 즉시 1회 실행 |
+
+- 화이트리스트 외 명령·알 수 없는 인자·타입 오류는 실행하지 않고 `rejected` 로 기록.
+- 명령 `id` 를 `state.json → processed_commands` 에 기록해 같은 ID 는 두 번 실행하지 않음 (idempotent).
+- `commands.example.json` 을 복사해 쓰고, 실제 `commands.json` 은 로컬에 둡니다.
+
+### 업데이트 배포 방법 (까바·까비 공통)
+
+1. `tools/s21-worker/` 변경 후 테스트 통과 확인.
+2. 릴리스 태그(예 `v2.0.1`)를 만들고 `dist/s21-worker.zip` 배포.
+3. `manifest.json` 의 `version`, `ref`, `zip_url`, `sha256` 갱신 (ref 는 태그 또는 커밋 SHA).
+4. 워커 config 의 `auto_update.enabled` 를 `true`, `manifest_url` 을 매니페스트 URL 로 설정.
+5. 워커가 주기적으로 확인 → SHA-256 → 스테이징 테스트 → 교체 → `exit 75` 로 supervisor 재시작.
+
+`manifest.example.json` 참고:
+```json
+{
+  "version": "2.0.0",
+  "ref": "v2.0.0",
+  "zip_url": "https://raw.githubusercontent.com/narcionv-dev/kkabi-remote-web/v2.0.0/dist/s21-worker.zip",
+  "sha256": "<64 hex>",
+  "min_python": "3.8"
+}
+```
+
+---
+
+## 5. 텔레그램 2-way 명령
+
+`TELEGRAM_BOT_TOKEN`·`TELEGRAM_CHAT_ID` 가 있고 `telegram_commands.enabled`(기본 true) 일 때만 동작.
+**`TELEGRAM_CHAT_ID` 의 채팅에서 온 메시지에만 반응**하며 다른 chat_id 는 조용히 무시합니다.
+
+| 명령 | 동작 |
+|---|---|
+| `/status` | 워커·모듈 상태 요약 |
+| `/digest` | 딸깍 이벤트 요약 전송 |
+| `/ddalkak` | 딸깍 이벤트 요약 전송 |
+| `/check <url>` | SSRF 가드 통과한 URL 상태·지연 확인 |
+| `/pause [분]` | 모듈 일시정지 |
+| `/resume` | 일시정지 해제 |
+
+---
+
+## 6. 선택 AI 브리지 활성화
+
+### LLM (`llm_client.py`)
+`.env` 에 아래를 넣으면 활성화됩니다. `LLM_API_KEY` 가 비어 있으면 완전 비활성(네트워크 호출 없음).
+
+```env
+LLM_PROVIDER=openai      # 또는 gemini / openai-compatible
+LLM_API_KEY=...
+LLM_MODEL=gpt-4o-mini    # 또는 gemini-1.5-flash
+LLM_BASE_URL=            # 비우면 기본 엔드포인트
+LLM_TIMEOUT_SECONDS=20   # 1..60
+LLM_MAX_TOKENS=512       # 최대 2048 상한
+```
+
+### `[S21일꾼]` 핸드오프 (`ai_handoff.py`)
+기본 비활성. 켜려면 `.env` 에 `HANDOFF_ENABLED=true`, `NOTION_TOKEN` 또는 `GITHUB_TOKEN` 을 넣고
+`config.json → handoff` 에 대상을 지정합니다.
+
+```json
+"handoff": {
+  "enabled": true,
+  "notion_page_id": "…",
+  "github_repo": "narcionv-dev/kkabi-remote-web",
+  "github_issue_number": 123,
+  "cooldown_seconds": 60
+}
+```
+
+- 메시지에는 자동으로 `[S21일꾼] ` 접두어가 붙습니다.
+- 같은 `idempotency_key` 는 재게시하지 않고, 쿨다운 내 재게시도 막습니다.
+
+---
+
+## 7. 테스트
+
+```bash
+python3 -m py_compile *.py modules/*.py
+python3 -m unittest discover -s tools/s21-worker -v
+```
+
+오프라인(네트워크 없음)으로 전부 통과합니다. 모듈, SSRF 차단, 버전 다운그레이드 차단,
+1시간 롤백 쿨다운, 허용 명령 검증, 비인가 `chat_id` 거부, AI 브리지 기본 비활성 및 mock 호출,
+비밀값 가리기, atomic 상태 저장을 포함합니다.

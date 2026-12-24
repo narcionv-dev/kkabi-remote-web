@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""worker.py — s21-worker 메인 실행기 (갤럭시 S21 Termux, 표준 라이브러리만).
+
+- 활성 모듈을 주기(interval_seconds)에 맞춰 실행하고, 알림은 텔레그램으로 보낸다.
+- 공유 제어판 commands.json 의 허용 명령을 처리한다 (command_runner.py).
+- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume).
+- 선택적 안전 자동 업데이트 (기본 비활성, auto_update.py).
+- 상태는 state.json 에 atomic write. `WORKER_TRIGGER_ENABLED=false` 는 건드리지 않는다
+  (Shell 명령 실행·SSH 기능 없음).
+
+종료 코드 (supervisor 호환):
+  0   정상 종료 (--once 완료, SIGINT/SIGTERM)
+  1   예기치 못한 런타임 오류
+  2   설정/환경 오류
+  75  자동 업데이트 적용됨 — 재시작 필요 (supervisor 가 새 코드로 재기동)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import signal
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from security import UrllibTransport, make_safe_logger
+from storage import (
+    StorageError, load_config_file, load_json_state, now_utc_iso, parse_env_file, save_state,
+)
+
+import auto_update
+import command_runner
+import llm_client
+import telegram_bot
+from modules.base import Alert, ModuleError
+from modules.ddalkak_watcher import DdalkakWatcherModule
+from modules.github_watcher import GitHubWatcherModule
+from modules.notion_watcher import NotionWatcherModule
+from modules.site_health import SiteHealthModule, check_single_url
+
+VERSION = "2.0.0"
+KST = timezone(timedelta(hours=9))
+
+EXIT_OK = 0
+EXIT_RUNTIME = 1
+EXIT_CONFIG = 2
+EXIT_RESTART_REQUIRED = 75
+
+DEFAULT_POLL_SLICE_SECONDS = 1
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "version": 1,
+    "poll_slice_seconds": 1,
+    "modules": {
+        "github_watcher": {"enabled": True, "interval_seconds": 120, "repos": []},
+        "ddalkak_watcher": {"enabled": True, "interval_seconds": 1800},
+        "notion_watcher": {"enabled": False, "interval_seconds": 300, "page_ids": []},
+        "site_health": {"enabled": True, "interval_seconds": 300},
+    },
+    "security": {"allow_hosts": ["narcion-spec.github.io", "narcionv-dev.github.io", "ddalkak.work"]},
+    "commands": {"enabled": True, "commands_file": "commands.json"},
+    "telegram_commands": {"enabled": True, "poll_timeout_seconds": 0},
+    "auto_update": {"enabled": False},
+    "handoff": {"enabled": False},
+}
+
+
+class ConfigError(Exception):
+    """워커 설정 오류."""
+
+
+def default_worker_state() -> Dict[str, Any]:
+    return {
+        "version": 2,
+        "modules": {},
+        "control": {"paused": False, "paused_until": None},
+        "interval_overrides": {},
+        "processed_commands": {},
+        "last_run": {},
+        "telegram_update_offset": None,
+        "auto_update": {"last_check_at": None, "last_status": None},
+        "handoff": {"sent_keys": {}, "last_post_at": None},
+    }
+
+
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def load_worker_config(path: Any) -> Dict[str, Any]:
+    raw = load_config_file(path)
+    cfg = _deep_merge(DEFAULT_CONFIG, raw)
+    slice_seconds = cfg.get("poll_slice_seconds", DEFAULT_POLL_SLICE_SECONDS)
+    if isinstance(slice_seconds, bool) or not isinstance(slice_seconds, (int, float)) or slice_seconds < 0.1:
+        raise ConfigError("poll_slice_seconds must be a number >= 0.1")
+    if not isinstance(cfg.get("modules", {}), dict):
+        raise ConfigError("modules must be an object")
+    return cfg
+
+
+class Worker:
+    def __init__(self, config: Dict[str, Any], env: Dict[str, Any], base_dir: Path, *,
+                 state_path: Optional[Path] = None,
+                 commands_path: Optional[Path] = None,
+                 modules: Optional[Dict[str, Any]] = None,
+                 transport: Any = None,
+                 now_fn: Optional[Callable[[], float]] = None,
+                 sleep_fn: Optional[Callable[[float], None]] = None,
+                 resolver: Any = None,
+                 log: Optional[Callable[[str], None]] = None,
+                 dry_run: bool = False) -> None:
+        self.config = config
+        self.env = env
+        self.base_dir = Path(base_dir)
+        self.state_path = Path(state_path) if state_path else self.base_dir / "state.json"
+        cmd_cfg = config.get("commands") if isinstance(config.get("commands"), dict) else {}
+        self.commands_enabled = cmd_cfg.get("enabled", True) is not False
+        if commands_path is not None:
+            self.commands_path = Path(commands_path)
+        else:
+            name = str(cmd_cfg.get("commands_file") or "commands.json")
+            self.commands_path = Path(name) if Path(name).is_absolute() else self.base_dir / name
+        self.transport = transport or UrllibTransport()
+        self.now_fn = now_fn or time.time
+        self.sleep_fn = sleep_fn or time.sleep
+        self.resolver = resolver
+        self.dry_run = dry_run
+        self.redactor_log = make_safe_logger(log, env)
+        self.log = self.redactor_log
+        self.restart_required = False
+        self.emitted: List[str] = []
+        self.state = load_json_state(self.state_path, default_worker_state)
+        self._ensure_state_shape()
+
+        if modules is not None:
+            self.modules = dict(modules)
+        else:
+            self.modules = self._build_modules()
+
+        self.bot = telegram_bot.TelegramCommandBot(
+            str(env.get("TELEGRAM_BOT_TOKEN") or ""),
+            str(env.get("TELEGRAM_CHAT_ID") or ""),
+            transport=self.transport, log=self.log,
+        )
+        self.command_runner = command_runner.CommandRunner(
+            self._build_command_handlers(), allowed_modules=tuple(self.modules.keys()),
+            now_fn=self.now_fn, log=self.log,
+        )
+
+    # ------------------------------------------------------------------ 상태
+
+    def _ensure_state_shape(self) -> None:
+        for key, value in default_worker_state().items():
+            if key not in self.state:
+                self.state[key] = value
+        if not isinstance(self.state.get("modules"), dict):
+            self.state["modules"] = {}
+        if not isinstance(self.state.get("control"), dict):
+            self.state["control"] = {"paused": False, "paused_until": None}
+        if not isinstance(self.state.get("interval_overrides"), dict):
+            self.state["interval_overrides"] = {}
+        if not isinstance(self.state.get("processed_commands"), dict):
+            self.state["processed_commands"] = {}
+        if not isinstance(self.state.get("last_run"), dict):
+            self.state["last_run"] = {}
+        if not isinstance(self.state.get("auto_update"), dict):
+            self.state["auto_update"] = {"last_check_at": None, "last_status": None}
+
+    def _build_modules(self) -> Dict[str, Any]:
+        common = dict(transport=self.transport, now_fn=self.now_fn, log=self.log,
+                      resolver=self.resolver)
+        return {
+            "github_watcher": GitHubWatcherModule(self.env, **common),
+            "ddalkak_watcher": DdalkakWatcherModule(self.env, **common),
+            "notion_watcher": NotionWatcherModule(self.env, **common),
+            "site_health": SiteHealthModule(self.env, **common),
+        }
+
+    def now(self) -> float:
+        return float(self.now_fn())
+
+    def save(self) -> None:
+        save_state(self.state_path, self.state)
+
+    # ---------------------------------------------------------------- 모듈 설정
+
+    def module_cfg(self, name: str) -> Dict[str, Any]:
+        modules = self.config.get("modules") if isinstance(self.config.get("modules"), dict) else {}
+        cfg = modules.get(name)
+        return cfg if isinstance(cfg, dict) else {}
+
+    def enabled_module_names(self) -> List[str]:
+        names: List[str] = []
+        for name, module in self.modules.items():
+            try:
+                if module.enabled(self.module_cfg(name), self.env):
+                    names.append(name)
+            except Exception:
+                continue
+        return names
+
+    def interval_for(self, name: str) -> int:
+        module = self.modules[name]
+        override = self.state.get("interval_overrides", {}).get(name)
+        return int(module.interval_seconds(self.module_cfg(name), override))
+
+    def _is_paused(self, now: float) -> bool:
+        control = self.state.get("control", {})
+        if not control.get("paused"):
+            return False
+        until = control.get("paused_until")
+        if isinstance(until, (int, float)) and now >= float(until):
+            control["paused"] = False
+            control["paused_until"] = None
+            self.log("[INFO] pause expired — resuming")
+            return False
+        return True
+
+    # ---------------------------------------------------------------- 알림 발송
+
+    def _emit_out(self, text: str) -> bool:
+        """명령 응답/요약을 텔레그램(또는 dry-run 로그)으로 내보낸다."""
+        self.emitted.append(text)
+        if self.dry_run or not self.bot.configured:
+            self.log(text)
+            return False
+        return self.bot.send_message(text)
+
+    def deliver_alerts(self, module_name: str, alerts: List[Alert]) -> List[Alert]:
+        delivered: List[Alert] = []
+        if not alerts:
+            return delivered
+        sender_ok = self.bot.configured and not self.dry_run
+        for alert in alerts:
+            self.emitted.append(alert.text)
+            if self.dry_run:
+                self.log(f"[DRY-RUN] {module_name}: {alert.text}")
+                continue
+            if sender_ok:
+                if self.bot.send_message(alert.text):
+                    delivered.append(alert)
+                else:
+                    self.log(f"[WARN] alert not sent: {module_name}:{alert.key}")
+            else:
+                self.log(f"[ALERT] {module_name}: {alert.text}")
+                delivered.append(alert)  # 텔레그램 미설정 시 로그만 남기고 재알림 루프 방지
+        return delivered
+
+    # ---------------------------------------------------------------- 모듈 실행
+
+    def run_module(self, name: str) -> Dict[str, Any]:
+        if name not in self.modules:
+            raise ConfigError(f"unknown module: {name}")
+        module = self.modules[name]
+        cfg = self.module_cfg(name)
+        prev_state = self.state.get("modules", {}).get(name, {})
+        try:
+            alerts, new_state = module.check(cfg, prev_state)
+        except ModuleError as exc:
+            self.log(f"[ERROR] module {name}: {exc}")
+            return {"module": name, "ok": False, "error": str(exc), "alerts": 0, "delivered": 0}
+        except Exception as exc:
+            self.log(f"[ERROR] module {name}: {type(exc).__name__}")
+            return {"module": name, "ok": False, "error": type(exc).__name__,
+                    "alerts": 0, "delivered": 0}
+        self.state["modules"][name] = new_state
+        delivered = self.deliver_alerts(name, alerts)
+        if delivered and not self.dry_run:
+            module.on_alerts_sent(self.state["modules"][name], delivered)
+        self.state.setdefault("last_run", {})[name] = self.now()
+        self.save()
+        return {"module": name, "ok": True, "alerts": len(alerts), "delivered": len(delivered)}
+
+    def due_modules(self, now: float) -> List[str]:
+        due: List[str] = []
+        last_run = self.state.get("last_run", {})
+        for name in self.enabled_module_names():
+            last = last_run.get(name)
+            interval = self.interval_for(name)
+            if not isinstance(last, (int, float)) or now - float(last) >= interval:
+                due.append(name)
+        return due
+
+    # ---------------------------------------------------------------- 명령 처리
+
+    def _check_url_core(self, url: str) -> Tuple[bool, str]:
+        security_cfg = self.config.get("security") if isinstance(self.config.get("security"), dict) else {}
+        allow_hosts = security_cfg.get("allow_hosts")
+        if not isinstance(allow_hosts, list) or not allow_hosts:
+            allow_hosts = []
+        else:
+            allow_hosts = list(allow_hosts)
+        health_mod = self.modules.get("site_health")
+        if health_mod is not None:
+            health_cfg = health_mod.module_config(self.module_cfg("site_health"))
+            for host in health_cfg.get("allow_hosts") or []:
+                if host not in allow_hosts:
+                    allow_hosts.append(host)
+        result = check_single_url(
+            url, allow_hosts=allow_hosts, transport=self.transport, timeout=10,
+            max_redirects=3, resolver=self.resolver,
+        )
+        if result.get("error_type") == "ssrf":
+            return False, f"⛔ 요청 차단(SSRF): {result.get('error')}"
+        if result.get("status") is None:
+            return False, f"❌ 확인 실패: {result.get('error')}"
+        icon = "✅" if result.get("ok") else "⚠️"
+        return True, (f"{icon} HTTP {result['status']} · {result['latency_ms']} ms\n"
+                      f"{result.get('final_url') or url}")
+
+    def _cmd_digest(self, args: Dict[str, Any]) -> Tuple[bool, str]:
+        target = args.get("module", "ddalkak_watcher")
+        names = list(self.modules.keys()) if target == "all" else [target]
+        sent_any = False
+        for name in names:
+            module = self.modules.get(name)
+            if module is None:
+                continue
+            try:
+                messages = module.digest(self.module_cfg(name))
+            except Exception as exc:
+                self.log(f"[ERROR] digest {name}: {type(exc).__name__}: {exc}")
+                return False, f"digest 실패({name}): {type(exc).__name__}"
+            for message in messages:
+                self._emit_out(message)
+                sent_any = True
+        if not sent_any:
+            self._emit_out(self.status_text())
+        return True, f"digest 완료 ({target})"
+
+    def _cmd_check_url(self, args: Dict[str, Any]) -> Tuple[bool, str]:
+        ok, text = self._check_url_core(args["url"])
+        return ok, text
+
+    def _cmd_pause(self, args: Dict[str, Any]) -> Tuple[bool, str]:
+        now = self.now()
+        minutes = args.get("minutes")
+        control = self.state.setdefault("control", {})
+        control["paused"] = True
+        control["paused_until"] = now + minutes * 60 if isinstance(minutes, int) else None
+        self.save()
+        message = f"모듈 실행 일시정지 ({minutes}분)" if isinstance(minutes, int) else "모듈 실행 일시정지 (resume 전까지)"
+        return True, message
+
+    def _cmd_resume(self, args: Dict[str, Any]) -> Tuple[bool, str]:
+        control = self.state.setdefault("control", {})
+        control["paused"] = False
+        control["paused_until"] = None
+        self.save()
+        return True, "일시정지 해제 — 다시 실행"
+
+    def _cmd_set_interval(self, args: Dict[str, Any]) -> Tuple[bool, str]:
+        module = args["module"]
+        seconds = args["seconds"]
+        self.state.setdefault("interval_overrides", {})[module] = seconds
+        self.save()
+        return True, f"{module} 주기 → {seconds}초"
+
+    def _cmd_self_update(self, args: Dict[str, Any]) -> Tuple[bool, str]:
+        result = auto_update.run_update_check(
+            self.config, base_dir=self.base_dir, transport=self.transport,
+            dry_run=bool(args.get("dry_run", False)), force=bool(args.get("force", False)),
+            resolver=self.resolver, now_fn=self.now_fn, log=self.log,
+        )
+        self.state.setdefault("auto_update", {})["last_status"] = result.status
+        if result.applied:
+            self.restart_required = True
+        self.save()
+        ok = result.status in ("updated", "up_to_date", "dry_run_ok", "disabled",
+                               "not_configured", "cooldown", "downgrade_blocked")
+        return ok, f"self_update: {result.status} — {result.message}"
+
+    def _cmd_run_module(self, args: Dict[str, Any]) -> Tuple[bool, str]:
+        summary = self.run_module(args["module"])
+        if summary.get("ok"):
+            return True, (f"{summary['module']} 실행 완료 — alerts={summary['alerts']} "
+                          f"delivered={summary['delivered']}")
+        return False, f"{summary.get('module')} 실패: {summary.get('error')}"
+
+    def _build_command_handlers(self) -> Dict[str, Callable[[Dict[str, Any]], Tuple[bool, str]]]:
+        return {
+            "digest": self._cmd_digest,
+            "check_url": self._cmd_check_url,
+            "pause": self._cmd_pause,
+            "resume": self._cmd_resume,
+            "set_interval": self._cmd_set_interval,
+            "self_update": self._cmd_self_update,
+            "run_module": self._cmd_run_module,
+        }
+
+    def process_commands(self) -> List[command_runner.CommandResult]:
+        if not self.commands_enabled:
+            return []
+        path = self.commands_path
+        if not path.exists():
+            return []
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:
+            self.log(f"[WARN] commands file unreadable: {type(exc).__name__}")
+            return []
+        results, updated = self.command_runner.run_payload(payload, self.state)
+        self.state["processed_commands"] = updated.get("processed_commands", {})
+        for result in results:
+            if result.status == "duplicate":
+                continue
+            reply = f"[{result.status}] {result.command or 'invalid'}: {result.message}"
+            self._emit_out(reply)
+        self.save()
+        return results
+
+    # ---------------------------------------------------------------- 텔레그램 봇
+
+    def _bot_dispatchers(self) -> Dict[str, Callable[..., str]]:
+        def status() -> str:
+            return self.status_text()
+
+        def digest() -> str:
+            ok, message = self._cmd_digest({"module": "ddalkak_watcher"})
+            return "✅ 딸깍 요약을 보냈어요." if ok else message
+
+        def ddalkak() -> str:
+            ok, message = self._cmd_digest({"module": "ddalkak_watcher"})
+            return "✅ 딸깍 요약을 보냈어요." if ok else message
+
+        def check(arg: str) -> str:
+            url = (arg or "").strip()
+            if not url:
+                return "사용법: /check <https://주소>"
+            _ok, text = self._check_url_core(url)
+            return text
+
+        def pause(arg: str) -> str:
+            minutes: Optional[int] = None
+            if arg and arg.strip():
+                try:
+                    minutes = int(arg.strip())
+                except ValueError:
+                    return "사용법: /pause [분(1~1440)]"
+                if not (1 <= minutes <= 1440):
+                    return "분은 1~1440 사이여야 해요."
+            _ok, message = self._cmd_pause({"minutes": minutes})
+            return message
+
+        def resume() -> str:
+            _ok, message = self._cmd_resume({})
+            return message
+
+        return {"status": status, "digest": digest, "ddalkak": ddalkak,
+                "check": check, "pause": pause, "resume": resume}
+
+    def telegram_enabled(self) -> bool:
+        cfg = self.config.get("telegram_commands")
+        if isinstance(cfg, dict) and cfg.get("enabled") is False:
+            return False
+        return self.bot.configured and not self.dry_run
+
+    def poll_telegram(self, timeout: float = 0) -> int:
+        if not self.telegram_enabled():
+            return 0
+        handled = self.bot.poll_once(self.state, self._bot_dispatchers(), timeout=timeout)
+        if handled:
+            self.save()
+        return handled
+
+    # ---------------------------------------------------------------- 자동 업데이트
+
+    def maybe_run_auto_update(self, now: float) -> Optional[auto_update.UpdateResult]:
+        try:
+            upd = auto_update.load_auto_update_config(self.config)
+        except auto_update.UpdateConfigError as exc:
+            self.log(f"[WARN] auto_update config: {exc}")
+            return None
+        if not upd["enabled"] or not upd["manifest_url"]:
+            return None
+        last = self.state.get("auto_update", {}).get("last_check_at")
+        if isinstance(last, (int, float)) and now - float(last) < float(upd["check_interval_seconds"]):
+            return None
+        result = auto_update.run_update_check(
+            self.config, base_dir=self.base_dir, transport=self.transport,
+            resolver=self.resolver, now_fn=self.now_fn, log=self.log,
+        )
+        self.state.setdefault("auto_update", {})["last_check_at"] = now
+        self.state["auto_update"]["last_status"] = result.status
+        if result.applied:
+            self.restart_required = True
+            self._emit_out(f"🔄 s21-worker 자동 업데이트 적용: {result.message}")
+        self.save()
+        return result
+
+    # ---------------------------------------------------------------- 1회 실행
+
+    def run_once(self, *, poll_telegram: bool = True, now: Optional[float] = None) -> Dict[str, Any]:
+        now_ts = self.now() if now is None else float(now)
+        summary: Dict[str, Any] = {"modules": {}, "commands": [], "paused": False,
+                                   "auto_update": None}
+        self.state["control"] = self.state.get("control", {"paused": False, "paused_until": None})
+
+        if self.commands_enabled:
+            try:
+                results = self.process_commands()
+                summary["commands"] = [r.status for r in results]
+            except Exception as exc:
+                self.log(f"[ERROR] commands: {type(exc).__name__}: {exc}")
+
+        paused = self._is_paused(now_ts)
+        summary["paused"] = paused
+
+        if not paused:
+            for name in self.due_modules(now_ts):
+                result = self.run_module(name)
+                summary["modules"][name] = result
+
+        try:
+            upd_result = self.maybe_run_auto_update(now_ts)
+            if upd_result is not None:
+                summary["auto_update"] = upd_result.status
+        except Exception as exc:
+            self.log(f"[ERROR] auto_update: {type(exc).__name__}: {exc}")
+
+        if poll_telegram and self.telegram_enabled():
+            try:
+                summary["telegram"] = self.poll_telegram(timeout=0)
+            except Exception as exc:
+                self.log(f"[ERROR] telegram poll: {type(exc).__name__}")
+
+        self.save()
+        return summary
+
+    def run_forever(self, *, max_iterations: Optional[int] = None,
+                    stop_flag: Optional[Callable[[], bool]] = None) -> int:
+        cfg_slice = float(self.config.get("poll_slice_seconds", DEFAULT_POLL_SLICE_SECONDS))
+        iterations = 0
+        while True:
+            if stop_flag is not None and stop_flag():
+                return EXIT_OK
+            try:
+                self.run_once(poll_telegram=True)
+            except Exception as exc:
+                self.log(f"[ERROR] loop: {type(exc).__name__}: {exc}")
+            if self.restart_required:
+                self.log("[INFO] restart required after self-update (exit 75)")
+                return EXIT_RESTART_REQUIRED
+            iterations += 1
+            if max_iterations is not None and iterations >= max_iterations:
+                return EXIT_OK
+            self.sleep_fn(cfg_slice)
+
+    # ---------------------------------------------------------------- 상태 텍스트
+
+    def status_text(self) -> str:
+        now = self.now()
+        control = self.state.get("control", {})
+        paused = bool(control.get("paused"))
+        lines = [f"🤖 s21-worker v{VERSION}",
+                 f"상태: {'일시정지' if paused else '실행 중'}" +
+                 (f" (~{now_utc_iso(control.get('paused_until'))})"
+                  if paused and isinstance(control.get("paused_until"), (int, float)) else "")]
+        enabled = set(self.enabled_module_names())
+        lines.append("모듈:")
+        for name in self.modules:
+            flag = "활성" if name in enabled else "비활성"
+            last = self.state.get("last_run", {}).get(name)
+            if isinstance(last, (int, float)):
+                ago = max(0, int(now - float(last)))
+                last_text = f"마지막 {ago}초 전"
+            else:
+                last_text = "아직 실행 안 함"
+            lines.append(f" - {name}: {flag} · {self.interval_for(name)}s · {last_text}")
+        try:
+            upd = auto_update.load_auto_update_config(self.config)
+            upd_text = ("활성" if upd["enabled"] and upd["manifest_url"] else "비활성")
+        except auto_update.UpdateConfigError:
+            upd_text = "설정 오류"
+        lines.append(f"자동 업데이트: {upd_text}")
+        try:
+            llm_cfg = llm_client.load_llm_config(self.env)
+            lines.append(f"AI 브리지(LLM): {'활성' if llm_cfg.enabled else '비활성'}")
+        except Exception:
+            lines.append("AI 브리지(LLM): 비활성")
+        handoff_cfg = self.config.get("handoff") if isinstance(self.config.get("handoff"), dict) else {}
+        handoff_on = (str(self.env.get("HANDOFF_ENABLED") or "false").lower() in ("1", "true", "yes", "on")
+                      and handoff_cfg.get("enabled", True) is not False)
+        lines.append(f"AI 핸드오프([S21일꾼]): {'활성' if handoff_on else '비활성'}")
+        return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="worker.py",
+        description="s21-worker — 갤럭시 S21 Termux 통합 워커 (모듈 감시 · 제어판 명령 · 선택 AI 브리지)",
+    )
+    parser.add_argument("--config", default=None, help="config.json 경로 (기본: 이 폴더)")
+    parser.add_argument("--state", default=None, help="state.json 경로 (기본: 이 폴더)")
+    parser.add_argument("--env", default=None, help=".env 경로 (기본: 이 폴더)")
+    parser.add_argument("--commands", default=None, help="commands.json 경로 (기본: config 기준)")
+    parser.add_argument("--once", action="store_true", help="1회 실행 후 종료 (cron/supervisor 용)")
+    parser.add_argument("--dry-run", action="store_true", help="텔레그램 발송·상태 기록 없이 미리보기")
+    parser.add_argument("--status", action="store_true", help="현재 상태를 출력하고 종료")
+    parser.add_argument("--version", action="store_true", help="버전 출력")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if args.version:
+        print(f"s21-worker {VERSION}")
+        return EXIT_OK
+    base_dir = Path(__file__).resolve().parent
+    config_path = Path(args.config) if args.config else base_dir / "config.json"
+    env_path = Path(args.env) if args.env else base_dir / ".env"
+    state_path = Path(args.state) if args.state else base_dir / "state.json"
+    commands_path = Path(args.commands) if args.commands else None
+
+    try:
+        env = parse_env_file(env_path)
+        env.update({str(k): str(v) for k, v in __import__("os").environ.items() if v is not None})
+        config = load_worker_config(config_path)
+    except (StorageError, ConfigError) as exc:
+        print(f"[ERROR] {exc}", flush=True)
+        return EXIT_CONFIG
+
+    def log(msg: str) -> None:
+        print(msg, flush=True)
+
+    worker = Worker(
+        config, env, base_dir, state_path=state_path, commands_path=commands_path,
+        log=log, dry_run=args.dry_run,
+    )
+
+    if args.status:
+        print(worker.status_text())
+        return EXIT_OK
+
+    if args.once:
+        try:
+            worker.run_once(poll_telegram=False)
+        except Exception as exc:
+            print(f"[ERROR] {type(exc).__name__}: {exc}", flush=True)
+            return EXIT_RUNTIME
+        return EXIT_RESTART_REQUIRED if worker.restart_required else EXIT_OK
+
+    stop = {"flag": False}
+
+    def _handle_signal(signum, _frame):  # noqa: ANN001
+        stop["flag"] = True
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
+    except (ValueError, OSError):
+        pass
+    return worker.run_forever(stop_flag=lambda: stop["flag"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

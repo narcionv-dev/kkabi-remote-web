@@ -1,0 +1,13 @@
+{
+  "issued_by": "kkabi",
+  "updated_at": "2026-12-25T04:00:00+09:00",
+  "commands": [
+    {"id": "2026-12-25-001", "command": "digest", "args": {"module": "ddalkak_watcher"}, "created_at": "2026-12-25T04:00:00+09:00"},
+    {"id": "2026-12-25-002", "command": "check_url", "args": {"url": "https://narcion-spec.github.io/option-pro/"}, "created_at": "2026-12-25T04:00:01+09:00"},
+    {"id": "2026-12-25-003", "command": "set_interval", "args": {"module": "site_health", "seconds": 600}, "created_at": "2026-12-25T04:00:02+09:00"},
+    {"id": "2026-12-25-004", "command": "run_module", "args": {"module": "ddalkak_watcher"}, "created_at": "2026-12-25T04:00:03+09:00"},
+    {"id": "2026-12-25-005", "command": "self_update", "args": {"dry_run": true}, "created_at": "2026-12-25T04:00:04+09:00"},
+    {"id": "2026-12-25-006", "command": "pause", "args": {"minutes": 30}, "created_at": "2026-12-25T04:00:05+09:00"},
+    {"id": "2026-12-25-007", "command": "resume", "args": {}, "created_at": "2026-12-25T04:00:06+09:00"}
+  ]
+}
