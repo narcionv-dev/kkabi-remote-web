@@ -229,6 +229,8 @@ class AutoUpdateTests(unittest.TestCase):
             ({"zip_url": "https://127.0.0.1/x.zip"}, "rejected"),
             ({"sha256": "abc"}, "sha256"),
             ({"version": "not-a-version"}, "version"),
+            ({"ref": None}, "ref"),
+            ({"ref": "   "}, "ref"),
             ({"ref": "../evil"}, "ref"),
             ({"ref": "v2.1.0", "zip_url": "https://raw.githubusercontent.com/x/main/z.zip"}, "ref"),
             ({"min_python": "99.0"}, "Python"),
@@ -240,6 +242,21 @@ class AutoUpdateTests(unittest.TestCase):
                 with self.assertRaises(au.UpdateError) as ctx:
                     au.validate_manifest(raw, ALLOW, resolver=fakes.public_resolver)
                 self.assertIn(needle, str(ctx.exception))
+
+    def test_missing_ref_rejected_without_pinned_ref_and_sets_cooldown(self):
+        raw = dict(self.world.manifest)
+        raw.pop("ref")
+        with self.assertRaises(au.UpdateError) as ctx:
+            au.validate_manifest(raw, ALLOW, resolver=fakes.public_resolver)
+        self.assertIn("manifest.ref is required", str(ctx.exception))
+        # run_update_check 전체 경로: 매니페스트에 ref 가 없으면 zip 을 받지 않고 실패 쿨다운
+        self.world.manifest_override = raw
+        result = self.run_check()
+        self.assertEqual(result.status, "error")
+        self.assertIn("manifest.ref is required", result.message)
+        self.assertEqual(result.cooldown_until, self.now + 3600)
+        self.assertEqual(len(self.world.requests), 1)  # 매니페스트만 요청, zip 은 안 받음
+        self.assertEqual((self.base / "worker.py").read_text(), 'VERSION = "2.0.0"\n')
 
     def test_manifest_private_dns_rejected(self):
         with self.assertRaises(au.UpdateError):
@@ -368,6 +385,68 @@ class AutoUpdateTests(unittest.TestCase):
     def test_read_local_version(self):
         self.assertEqual(au.read_local_version(self.base), "2.0.0")
         self.assertEqual(au.read_local_version(self.base / "missing"), "0.0.0")
+
+    # ------------------------------------------------------------------ zip VERSION 대조
+
+    def test_zip_version_file_match_applies(self):
+        files = {"worker.py": 'VERSION = "2.1.0"\n', "VERSION": "2.1.0\n"}
+        self.world.zip_bytes = make_zip(files)
+        self.world.manifest["sha256"] = sha(self.world.zip_bytes)
+        result = self.run_check()
+        self.assertEqual(result.status, "updated", result.message)
+        self.assertEqual((self.base / "worker.py").read_text(), 'VERSION = "2.1.0"\n')
+        self.assertTrue((self.base / "VERSION").exists())
+
+    def test_zip_version_file_inside_top_folder_match(self):
+        files = {"s21-worker/worker.py": 'VERSION = "2.1.0"\n',
+                 "s21-worker/VERSION": "  2.1.0  \n"}
+        self.world.zip_bytes = make_zip(files)
+        self.world.manifest["sha256"] = sha(self.world.zip_bytes)
+        result = self.run_check()
+        self.assertEqual(result.status, "updated", result.message)
+        self.assertEqual((self.base / "worker.py").read_text(), 'VERSION = "2.1.0"\n')
+
+    def test_zip_version_mismatch_rejected_with_cooldown(self):
+        files = {"worker.py": 'VERSION = "2.1.0"\n', "new_module.py": "# new\n",
+                 "VERSION": "2.0.9\n"}
+        self.world.zip_bytes = make_zip(files)
+        self.world.manifest["sha256"] = sha(self.world.zip_bytes)
+        result = self.run_check()
+        self.assertEqual(result.status, "version_mismatch", result.message)
+        self.assertIn("VERSION", result.message)
+        self.assertFalse(result.applied)
+        self.assertEqual(result.cooldown_until, self.now + 3600)
+        # 적용 전에 거부되므로 기존 파일은 그대로이고 새 파일도 생기지 않는다
+        self.assertEqual((self.base / "worker.py").read_text(), 'VERSION = "2.0.0"\n')
+        self.assertFalse((self.base / "new_module.py").exists())
+        self.assertFalse((self.base / "VERSION").exists())
+        st = json.loads((self.base / "auto_update_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["last_status"], "version_mismatch")
+        self.assertEqual(st["cooldown_until"], self.now + 3600)
+        # 쿨다운 중에는 다시 매니페스트조차 받지 않는다
+        requests_before = len(self.world.requests)
+        result2 = self.run_check()
+        self.assertEqual(result2.status, "cooldown")
+        self.assertEqual(len(self.world.requests), requests_before)
+
+    def test_zip_without_version_file_is_allowed_for_legacy_zips(self):
+        files = {"worker.py": 'VERSION = "2.1.0"\n'}
+        self.world.zip_bytes = make_zip(files)
+        self.world.manifest["sha256"] = sha(self.world.zip_bytes)
+        result = self.run_check()
+        self.assertEqual(result.status, "updated", result.message)
+        self.assertFalse((self.base / "VERSION").exists())
+
+    def test_read_package_version_helper(self):
+        root = self.base / ".update-staging-test"
+        root.mkdir()
+        self.assertIsNone(au.read_package_version(root))
+        (root / "VERSION").write_text(" 2.1.0 \n", encoding="utf-8")
+        self.assertEqual(au.read_package_version(root), "2.1.0")
+        # 최상위 폴더가 따로 있고 zip 루트에 VERSION 이 있는 경우
+        top = root / "s21-worker"
+        top.mkdir()
+        self.assertEqual(au.read_package_version(top), "2.1.0")
 
     def test_compare_and_parse_versions(self):
         self.assertEqual(au.compare_versions("2.0.0", "2.0"), 0)

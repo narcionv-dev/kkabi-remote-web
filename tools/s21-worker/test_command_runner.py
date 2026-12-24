@@ -30,7 +30,8 @@ class RunnerTests(unittest.TestCase):
 
     def test_allowed_commands_exact_set(self):
         self.assertEqual(set(ALLOWED_COMMANDS), {
-            "digest", "check_url", "pause", "resume", "set_interval", "self_update", "run_module"})
+            "digest", "check_url", "pause", "resume", "set_interval", "self_update", "run_module",
+            "ask_llm", "handoff"})
 
     def test_each_allowed_command_dispatches(self):
         payload = self.payload(
@@ -41,15 +42,19 @@ class RunnerTests(unittest.TestCase):
             {"id": "c5", "command": "set_interval", "args": {"module": "site_health", "seconds": 600}},
             {"id": "c6", "command": "self_update", "args": {"dry_run": True}},
             {"id": "c7", "command": "run_module", "args": {"module": "github_watcher"}},
+            {"id": "c8", "command": "ask_llm", "args": {"prompt": "질문"}},
+            {"id": "c9", "command": "handoff", "args": {"text": "메시지", "key": "k1"}},
         )
         results, state = self.runner.run_payload(payload, {})
-        self.assertEqual([r.status for r in results], ["ok"] * 7)
+        self.assertEqual([r.status for r in results], ["ok"] * 9)
         self.assertEqual([c[0] for c in self.calls],
                          ["digest", "check_url", "pause", "resume", "set_interval",
-                          "self_update", "run_module"])
+                          "self_update", "run_module", "ask_llm", "handoff"])
         self.assertEqual(self.calls[2][1], {"minutes": 10})
         self.assertEqual(self.calls[5][1], {"dry_run": True, "force": False})
-        self.assertEqual(len(state["processed_commands"]), 7)
+        self.assertEqual(self.calls[7][1], {"prompt": "질문"})
+        self.assertEqual(self.calls[8][1], {"text": "메시지", "key": "k1"})
+        self.assertEqual(len(state["processed_commands"]), 9)
 
     def test_unknown_command_rejected_not_executed(self):
         payload = self.payload({"id": "x1", "command": "exec_shell",
@@ -82,6 +87,17 @@ class RunnerTests(unittest.TestCase):
             ("digest", {"module": "evil"}),
             ("self_update", {"dry_run": "yes"}),
             ("resume", "not-an-object"),
+            ("ask_llm", {}),
+            ("ask_llm", {"prompt": "   "}),
+            ("ask_llm", {"prompt": 123}),
+            ("ask_llm", {"prompt": "x" * 4001}),
+            ("ask_llm", {"prompt": "ok", "extra": 1}),
+            ("handoff", {}),
+            ("handoff", {"text": "   "}),
+            ("handoff", {"text": "x" * 1801}),
+            ("handoff", {"text": "ok", "key": ""}),
+            ("handoff", {"text": "ok", "key": 5}),
+            ("handoff", {"text": "ok", "key": "k", "extra": 1}),
         ]
         for command, args in bad_cases:
             with self.subTest(command=command, args=args):

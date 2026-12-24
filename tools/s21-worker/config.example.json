@@ -21,7 +21,8 @@
       "request_timeout_seconds": 15,
       "rate_limit_warn_threshold": 50,
       "max_retries": 2,
-      "backoff_base_seconds": 1.0
+      "backoff_base_seconds": 1.0,
+      "max_backoff_seconds": 30.0
     },
     "ddalkak_watcher": {
       "enabled": true,
@@ -82,7 +83,7 @@
   },
   "telegram_commands": {
     "enabled": true,
-    "poll_timeout_seconds": 0
+    "poll_timeout_seconds": 25
   },
   "auto_update": {
     "enabled": false,

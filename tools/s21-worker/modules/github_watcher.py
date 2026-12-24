@@ -50,8 +50,11 @@ DEFAULTS: Dict[str, Any] = {
     "rate_limit_warn_threshold": 50,
     "max_retries": 2,
     "backoff_base_seconds": 1.0,
+    "max_backoff_seconds": 30.0,
     "init_baseline": False,
 }
+
+HARD_MAX_BACKOFF_SECONDS = 60.0
 
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -377,6 +380,12 @@ class GitHubWatcherModule(BaseModule):
         required_env=("GITHUB_TOKEN",),
     )
 
+    def __init__(self, env: Optional[Dict[str, Any]] = None, *,
+                 sleep_fn: Optional[Any] = None, **kwargs: Any) -> None:
+        super().__init__(env, **kwargs)
+        # None 이면 실제 time.sleep 사용. 테스트에서는 가짜 sleep_fn 을 넣어 즉시 실행한다.
+        self.sleep_fn = sleep_fn
+
     def enabled(self, config: Optional[Dict[str, Any]],
                 env: Optional[Dict[str, Any]] = None) -> bool:
         source = self.env if env is None else env
@@ -407,9 +416,25 @@ class GitHubWatcherModule(BaseModule):
             timeout = float(cfg.get("request_timeout_seconds", 15))
             max_retries = int(cfg.get("max_retries", 2))
             backoff_base = float(cfg.get("backoff_base_seconds", 1.0))
+            max_backoff = float(cfg.get("max_backoff_seconds", DEFAULTS["max_backoff_seconds"]))
             rate_warn = int(cfg.get("rate_limit_warn_threshold", 50))
         except (TypeError, ValueError):
             raise ModuleConfigError("invalid numeric config value") from None
+        if max_backoff < 0:
+            raise ModuleConfigError("max_backoff_seconds must be >= 0")
+        max_backoff = min(max_backoff, HARD_MAX_BACKOFF_SECONDS)
+
+        sleep_impl = self.sleep_fn or time.sleep
+
+        def capped_sleep(seconds: float) -> None:
+            """backoff 대기를 상한(max_backoff_seconds)으로 자른다."""
+            try:
+                wait = float(seconds)
+            except (TypeError, ValueError):
+                wait = 0.0
+            wait = max(0.0, min(wait, max_backoff))
+            if wait > 0:
+                sleep_impl(wait)
 
         safe_log = make_safe_logger(self.log, self.env)
         now_ts = self.now()
@@ -425,7 +450,7 @@ class GitHubWatcherModule(BaseModule):
         client = GitHubClient(
             token,
             api_base=str(cfg.get("github_api_base") or DEFAULTS["github_api_base"]),
-            timeout=timeout, transport=self.transport, sleep_fn=lambda s: None,
+            timeout=timeout, transport=self.transport, sleep_fn=capped_sleep,
             max_retries=max_retries, backoff_base=backoff_base,
             rate_limit_warn_threshold=rate_warn, log=safe_log,
         )

@@ -2,10 +2,11 @@
 """telegram_bot.py — 선택적 텔레그램 2-way 명령 핸들러 (long polling).
 
 `TELEGRAM_CHAT_ID` 로 설정된 단 하나의 채팅에서 온 명령만 처리한다.
-허용 명령: /status, /digest, /ddalkak, /check <url>, /pause, /resume
+허용 명령: /status, /digest, /ddalkak, /check <url>, /pause, /resume, /ask <질문>, /handoff <메시지>
 - 다른 chat_id 에서 온 업데이트는 조용히 무시한다 (핸들러 호출 없음).
 - 봇 토큰이 포함된 URL 은 로그에 남기지 않는다 (예외는 타입만).
 - getUpdates offset 을 상태에 저장해 같은 업데이트를 다시 처리하지 않는다.
+- getUpdates long-polling timeout 은 0~50초로 제한한다 (`poll_timeout_seconds`).
 """
 
 from __future__ import annotations
@@ -17,8 +18,26 @@ from security import SecretRedactor, UrllibTransport
 
 VERSION = "2.0.0"
 TELEGRAM_MAX_CHARS = 4096
+MAX_POLL_TIMEOUT_SECONDS = 50
 
-ALLOWED_BOT_COMMANDS = ("status", "digest", "ddalkak", "check", "pause", "resume")
+ALLOWED_BOT_COMMANDS = ("status", "digest", "ddalkak", "check", "pause", "resume",
+                        "ask", "handoff")
+ARG_BOT_COMMANDS = ("check", "pause", "ask", "handoff")
+
+
+def clamp_poll_timeout(value: Any, *, default: float = 0.0) -> int:
+    """getUpdates long-polling timeout(초)을 0~50 범위 정수로 제한한다."""
+    if isinstance(value, bool) or value is None:
+        return int(default)
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return int(default)
+    if seconds != seconds:  # NaN
+        return int(default)
+    seconds = max(0.0, min(seconds, float(MAX_POLL_TIMEOUT_SECONDS)))
+    return int(seconds)
+
 
 
 def telegram_len(text: str) -> int:
@@ -121,7 +140,8 @@ class TelegramCommandBot:
 
     def _help_text(self) -> str:
         return (
-            "허용 명령: /status · /digest · /ddalkak · /check <url> · /pause · /resume"
+            "허용 명령: /status · /digest · /ddalkak · /check <url> · /pause · /resume · "
+            "/ask <질문> · /handoff <메시지>"
         )
 
     def dispatch(self, message: Dict[str, Any], dispatchers: Dict[str, Callable[..., str]]) -> Tuple[bool, str]:
@@ -136,7 +156,7 @@ class TelegramCommandBot:
         if handler is None:
             return True, "해당 명령을 처리할 수 없어요."
         try:
-            if command in ("check", "pause"):
+            if command in ARG_BOT_COMMANDS:
                 reply = handler(arg)
             else:
                 reply = handler()
@@ -150,12 +170,14 @@ class TelegramCommandBot:
         if not self.configured:
             return 0
         offset = state.get("telegram_update_offset")
+        poll_timeout = clamp_poll_timeout(timeout)
         payload: Dict[str, Any] = {
-            "timeout": int(timeout), "limit": int(limit), "allowed_updates": ["message"],
+            "timeout": poll_timeout, "limit": int(limit), "allowed_updates": ["message"],
         }
         if isinstance(offset, int):
             payload["offset"] = offset
-        data = self._post("getUpdates", payload, timeout=max(self.timeout, float(timeout) + 5.0))
+        data = self._post("getUpdates", payload,
+                          timeout=max(self.timeout, float(poll_timeout) + 5.0))
         if not data:
             return 0
         updates = data.get("result")

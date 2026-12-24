@@ -6,7 +6,10 @@ import unittest
 from urllib import parse as urlparse
 
 import fakes
-from telegram_bot import TelegramCommandBot, parse_bot_command, truncate_text
+from telegram_bot import (
+    MAX_POLL_TIMEOUT_SECONDS, TelegramCommandBot, clamp_poll_timeout,
+    parse_bot_command, truncate_text,
+)
 
 TOKEN = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
 CHAT_ID = "777001"
@@ -25,7 +28,7 @@ class TelegramWorld:
 
     def handler(self, method, url, headers, body, timeout):
         method_name = urlparse.urlsplit(url).path.rsplit("/", 1)[-1]
-        self.requests.append({"method": method, "url": url, "body": body})
+        self.requests.append({"method": method, "url": url, "body": body, "timeout": timeout})
         if method_name == "getUpdates":
             batch = self.batches.pop(0) if self.batches else []
             return fakes.json_response({"ok": True, "result": batch})
@@ -170,6 +173,42 @@ class TelegramBotTests(unittest.TestCase):
                                   {"status": lambda: (_ for _ in ()).throw(ValueError("x"))})
         self.assertTrue(did)
         self.assertIn("명령 처리 실패", reply)
+
+    def test_poll_timeout_is_clamped_to_safe_bounds(self):
+        self.assertEqual(clamp_poll_timeout(25), 25)
+        self.assertEqual(clamp_poll_timeout(999), MAX_POLL_TIMEOUT_SECONDS)
+        self.assertEqual(clamp_poll_timeout(-5), 0)
+        self.assertEqual(clamp_poll_timeout("bad", default=25), 25)
+        self.assertEqual(clamp_poll_timeout(None, default=25), 25)
+        self.assertEqual(clamp_poll_timeout(True, default=7), 7)
+
+    def test_poll_once_passes_clamped_timeout_to_get_updates(self):
+        bot = self.build([[], [], []])
+        state = {}
+        bot.poll_once(state, self.dispatchers, timeout=999)
+        bot.poll_once(state, self.dispatchers, timeout=-5)
+        bot.poll_once(state, self.dispatchers, timeout=25)
+        polls = [r for r in self.world.requests if "/getUpdates" in r["url"]]
+        self.assertEqual([p["body"]["timeout"] for p in polls], [50, 0, 25])
+        # HTTP 타임아웃은 long-poll timeout + 5 (최소 bot.timeout=25)
+        self.assertEqual([p["timeout"] for p in polls], [55.0, 25.0, 30.0])
+
+    def test_ask_and_handoff_pass_argument(self):
+        bot = self.build([[update(70, "/ask 질문입니다"),
+                           update(71, "/handoff [메시지]")]])
+        seen = []
+
+        def ask(arg):
+            seen.append(("ask", arg))
+            return "답변"
+
+        def handoff(arg):
+            seen.append(("handoff", arg))
+            return "게시"
+
+        handled = bot.poll_once({}, {"ask": ask, "handoff": handoff})
+        self.assertEqual(handled, 2)
+        self.assertEqual(seen, [("ask", "질문입니다"), ("handoff", "[메시지]")])
 
 
 if __name__ == "__main__":
