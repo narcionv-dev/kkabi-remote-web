@@ -1139,6 +1139,24 @@ class WebQaRegexSafetyTests(WebQaBase):
                 cfg = wq.load_module_config(self._cfg_pattern(pattern))
                 self.assertEqual(cfg["targets"][0]["forbidden_patterns"], [pattern])
 
+    def test_optional_min_zero_quantifier_bypass_patterns_rejected(self):
+        # min=0 선택 quantifier(`?`·`{0,1}`)가 직전 변폭 상태를 지우던 우회 회귀 테스트
+        for pattern in ["(?:.*|a)a?.*x", ".*a?.*x", "\\w+a?.*x",
+                        ".*a{0,1}.*x", "(?:.*|a)a{0,1}.*x", ".*a??.*x"]:
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(ModuleConfigError):
+                    self.module.check(self._cfg_pattern(pattern), {})
+        self.assertEqual(self.world.requests, [])
+
+    def test_optional_quantifier_alone_and_safe_patterns_still_allowed(self):
+        # 직전 변폭 없이 단독으로 쓰인 `a?` 와 기존 허용 패턴은 그대로 통과한다.
+        for pattern in ["a?.*x", "(?:a)?.*x", "a?b+c", "\\$\\s*\\d", "\\d+\\.\\d+",
+                        "\\bUSD\\b", "\\d+\\s*원", "\\d{2,3}",
+                        "(?:\\d+\\.\\d+)|(?:\\d+\\.\\d+)", "(?:KRW|JPY)", "a.*|b.*|c.*"]:
+            with self.subTest(pattern=pattern):
+                cfg = wq.load_module_config(self._cfg_pattern(pattern))
+                self.assertEqual(cfg["targets"][0]["forbidden_patterns"], [pattern])
+
     def test_500kb_visible_text_processed_quickly(self):
         html = page_html("<p>" + ("a" * 480_000) + " $ 100" + ("b" * 10_000) + "</p>")
         world = make_world(html)

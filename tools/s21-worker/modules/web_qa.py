@@ -182,6 +182,19 @@ def _is_unbounded_quantifier(quant: str) -> bool:
     return high > low and high > 1
 
 
+def _is_optional_quantifier(quant: str) -> bool:
+    """min=0 선택 quantifier(`?`·`{0,n}`·`{0}`) 인지 — 변폭(unbounded)으로 세는 것은 제외.
+
+    `*?`·`+?`·`??`·`{m,n}?` 같은 lazy modifier 의 `?` 는 호출 전에 걸러지므로 여기 오지 않는다.
+    """
+    if quant == "?":
+        return True
+    m = re.fullmatch(r"\{(\d+)(?:,(\d*))?\}", quant)
+    if m is None:
+        return False
+    return int(m.group(1)) == 0
+
+
 def _literal_matches_atom(ch: str, atom: str) -> bool:
     if atom == "esc:d":
         return ch.isdigit()
@@ -226,6 +239,8 @@ def _pattern_risk_reason(pattern: str) -> Optional[str]:
     내부에 변폭 quantifier 가 있는 그룹(`(?:.*)`, `(?=.*)`)은 부모 frame 에서 변폭 atom 처럼 취급해
     인접(`.*(?:.*)x`, `(?:a+)(?:a+)x`, `.*(?=.*)x`)을 거부하고, 가변 유한 반복(`a{0,100}`)도 변폭으로 센다.
     `|` 분기 안의 변폭 quantifier 는 `branch_max` 로 보존해 괄호 닫힘 시 그룹 전체의 변폭 여부를 판정한다(`(?:.*|a).*x` 거부).
+    min=0 선택 quantifier(`?`·`{0,1}`)는 직전 변폭 atom/그룹의 인접 상태를 지우지 않고 통과시켜
+    `.*a?.*x`·`\\w+a?.*x`·`(?:.*|a)a?.*x` 같은 우회도 거부한다.
     `\\$\\s*\\d` 같은 일반 패턴은 그대로 통과한다.
     """
     n = len(pattern)
@@ -401,8 +416,16 @@ def _pattern_risk_reason(pattern: str) -> Optional[str]:
                 frames[-1]["unbounded"] += 1
                 if frames[-1]["unbounded"] > MAX_PATTERN_UNBOUNDED_QUANTIFIERS:
                     return "too many unbounded quantifiers"
-            last_unbounded_sig = prev_atom_sig if unbounded else None
-            atom_after_unbounded = False
+            optional = (not unbounded and prev_kind in ("atom", "group")
+                        and _is_optional_quantifier(quant))
+            if optional and atom_after_unbounded and prev_unbounded_sig is not None:
+                # min=0 선택 quantifier 는 직전 변폭 atom/그룹의 인접 상태를 지우지 않고 통과시킨다
+                # (`.*a?.*x`, `\\w+a?.*x`, `.*(?:ab)?.*x` 우회 차단).
+                last_unbounded_sig = prev_unbounded_sig
+                atom_after_unbounded = True
+            else:
+                last_unbounded_sig = prev_atom_sig if unbounded else None
+                atom_after_unbounded = False
             quantifiers += 1
             frames[-1]["quantifiers"] += 1
             if quantifiers > MAX_PATTERN_QUANTIFIERS:
