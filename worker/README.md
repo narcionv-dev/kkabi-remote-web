@@ -29,10 +29,10 @@
 | `POST /cmd` | `{ "cmd": "open", "args": { "url": "https://…" }, "id"?: "…", "commandId"?: "…", "issuedAt"?: ms, "expiresAt"?: ms, "attempt"?: 1~100 }` | `202 { ok, id, cmd, at }` · DO 모드가 `paused`면 `409 { ok:false, error:"queue_paused" }` |
 | `GET /next` | 선택: `?process=&poll=&webview=&screen=&mode=` 또는 `X-Relay-*` 헤더 | `200 { command: { id, cmd, args, at, issuedAt?, expiresAt?, attempt?, pickedUpAt } }` · 대기 없음이면 `204` |
 | `POST /result` | `{ "id": "…", "cmd": "open", "ok": true, "data": {…}, "error": null, "issuedAt"?: ms, "pickedUpAt"?: ms, "executedAt"?: ms, "reportedAt"?: ms, "process"?: "…", "poll"?: "…", "webview"?: "…", "screen"?: "…" }` | `201 { ok, id, at }` |
-| `GET /result/:id` | — | `200 { id, cmd, ok, data, error, at, issuedAt?, pickedUpAt?, executedAt?, reportedAt? }` + `x-result-source: memory\|edge\|kv` · 없으면 `404` + `Retry-After: 1`·`hint` |
+| `GET /result/:id` | 선택(PR-T1): `?compact=1`·`?maxChars=100~4000`·`?sinceHash=<64hex>`·`If-None-Match` | `200 { id, cmd, ok, data, error, at, issuedAt?, pickedUpAt?, executedAt?, reportedAt? }` + `x-result-source: memory\|edge\|kv` · 없으면 `404` + `Retry-After: 1`·`hint` · opt-in 시 `ETag`/`304`·`sinceHash`(eval 결과 제외 — 아래 “토큰 절약 옵트인 응답”) |
 | `POST /upload` (v0.8.0) | `{ "filename": "…", "mime": "image/png", "data": "<base64>" }` | `201 { ok, file_id, filename, mime, size, ttlSeconds, expiresAt }` · 잘못된 MIME·base64는 `400`, 4MB 초과는 `413` |
 | `GET /file/:id` (v0.8.0) | — | `200 { ok, file_id, filename, mime, size, data }` · **읽자마자 삭제(단발)** · 없거나 만료·이미 소비면 `404 { ok:false, error:"not_found", hint }` |
-| `GET /status` | — | `200 { ok, volatile: true, observationSource: "isolate_memory", observed, alive, health, lastPollAt, lastCommandAt, lastCommandFinishedAt, lastErrorAt, mode, queueLen, process, poll, webview, screen, ageMs, time, kvEstimate }` |
+| `GET /status` | 선택(PR-T1): `?compact=1`·`?maxChars=100~4000`·`?sinceHash=<64hex>`·`If-None-Match` | `200 { ok, volatile: true, observationSource: "isolate_memory", observed, alive, health, lastPollAt, lastCommandAt, lastCommandFinishedAt, lastErrorAt, mode, queueLen, process, poll, webview, screen, ageMs, time, kvEstimate }` · opt-in 시 `ETag`/`304`·`sinceHash`·compact |
 | `GET /health` | — | `200 { ok, service, time, backend, backendReason }` (`backend`: `kv\|do`, 앱은 `ok`·`service`만 봄) |
 
 ### 원격 파일 업로드 (v0.8.0) — `POST /upload` · `GET /file/:id` · `upload_file` 명령
@@ -113,6 +113,60 @@ Bearer 토큰은 다른 경로와 같은 `timingSafeEqual` 인증을 거칩니�
 - **기기 상태 선택 필드**: 앱(v0.7.0+)이 `/next` 쿼리(`?process=RUNNING&poll=ACTIVE&webview=READY&screen=VISIBLE`)나
   `X-Relay-Process`·`X-Relay-Poll`·`X-Relay-Webview`·`X-Relay-Screen` 헤더, 또는 `/result` 본문 최상위 필드로 보내면
   정해진 열거형 값만 받아 기억합니다. 모르는 값·잘못된 타입은 무시하므로 보내지 않는 기존 앱(v0.6.0 이하)은 `UNKNOWN`입니다.
+
+### 토큰 절약 옵트인 응답 (PR-T1, 2026-12-25) — `?compact=1` · `?maxChars=` · `ETag/304` · `?sinceHash=`
+
+AI 에이전트가 `GET /status`·`GET /result/:id`를 반복 조회할 때 JSON 전체(긴 `observationNote`·HTML/DOM 덤프·stack trace·
+screenshot base64)가 매번 컨텍스트로 들어가 토큰을 낭비하는 문제를 줄입니다. **전부 opt-in**이며 쿼리 파라미터도
+`If-None-Match` 헤더도 없는 기본 호출은 기존 응답 형식·헤더·상태 코드를 **100% 그대로** 유지합니다(ETag 헤더도 붙이지 않음).
+
+**실제 라우트 대조**: 이 Worker에 존재하는 라우트는 `POST /cmd`·`GET /next`·`POST /result`·`GET /result/:id`·
+`POST /upload`·`GET /file/:id`·`GET /status`·`GET /health`·`GET /` 뿐입니다. 별도 `/state`·`/eval`·`/logs` 라우트는 없습니다.
+`eval`은 명령 종류(`cmd: "eval"`, batch 스텝 `type: "eval"`)이고, 그 결과는 `GET /result/:id`로 조회하므로
+**`eval` 결과(또는 eval 스텝이 든 batch 결과)는 ETag/304/sinceHash/캐싱에서 제외**합니다(축소 조회 `compact=1`만 허용).
+
+| 옵트인 | 동작 |
+| --- | --- |
+| `?compact=1` | `GET /status`: `service`·`time`·`observationNote`·`kvEstimate` 생략 + `{ textSnippet, truncated, fullBytes, omittedFields }` 추가. `GET /result/:id`: 문자열 필드를 필드 단위로 안전 절단·비밀값 마스킹하고 **screenshot/base64 필드는 제거**해 `screenshotBytes`(디코드 원본 바이트 합)·`omittedFields`로 대체, **HTML/DOM·stack trace 필드는 제거**하고 `htmlToText` 텍스트 단서를 `textSnippet`에 반영. 원본 `data` 구조(객체·배열)는 보존. |
+| `?maxChars=800\|1200\|2000` | 코드포인트(서로게이트 페어) 단위 절단 상한. 기본 **1000**, **100~4000 클램프**(`maxChars=50`→100, `999999`→4000, 정수 아님→1000). `maxChars=100` 지원. `compact=1` 없이 단독으로는 아무 일도 하지 않습니다. |
+| `ETag` / `If-None-Match` | 응답 본문의 **결정적 정규화 JSON**(키 정렬)의 SHA-256 → `ETag: "sha256:<64hex>"`. `/status` 해시는 비결정적 필드 `time`·`ageMs`·`kvEstimate` 제외(의미 있는 `health`·`alive`·`lastPollAt` 등은 포함). `If-None-Match` 일치(`W/`·목록·`*`·접두사 허용) 시 **`304 Not Modified`(본문 0바이트)**. |
+| `?sinceHash=<hex>` | 헤더를 못 쓰는 환경용 fallback. 현재 해시와 같으면 `200 { "ok": true, "unchanged": true, "hash": "<64hex>" }`(~102 B)만 반환. 다르면 정상 응답(`compact=1`이면 compact, ETag 헤더 포함). 64자리 hex가 아닌 값은 무시. |
+
+- **ETag 헤더가 붙는 때**: opt-in 요청(`compact=1`·`sinceHash`·`If-None-Match` 중 하나라도 있을 때). 기본 호출은 헤더까지 기존과 같게 두려고 ETag를 붙이지 않으므로,
+  에이전트는 첫 조회를 `?compact=1`로 해서 응답의 `ETag`를 받아 다음 조회의 `If-None-Match`·`sinceHash`에 씁니다.
+  ETag는 compact·full 어느 형태로 조회해도 같은 리소스 상태 해시입니다.
+- **비밀값 마스킹(compact 응답 전용)**: 문자열에서 `Authorization`/`Bearer`/`Basic`·`Cookie`/`Set-Cookie`·JWT(`eyJ…`)·
+  `ghp_…`·`github_pat_…`·`sk-…`/`sk_live_…`·`AKIA…`·`AIza…`·`xox…`·`api_key=`·`relay_token=`·`worker_secret=`·`token=`·
+  `password=` 같은 패턴을 `***`로 가립니다(값 이름이 `api_key`·`token`·`password`·`cookie`·`authorization` 등인 필드는 통째로 `***`).
+  마스킹은 절단보다 먼저 해서 잘린 토큰 조각도 남기지 않으며, 원본 저장 값과 기본 응답은 바뀌지 않습니다.
+- **`eval` 결과 제외**: `cmd: "eval"` 또는 `data` 배열에 `type: "eval"` 스텝이 있는 결과는 ETag 미발급·`If-None-Match` 무시(304 미응답)·
+  `sinceHash` 무시(unchanged 미반환). `compact=1` 축소는 허용합니다.
+- **크기 참고(실측, 합성 fixture)**: screenshot base64 160,000 B → 257 B(**623배**), HTML 34 KB+stack 8 KB → 2.7 KB(**15.8배**),
+  `/status` 898 B → 520 B(57.9%), 304 본문 0 B, unchanged 102 B. 작은 결과는 `textSnippet`·`fullBytes` 메타데이터 때문에 원본보다 조금 클 수 있습니다(+100 B 수준).
+- **롤백**: 이 기능은 `worker/src/compact.ts` 추가 + `worker/src/index.ts`의 `withTokenSaver` 배선뿐이라 `git revert <PR-T1 merge commit>` 또는 `index.ts`에서
+  `withTokenSaver` 호출을 `json(...)`로 되돌리면 즉시 사라집니다(저장 데이터·KV 구조 변경 없음).
+
+#### AI 에이전트 호출 순서 (문서 규칙)
+
+`compact=1` → `If-None-Match`(이전 `ETag`) → `304`면 종료 → `sinceHash` → `unchanged=true`면 종료 → 변경 시 compact 확인 →
+필요 시 `maxChars`/full 조회 → 오류 또는 실제 분석이 필요할 때만 DOM/log/screenshot 확대.
+
+**AI 에이전트 호출 규칙 5줄**
+1. 상태 확인은 `compact=1`부터 시작한다.
+2. 변경 여부를 `ETag/304` 또는 `sinceHash`로 먼저 확인한다.
+3. `304` 또는 `unchanged=true`이면 추가 호출하지 않는다.
+4. 정상 상태에서는 full DOM/log/screenshot을 요청하지 않는다.
+5. 오류 또는 실제 분석 필요 시에만 상세 데이터를 단계적으로 요청한다.
+
+```bash
+# 1) 첫 조회 — compact + ETag 받기
+curl -sH "Authorization: Bearer $TOKEN" "$RELAY/status?compact=1" -D -
+# ETag: "sha256:<hex>"
+# 2) 변화 없으면 304 (본문 0바이트)
+curl -sH "Authorization: Bearer $TOKEN" -H 'If-None-Match: "sha256:<hex>"' "$RELAY/result/<id>?compact=1" -D -
+# 헤더를 못 쓰면 sinceHash — 같으면 { ok:true, unchanged:true, hash }
+curl -sH "Authorization: Bearer $TOKEN" "$RELAY/result/<id>?compact=1&sinceHash=<hex>"
+```
 
 ### 명령 22종 (v0.4.0 11종 + v0.5.0 토렌트 5종 + v0.6.0 `batch`·`light_mode` + v0.7.0 `tap_selector`·`oled` + v0.8.0 `upload_file`·`set_file_input`)
 
@@ -219,6 +273,7 @@ npm run typecheck # tsc --noEmit (src + test)
 
 v0.8.0 업로드 테스트 포함 — **100개**(기준 87 + 신규 13): 파일명 정제·MIME 화이트리스트·base64 크기/형식, `POST /upload` 201·검증 400/413·토큰 401·저장 실패 503·TTL 60~600 클램프, `GET /file/:id` 단발 소비(두 번째 404·delete 1회·list 0회)·동시 소비 경합(하나만 200)·만료/형식/405, `upload_file`·`set_file_input` 인자 검증과 큐 저장(본문 없이 `file_id`만), `/upload → /cmd → /next → /file → /result` 왕복.
 v0.9.0 DO 1단계 테스트 추가 — **147개**(기존 123 + 신규 24, `test/do-backend.test.ts`): `node:sqlite` 어댑터로 `CommandQueueDO` 내부 op 전수(마이그레이션 v1·v2·v3, enqueue/next 왕복·FIFO·중복 id·dedupe_key·큐 상한 32·만료·lease 회수 3회→failed·upload 95초 lease·apply-result·getCommand·pause/resume·동시 claim 1건), **빈 폴링 행 쓰기 0회**, `DOCommandBackend`(결과 KV 유지·관측 isolate memory·pause/resume), factory 옵트인 게이트(기본 KV·바인딩 없음·허용 목록 밖), Worker 통합(`/cmd`→DO→`/next` 1회→`/result`→`/result/:id`→`/status`→`/health`, 중복·409·404·`/upload`·`/file/:id`)와 **KV 즉시 롤백**.
+PR-T1 토큰 절약 테스트 추가 — **177개**(기존 147 + 신규 30, `test/token-saver.test.ts`): 기본 호출 하위 호환(필드·헤더 그대로, ETag 없음), `compact=1` 축소·Before/After 바이트 실측(스크린샷 base64 160,000 B → 257 B = 1/10 이상 절감, HTML+stack 42.5 KB → 2.7 KB), `maxChars=100`(ASCII·한글·日本語·中文·emoji 서로게이트 페어 경계·긴 문자열·빈 문자열·null·클램프), `ETag` 결정론(`time`·`ageMs`·`kvEstimate` 제외)·`If-None-Match`→`304`(본문 0바이트)·`sinceHash` unchanged/changed, **eval 결과(및 eval 스텝이 든 batch) 304/캐싱 금지**, synthetic secret masking(API key·Bearer·Cookie·Authorization·Worker secret·PAT·JWT), compact/304/unchanged 의 KV 호출 추가 0.
 
 테스트가 확인하는 것: 토큰 없음/오류/형식 오류 `401`, `RELAY_TOKEN` 미설정 시 전면 차단,
 명령 검증(허용 목록 22종·인자·https·`type`/`scroll`/전원 제어·`batch` 스텝/상한·`light_mode`·토렌트 마그넷 v1/v2 및 HTTPS `.torrent` URL·id·`deleteFiles`·`upload_file`),

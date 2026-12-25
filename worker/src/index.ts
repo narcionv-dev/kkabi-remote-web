@@ -5,7 +5,9 @@
  *   GET  /next       대기 명령 1건 꺼내기 → { command } | 204   (선택: ?process&poll&webview&screen&mode / X-Relay-* 헤더)
  *   POST /result     실행 결과 넣기        { id, cmd?, ok, data?, error?, process?, poll?, webview?, screen? } → { ok }
  *   GET  /result/:id 실행 결과 읽기        → { id, cmd, ok, data, error, at }
+ *                    선택(PR-T1, opt-in): ?compact=1 · ?maxChars=100~4000 · ?sinceHash=<hex> · If-None-Match → 304
  *   GET  /status     마지막 관측 상태(v0.7.0) → { ok, alive, health, lastPollAt, lastCommandAt, lastCommandFinishedAt, lastErrorAt, mode, queueLen, process, poll, webview, screen, ageMs, source, kvEstimate }
+ *                    선택(PR-T1, opt-in): ?compact=1 · ?maxChars=100~4000 · ?sinceHash=<hex> · If-None-Match → 304
  *   POST /upload     원격 파일 올리기(v0.8.0)  { filename, mime, data(base64) } → { ok, file_id, filename, mime, size, ttlSeconds, expiresAt }
  *   GET  /file/:id   원격 파일 단발 조회(v0.8.0) → { ok, file_id, filename, mime, size, data(base64) } · 읽고 즉시 삭제 · 없으면 404
  *   GET  /health     설정 확인(앱에서 연결 점검용) → { ok, service, time }
@@ -28,6 +30,7 @@ import {
   parseResultInput,
   sanitizeDeviceStatus,
   type DeviceStatus,
+  type RelayResult,
 } from "./commands.ts";
 import {
   consumeFile,
@@ -35,8 +38,21 @@ import {
   newFileId,
   saveFile,
   type Env,
+  type RelayStatusResponse,
   type StoredFile,
 } from "./store.ts";
+import {
+  SINCE_HASH_QUERY_PARAM,
+  compactResult,
+  compactStatus,
+  contentEtag,
+  isCompactRequested,
+  matchesIfNoneMatch,
+  maxCharsFromUrl,
+  parseSinceHash,
+  resultContainsEval,
+  type TokenSaverResource,
+} from "./compact.ts";
 import { FILE_ID_PATTERN, MAX_UPLOAD_BODY_BYTES, parseUploadInput } from "./upload.ts";
 
 export type { Env } from "./store.ts";
@@ -84,6 +100,58 @@ function deviceStatusOf(request: Request, url: URL | null, source: Record<string
     webview: optionalField(source, request, url, "webview"),
     screen: optionalField(source, request, url, "screen"),
   });
+}
+
+/**
+ * PR-T1 — 토큰 절약 옵트인 응답(compact·maxChars·ETag/304·sinceHash).
+ *
+ * 쿼리 파라미터(`compact=1`·`maxChars`·`sinceHash`)도 `If-None-Match` 헤더도 없으면 기존 응답을
+ * 글자 하나 바꾸지 않고 그대로 돌려준다(기본 호출 100% 하위 호환).
+ * - `cacheable=false`(eval 결과): ETag 미발급·304 미응답·sinceHash 무시. `compact=1` 축소 조회만 허용.
+ * - `cacheable=true`: 결정적 `ETag: "sha256:<hex>"` 부착, `If-None-Match` 일치 시 본문 0바이트 `304`,
+ *   `sinceHash` 일치 시 `{ ok: true, unchanged: true, hash }`, `compact=1` 이면 축소 JSON.
+ */
+async function withTokenSaver(
+  request: Request,
+  url: URL,
+  resource: TokenSaverResource,
+  payload: unknown,
+  options: { cacheable: boolean; extraHeaders?: Record<string, string> },
+): Promise<Response> {
+  const extraHeaders = options.extraHeaders ?? {};
+  const compactRequested = isCompactRequested(url);
+  const sinceHash = parseSinceHash(url.searchParams.get(SINCE_HASH_QUERY_PARAM));
+  const ifNoneMatch = request.headers.get("if-none-match");
+
+  const compactBody = (): unknown =>
+    resource === "status"
+      ? compactStatus(payload as RelayStatusResponse, maxCharsFromUrl(url))
+      : compactResult(payload as RelayResult, maxCharsFromUrl(url));
+
+  // 기본 호출(옵트인 파라미터·헤더 전부 없음) — 기존 응답 그대로.
+  if (!compactRequested && sinceHash === null && ifNoneMatch === null) {
+    return json(payload, 200, extraHeaders);
+  }
+
+  // eval 결과 등 부작용이 있는 결과 — 캐싱·304 금지(compact 만 허용).
+  if (!options.cacheable) {
+    return json(compactRequested ? compactBody() : payload, 200, extraHeaders);
+  }
+
+  const { hash, etag } = await contentEtag(resource, payload);
+
+  if (matchesIfNoneMatch(ifNoneMatch, etag, hash)) {
+    return new Response(null, {
+      status: 304,
+      headers: { "cache-control": "no-store", etag },
+    });
+  }
+
+  const headers = { ...extraHeaders, etag };
+  if (sinceHash !== null && sinceHash === hash) {
+    return json({ ok: true, unchanged: true, hash }, 200, headers);
+  }
+  return json(compactRequested ? compactBody() : payload, 200, headers);
 }
 
 async function readJsonBody(
@@ -213,7 +281,11 @@ export default {
           { "retry-after": "1" },
         );
       }
-      return json(outcome.result, 200, outcome.source ? { "x-result-source": outcome.source } : {});
+      return withTokenSaver(request, url, "result", outcome.result, {
+        // eval 은 라우트가 아니라 명령 종류다 — 그 결과는 부작용이 있어 ETag/304/sinceHash 제외.
+        cacheable: !resultContainsEval(outcome.result),
+        extraHeaders: outcome.source ? { "x-result-source": outcome.source } : {},
+      });
     }
 
     // ---- POST /upload : 원격 파일 올리기(v0.8.0) -------------------------
@@ -302,7 +374,8 @@ export default {
     // ---- GET /status : 마지막 관측 상태(v0.7.0) --------------------------
     if (path === "/status") {
       if (method !== "GET") return fail(405, "method_not_allowed", { allow: "GET" });
-      return json(await backend.readStatus(Date.now()));
+      const status = await backend.readStatus(Date.now());
+      return withTokenSaver(request, url, "status", status, { cacheable: true });
     }
 
     // ---- GET /health : 설정 확인 -----------------------------------------
