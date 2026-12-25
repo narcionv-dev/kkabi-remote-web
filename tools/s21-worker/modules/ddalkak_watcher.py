@@ -24,10 +24,18 @@ from security import (
 
 try:
     from .base import Alert, BaseModule, ModuleConfigError, ModuleError, ModuleMetadata
+    from .formatting import (
+        FORMAT_MODE_COMPACT, make_redactor, mask_secrets, normalize_format_mode,
+        truncate_codepoints, truncate_utf16, two_line_alert,
+    )
 except ImportError:  # pragma: no cover
     from modules.base import Alert, BaseModule, ModuleConfigError, ModuleError, ModuleMetadata
+    from modules.formatting import (
+        FORMAT_MODE_COMPACT, make_redactor, mask_secrets, normalize_format_mode,
+        truncate_codepoints, truncate_utf16, two_line_alert,
+    )
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 KST = timezone(timedelta(hours=9))
 TELEGRAM_MAX_CHARS = 4096
 
@@ -58,10 +66,14 @@ DEFAULTS: Dict[str, Any] = {
     "max_alerts_per_poll": 10,
     "dedupe_ttl_seconds": 86400,
     "digest_max_events": 30,
+    # PR-T3 compact digest 상위 표시 건수(0 = 메시지 예산만큼). 나머지는 `… 외 M건`
+    "digest_compact_max_items": 15,
     "request_timeout_seconds": 15,
     "max_retries": 2,
     "backoff_base_seconds": 1.0,
     "max_redirects": 3,
+    # PR-T3 (opt-in): "default" = 기존 포맷 그대로, "compact"/"digest_2line" = 2줄 알림 + 1메시지 digest
+    "format_mode": "default",
 }
 
 BOOL_KEYS = ("exclude_expired", "require_no_login", "require_no_identity", "require_no_captcha",
@@ -89,15 +101,15 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         if not isinstance(cfg.get(key), bool):
             raise ModuleConfigError(f"config value must be true/false: {key}")
     for key in ("interval_seconds", "max_alerts_per_poll", "dedupe_ttl_seconds",
-                "digest_max_events", "request_timeout_seconds", "max_retries",
-                "max_redirects"):
+                "digest_max_events", "digest_compact_max_items", "request_timeout_seconds",
+                "max_retries", "max_redirects"):
         value = cfg.get(key)
         if isinstance(value, bool) or not isinstance(value, int):
             raise ModuleConfigError(f"config value must be an integer: {key}")
         if key in ("interval_seconds", "request_timeout_seconds") and value < 1:
             raise ModuleConfigError(f"config value must be >= 1: {key}")
         if key in ("max_alerts_per_poll", "dedupe_ttl_seconds", "digest_max_events",
-                   "max_retries", "max_redirects") and value < 0:
+                   "digest_compact_max_items", "max_retries", "max_redirects") and value < 0:
             raise ModuleConfigError(f"config value must be >= 0: {key}")
     hosts = cfg.get("exclude_hosts")
     if not isinstance(hosts, list) or not all(isinstance(h, str) for h in hosts):
@@ -106,6 +118,10 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     allow = cfg.get("allow_hosts")
     if not isinstance(allow, list) or not allow or not all(isinstance(h, str) for h in allow):
         raise ModuleConfigError("config value allow_hosts must be a non-empty list of strings")
+    try:
+        cfg["format_mode"] = normalize_format_mode(cfg.get("format_mode"))
+    except ValueError as exc:
+        raise ModuleConfigError(f"config value format_mode: {exc}") from None
     return cfg
 
 
@@ -439,7 +455,11 @@ def format_pii_warning(event: Dict[str, Any], *, compact: bool = False) -> str:
     return f"⚠️ 개인정보 입력 필요: {shown}"
 
 
-def format_event_alert(event: Dict[str, Any], now_kst: datetime) -> str:
+def format_event_alert(event: Dict[str, Any], now_kst: datetime,
+                       format_mode: str = "default", redactor: Any = None) -> str:
+    """기본(기존) 포맷 또는 compact 2줄 고정 포맷(format_mode)."""
+    if normalize_format_mode(format_mode) == FORMAT_MODE_COMPACT:
+        return format_event_alert_compact(event, now_kst, redactor=redactor)
     host = _clean_value_text(event_host_name(event), 40) or "주최 미상"
     title = _clean_value_text(event_title(event), 90)
     lines = [
@@ -464,7 +484,82 @@ def format_event_alert(event: Dict[str, Any], now_kst: datetime) -> str:
     return truncate_text("\n".join(lines), TELEGRAM_MAX_CHARS)
 
 
-def format_digest_item(index: int, event: Dict[str, Any], now_kst: datetime) -> str:
+def _clip(value: Any, limit: int) -> str:
+    """공백 정리 + 코드포인트 안전 절단(compact 포맷용)."""
+    text = " ".join(str(value if value is not None else "").split())
+    return truncate_codepoints(text, limit)
+
+
+def _entry_label_short(event: Dict[str, Any]) -> str:
+    raw = _clip(event.get("entryType"), 24) or "미상"
+    label = ENTRY_TYPE_LABELS.get(raw, raw)
+    if event.get("oneClick") is True:
+        label += "⚡"
+    return label
+
+
+def format_requirements_compact(event: Dict[str, Any]) -> str:
+    required: List[str] = []
+    unknown: List[str] = []
+    for _cfg_key, req_key, label in REQUIREMENT_FILTERS:
+        state = requirement_state(event, req_key)
+        if state is True:
+            required.append(label)
+        elif state is None:
+            unknown.append(label)
+    if not required and not unknown:
+        return "로그인·인증·캡차·SNS·앱 불필요"
+    parts: List[str] = []
+    if required:
+        parts.append("필요=" + ",".join(required))
+    if unknown:
+        parts.append("미상=" + ",".join(unknown))
+    return " ".join(parts)
+
+
+def format_pii_compact(event: Dict[str, Any]) -> str:
+    pii = event.get("piiFields")
+    fields: List[str] = []
+    if isinstance(pii, list):
+        for item in pii:
+            if isinstance(item, str) and item.strip():
+                fields.append(_clip(item, 20))
+    if not fields:
+        return ""
+    shown = ",".join(fields[:6])
+    if len(fields) > 6:
+        shown += f" 외{len(fields) - 6}"
+    return _clip(shown, 60)
+
+
+def format_event_alert_compact(event: Dict[str, Any], now_kst: datetime,
+                               redactor: Any = None) -> str:
+    """1줄 `[🔔 새 이벤트] 주최자 — 제목` / 2줄 `link | key=value 요약`."""
+    host = _clip(event_host_name(event), 40) or "주최 미상"
+    title = _clip(event_title(event), 70)
+    meta: Dict[str, Any] = {
+        "마감": format_deadline(event, now_kst),
+        "경품": format_prize_summary(event),
+        "방식": _entry_label_short(event),
+        "조건": format_requirements_compact(event),
+        "대상": _clip(format_eligibility(event), 48),
+    }
+    pii = format_pii_compact(event)
+    if pii:
+        meta["입력"] = pii
+    est = event.get("estMinutes")
+    if isinstance(est, int) and not isinstance(est, bool) and est > 0:
+        meta["소요"] = f"{est}분"
+    if event.get("agentPolicy") == "forbidden":
+        meta["agentPolicy"] = "forbidden"
+    text = two_line_alert("🔔 새 이벤트", host, title, event_page(event), meta)
+    return mask_secrets(text, redactor=redactor)
+
+
+def format_digest_item(index: int, event: Dict[str, Any], now_kst: datetime,
+                       format_mode: str = "default") -> str:
+    if normalize_format_mode(format_mode) == FORMAT_MODE_COMPACT:
+        return format_digest_item_compact(index, event, now_kst)
     host = _clean_value_text(event_host_name(event), 40) or "주최 미상"
     title = _clean_value_text(event_title(event), 80)
     lines = [
@@ -480,10 +575,81 @@ def format_digest_item(index: int, event: Dict[str, Any], now_kst: datetime) -> 
     return truncate_text("\n".join(lines), 1200)
 
 
+def format_digest_item_compact(index: int, event: Dict[str, Any], now_kst: datetime) -> str:
+    """한 건을 1줄로: `1) [주최] 제목 — 마감 · 경품 · 유형 · 링크` (코드포인트 안전 절단)."""
+    host = _clip(event_host_name(event), 14) or "주최미상"
+    title = _clip(event_title(event), 34)
+    deadline = format_deadline(event, now_kst)
+    prize = _clip(format_prize_summary(event), 28)
+    entry = _entry_label_short(event)
+    page = event_page(event)
+    head = f"{index}) [{host}] {title} — {deadline} · {prize} · {entry}"
+    line = f"{head} · {page}" if page else head
+    return truncate_codepoints(line, 132)
+
+
+def _entry_type_counts(events: List[Dict[str, Any]]) -> str:
+    counts: Dict[str, int] = {}
+    order: List[str] = []
+    for event in events:
+        label = _entry_label_short(event)
+        if label not in counts:
+            counts[label] = 0
+            order.append(label)
+        counts[label] += 1
+    return " · ".join(f"{label} {counts[label]}" for label in order)
+
+
+def build_compact_digest_messages(events_sorted: List[Dict[str, Any]], *, total: int,
+                                  meta: Optional[Dict[str, Any]], now_kst: datetime,
+                                  limit: int = TELEGRAM_MAX_CHARS,
+                                  max_events: int = 30, max_items: int = 15,
+                                  redactor: Any = None) -> List[str]:
+    """compact digest — 텔레그램 1메시지(< 4,096) 이내. 동일 유형 묶음 + 상위 N건 + `… 외 M건`."""
+    matched_count = len(events_sorted)
+    if max_events and max_events > 0:
+        shown = events_sorted[:max_events]
+    else:
+        shown = list(events_sorted)
+    if max_items and max_items > 0:
+        shown = shown[:max_items]
+    as_of = _clip((meta or {}).get("asOf"), 20) or "-"
+    header = f"📋 딸깍 요약 {matched_count}건/전체 {total}건 · {as_of} · 마감임박순"
+    if not shown:
+        text = header + "\n조건에 맞는 열린 이벤트 없음"
+        return [truncate_utf16(mask_secrets(text, redactor=redactor), limit)]
+    lines = [header]
+    counts = _entry_type_counts(events_sorted)
+    if counts:
+        lines.append(truncate_utf16("유형: " + counts, 200))
+    items: List[str] = []
+    reserve = 16  # "… 외 N건" 꼬리 여유
+    for i, event in enumerate(shown):
+        item = format_digest_item_compact(i + 1, event, now_kst)
+        candidate = "\n".join(lines + items + [item])
+        if telegram_len(candidate) + reserve > limit:
+            break
+        items.append(item)
+    remaining = matched_count - len(items)
+    out_lines = lines + items
+    if remaining > 0:
+        out_lines.append(f"… 외 {remaining}건")
+    text = mask_secrets("\n".join(out_lines), redactor=redactor)
+    return [truncate_utf16(text, limit)]
+
+
 def build_digest_messages(events_sorted: List[Dict[str, Any]], *, total: int,
                           meta: Optional[Dict[str, Any]], now_kst: datetime,
                           limit: int = TELEGRAM_MAX_CHARS,
-                          max_events: int = 30) -> List[str]:
+                          max_events: int = 30,
+                          format_mode: str = "default",
+                          redactor: Any = None,
+                          max_items: int = 15) -> List[str]:
+    if normalize_format_mode(format_mode) == FORMAT_MODE_COMPACT:
+        return build_compact_digest_messages(
+            events_sorted, total=total, meta=meta, now_kst=now_kst,
+            limit=limit, max_events=max_events, max_items=max_items, redactor=redactor,
+        )
     matched_count = len(events_sorted)
     if max_events and max_events > 0:
         shown = events_sorted[:max_events]
@@ -630,10 +796,12 @@ class DdalkakWatcherModule(BaseModule):
             self.log(f"[WARN] max_alerts_per_poll={cap}: "
                      f"{len(candidates) - len(to_alert)} new event(s) deferred to next poll")
 
+        redactor = make_redactor(self.env)
         alerts = [
             Alert(
                 key=f"ddalkak:{event_id(event)}",
-                text=format_event_alert(event, now_kst),
+                text=format_event_alert(event, now_kst, format_mode=cfg["format_mode"],
+                                        redactor=redactor),
                 module="ddalkak_watcher",
                 meta={"event_id": event_id(event)},
             )
@@ -678,4 +846,6 @@ class DdalkakWatcherModule(BaseModule):
         return build_digest_messages(
             matched, total=len(events), meta=meta, now_kst=now_kst,
             limit=TELEGRAM_MAX_CHARS, max_events=int(cfg.get("digest_max_events", 30)),
+            format_mode=cfg["format_mode"], redactor=make_redactor(self.env),
+            max_items=int(cfg.get("digest_compact_max_items", 15)),
         )

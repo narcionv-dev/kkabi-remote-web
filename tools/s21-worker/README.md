@@ -53,6 +53,7 @@ python3 worker.py                   # 상시 실행
 |---|---|
 | `worker.py` | 메인 루프: 활성 모듈 스케줄 실행, `commands.json` 처리, 텔레그램 명령 폴링, 선택 자동 업데이트, atomic 상태 저장 |
 | `modules/base.py` | 공통 모듈 인터페이스: `check(config, state) -> (alerts, new_state)`, `ModuleMetadata(name, default_interval_seconds, enabled_by_default)` |
+| `modules/formatting.py` | PR-T3 공통 helper — 2줄 고정 포맷(`two_line_alert`), 코드포인트/UTF-16 안전 절단(ZWJ·조합문자·국기 쌍 경계 보존), 비밀값 마스킹(`SecretRedactor` 재사용), `stable_state_hash`·`alerts_hash`, TTL/상한 캐시 정리(`prune_cache`) |
 | `modules/github_watcher.py` | GitHub PR/CI/커밋 감시 (독립형, `GITHUB_TOKEN` 있을 때 기본 활성). 403/429 backoff 대기는 실제 `sleep_fn`(기본 `time.sleep`, 주입 가능·상한 `max_backoff_seconds` 기본 30초) 사용 |
 | `modules/ddalkak_watcher.py` | 공식 `https://ddalkak.work/events.json` 감시, `requires.*` 5종 필터, `exclude_expired`, retry-safe `seen_ids` (기본 활성) |
 | `modules/notion_watcher.py` | Notion 페이지/댓글 읽기 전용 감시 (**기본 비활성**, `NOTION_TOKEN`+`page_ids` 설정 시 활성) — 1호 `s21-notion-watcher` 자리 |
@@ -228,7 +229,77 @@ LLM_MAX_TOKENS=512       # 최대 2048 상한
 
 ---
 
-## 7. 테스트
+## 7. 토큰 절약 — PR-T3 (기본값 100% 하위 호환, 전부 opt-in)
+
+`tools/s21-worker` 알림·digest 문구 비대와 `site_health` timestamp dedupe key 문제를 opt-in 으로 줄입니다.
+**기본 설정(`format_mode: "default"`, `ai_summary.enabled: false`)은 기존 출력과 100% 동일**합니다.
+
+| 설정 키 | 기본값 | 설명 |
+|---|---|---|
+| `modules.<name>.format_mode` | `"default"` | `"compact"`(또는 별칭 `"digest_2line"`) → 알림을 정확히 2줄 고정 포맷으로 |
+| `alerts.format_mode` | `"default"` | 모듈에 `format_mode` 가 없을 때만 쓰는 전역 기본값(모듈 설정 우선) |
+| `alerts.dedupe_enabled` | `true` | worker-level 알림 key dedupe 캐시(`state.dedupe.keys`, TTL+상한) |
+| `alerts.dedupe_ttl_seconds` | `86400` | dedupe key TTL |
+| `alerts.dedupe_max_keys` | `2000` | dedupe 캐시 최대 항목 수(초과 시 오래된 것부터 제거 — 메모리/디스크 비대화 방지) |
+| `alerts.unchanged_suppression` | `true` | 직전 상태 해시가 같고 이미 보낸 같은 알림이면 재발송 0건 |
+| `alerts.ai_summary.enabled` | `false` | opt-in AI 1줄 요약(`LLM_API_KEY` 필요). 변경 알림이 **실제로 새로 나갔을 때만** 1회 호출 |
+| `modules.ddalkak_watcher.digest_compact_max_items` | `15` | compact digest 상위 표시 건수(0 = 메시지 예산만큼). 나머지는 `… 외 M건` |
+| `modules.site_health.dedupe_bucket_seconds` | `3600` | down dedupe_key 의 시간 버킷(초, 최소 60) |
+
+### 7-1. 2줄 고정 포맷 (`format_mode: "compact"` / `"digest_2line"`)
+
+1줄 `[상태] 대상 — 핵심 변화 1줄` / 2줄 `링크 | key=value 요약` — 정확히 2줄(개행 1개)입니다.
+
+```text
+[🔔 새 이벤트] 주최자 — 이벤트 e1 신청하고 커피 받아가세요
+https://ddalkak.work/events/e1 | 마감=2027-01-20 18:00 (D-5) 경품=커피 기프티콘 ×10명 방식=설문 조건=로그인·인증·캡차·SNS·앱 불필요 대상=누구나 입력=이름,전화번호
+
+[NEW COMMIT] kkabi-remote-web — 1234567 feat: add thing
+https://github.com/narcionv-dev/kkabi-remote-web/commit/… | branch=main
+
+[🚨 DOWN] option-pro — 연속 실패 2회 · HTTP 503
+https://narcion-spec.github.io/option-pro/ | event=down latency_ms=0.1
+```
+
+- 대상 모듈: `ddalkak_watcher` · `github_watcher`(commit/PR/CI) · `site_health`(down/recovered) · `notion_watcher`(page edit/comment).
+- 모든 필드는 개행·중복 공백을 1칸으로 접고, 줄별 상한(1줄 160 / 2줄 260 UTF-16 단위)으로 코드포인트 안전 절단합니다
+  (한글·영어·日本語·中文·emoji 서로게이트 페어·ZWJ 시퀀스·조합문자·국기 쌍 경계 보존).
+- compact 알림·digest 본문은 `SecretRedactor` 로 비밀값을 `***` 로 마스킹한 뒤 절단합니다(마스킹 → 절단 순서).
+
+### 7-2. compact digest (딸깍 30건 → 텔레그램 1메시지)
+
+`format_mode: "compact"` 이면 `/digest`(및 `digest` 명령)가 한 줄 1건 + 유형 묶음 헤더로 압축해
+**항상 텔레그램 1메시지(< 4,096 UTF-16 단위)** 로 만듭니다(상위 N건 + `… 외 M건`, 메시지 예산 초과 시 자동 축소).
+
+```text
+📋 딸깍 요약 30건/전체 30건 · 2026-12-25 · 마감임박순
+유형: 댓글 8 · 퀴즈 8 · 팔로우 7 · 설문 7
+1) [배달의민족] 이벤트 01 — … — 2027-01-16 18:00 (D-1) · 치킨 브랜드 1만원권 ×20명 · 댓글 · https://ddalkak.work/events/ev001
+…
+… 외 15건
+```
+
+### 7-3. `site_health` 안정 dedupe key (버그 수정)
+
+- 고침: `site_health:{name}:down:{int(now_ts)}` → `site_health:{name}:down:{bucket}`
+  (`bucket = int(now_ts // dedupe_bucket_seconds)`). 현재 시각 원값 대신 시간 버킷을 revision 으로 써서
+  같은 down 지속 중 재생성돼도 키가 같습니다.
+- 복구 키: `site_health:{name}:recovered:{down_since}` — 해당 장애 에피소드의 시작 시각(`down_since`)을 revision 으로 씀.
+- 전이 기반 억제(`down_alerted`)는 그대로: 한 에피소드에서 down 알림 1회, 복구 시 recovered 1회.
+- worker-level dedupe 캐시가 같은 키를 TTL(24h) 내 재발송하지 못하게 막습니다(상태가 유실돼도 중복 0).
+
+### 7-4. 변경 없을 때 0건 (unchanged suppression)
+
+- 모듈 상태의 `stable_state_hash`(휘발성 키 `updated_at`·`last_checked_at`·`last_latency_ms`·`last_ok_at` 제외)를
+  `state.unchanged.<module>` 에 저장합니다. 직전 해시와 같고 **이미 보낸** 같은 알림 묶음(`alerts_hash`)이면
+  텔레그램·알림·(opt-in) AI 요약 호출 모두 0건으로 스킵합니다(미발송 알림은 기존처럼 재시도).
+- worker-level dedupe 캐시(`state.dedupe.keys`)는 TTL 만료 + `dedupe_max_keys` 상한(오래된 것부터 제거)으로
+  크기를 제한합니다.
+- 기존 polling interval(github 120s · ddalkak 1800s · notion 300s · site_health 300s · telegram 25s)은 **변경 없음**.
+
+---
+
+## 8. 테스트
 
 ```bash
 python3 -m py_compile *.py modules/*.py
@@ -239,4 +310,6 @@ python3 -m unittest discover -s tools/s21-worker -v
 1시간 롤백 쿨다운, manifest `ref` 필수 검증, zip `VERSION` 대조(일치·불일치·없음),
 github_watcher backoff sleep(주입·상한·기본 time.sleep), 텔레그램 poll timeout 전달·클램프,
 허용 명령 검증, 비인가 `chat_id` 거부, AI 브리지 기본 비활성 및 활성화된 `ask_llm`/`handoff` 호출 경로,
-비밀값 가리기, atomic 상태 저장을 포함합니다.
+비밀값 가리기, atomic 상태 저장, PR-T3(2줄 고정 포맷·compact digest 1메시지·`site_health` 안정 dedupe key·코드포인트/emoji 안전 절단·
+비밀값 마스킹·unchanged 0건·worker dedupe 캐시 상한/TTL·opt-in AI 요약·기본 포맷 하위 호환)을 포함합니다.
+현재 테스트 수: 기존 193 + PR-T3 41 = **234**.
