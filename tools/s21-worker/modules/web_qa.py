@@ -29,12 +29,15 @@ optional `check_assets`):
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import time
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
+from urllib import error as urlerror
 from urllib import parse as urlparse
+from urllib import request as urlrequest
 
 from security import (
     HttpResponse, NetworkError, SSRFBlocked, SecurityError, UrllibTransport,
@@ -54,7 +57,7 @@ except ImportError:  # pragma: no cover
         two_line_alert,
     )
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # 공개 호스트 한정 — 사설/내부/임의 호스트는 기본 allow_hosts 에 넣지 않는다.
 DEFAULT_ALLOW_HOSTS: List[str] = ["narcion-spec.github.io", "narcionv-dev.github.io"]
@@ -67,8 +70,29 @@ MAX_HTML_BYTES_CAP = 10 * 1024 * 1024
 MAX_VISIBLE_TEXT_CHARS = 500_000
 MAX_FORBIDDEN_MATCHES = 5
 MAX_PATTERN_LENGTH = 200
+MAX_PATTERN_QUANTIFIERS = 12
+MAX_PATTERN_ALTERNATIONS = 8
+MAX_PATTERN_GROUP_DEPTH = 5
+MAX_PATTERN_REPEAT = 100
 MAX_ALERT_DETAIL_LINES = 5
 USER_AGENT = "s21-worker/web-qa"
+# 에셋 GET 폴백의 실제 본문 수신 상한(절대값). 기본 limit+1(1.5MB)은 이보다 작다.
+MAX_ASSET_BODY_BYTES = 4 * 1024 * 1024
+READ_CHUNK_BYTES = 16 * 1024
+# 알림 URL 에서 값이 가려지는 query parameter 이름(대소문자 무시).
+SENSITIVE_QUERY_KEYS = frozenset({
+    "token", "access_token", "auth", "authorization", "key", "api_key", "apikey",
+    "secret", "password", "credential", "signature", "sig",
+})
+REDACTED = "[REDACTED]"
+# 기존 알림의 `***` 표기와 병기한다(기존 테스트 계약 유지). mask_secrets 가 지우지 않도록 보호한다.
+_REDACTED_MARK = REDACTED + "***"
+_REDACTED_SENTINEL = "\ue000REDACTED\ue001"
+_SENSITIVE_PAIR_RE = re.compile(
+    r"((?:^|[?&])(?:" + "|".join(re.escape(k) for k in sorted(SENSITIVE_QUERY_KEYS)) + r")=)"
+    + re.escape(_REDACTED_MARK),
+    re.IGNORECASE,
+)
 
 DEFAULTS: Dict[str, Any] = {
     "enabled": False,
@@ -85,7 +109,10 @@ DEFAULTS: Dict[str, Any] = {
     "dedupe_bucket_seconds": 3600,
 }
 
-_SKIP_TEXT_TAGS = frozenset({"script", "style"})
+# 보이는 본문 텍스트가 아닌 태그 — script/style(코드), title(탭 제목), textarea(입력값),
+# template(미렌더), noscript(JS 활성 시 비표시). 하위 참조도 요청하지 않는다(script/style 제외).
+_SKIP_TEXT_TAGS = frozenset({"script", "style", "title", "textarea", "template", "noscript"})
+_HIDDEN_REF_TAGS = frozenset({"title", "textarea", "template", "noscript"})
 _SKIP_SCHEME_PREFIXES = (
     "#", "javascript:", "mailto:", "tel:", "data:", "blob:", "sms:", "about:",
 )
@@ -116,6 +143,11 @@ def _normalize_patterns(raw: Any, target_name: str) -> List[str]:
             raise ModuleConfigError(f"forbidden_patterns contains an empty pattern: {target_name}")
         if len(text) > MAX_PATTERN_LENGTH:
             raise ModuleConfigError(f"forbidden pattern is too long (>{MAX_PATTERN_LENGTH}): {target_name}")
+        reason = _pattern_risk_reason(text)
+        if reason:
+            raise ModuleConfigError(
+                f"unsafe forbidden pattern for {target_name}: {text!r} ({reason})"
+            )
         try:
             compiled = re.compile(text)
         except re.error as exc:
@@ -126,6 +158,178 @@ def _normalize_patterns(raw: Any, target_name: str) -> List[str]:
             raise ModuleConfigError(f"forbidden pattern matches empty string: {target_name}: {text!r}")
         out.append(text)
     return out
+
+
+def _pattern_risk_reason(pattern: str) -> Optional[str]:
+    """ReDoS 위험이 높은 구조(중첩 quantifier·backreference·과도한 alternation/반복)면 사유.
+
+    표준 라이브러리 `re` 만으로는 실행 timeout 을 걸 수 없어, 설정 단계에서 안전한 subset 만 허용한다.
+    `\\$\\s*\\d` 같은 일반 패턴은 그대로 통과한다.
+    """
+    n = len(pattern)
+    i = 0
+    depth = 0
+    frames: List[Dict[str, int]] = [{"quantifiers": 0, "alternation": 0}]
+    quantifiers = 0
+    alternations = 0
+    prev_kind = "start"  # start | atom | quant | group
+    prev_group_quantified = False
+    prev_group_alternation = False
+    in_class = False
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            nxt = pattern[i + 1] if i + 1 < n else ""
+            if nxt.isdigit() or nxt == "g":
+                return "backreference is not allowed"
+            i += 2
+            prev_kind = "atom"
+            prev_group_quantified = False
+            prev_group_alternation = False
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            if i < n and pattern[i] in "^]":
+                i += 1
+            prev_kind = "atom"
+            prev_group_quantified = False
+            prev_group_alternation = False
+            continue
+        if ch == "(":
+            if pattern.startswith("(?P=", i):
+                return "backreference is not allowed"
+            depth += 1
+            if depth > MAX_PATTERN_GROUP_DEPTH:
+                return "group nesting is too deep"
+            frames.append({"quantifiers": 0, "alternation": 0})
+            i += 1
+            if i < n and pattern[i] == "?":
+                if pattern.startswith("?P<", i):
+                    j = pattern.find(">", i)
+                    i = n if j == -1 else j + 1
+                elif pattern.startswith(("?:", "?=", "?!"), i):
+                    i += 2
+                elif pattern.startswith(("?<=", "?<!"), i):
+                    i += 3
+                elif pattern.startswith("?#", i):
+                    j = pattern.find(")", i)
+                    i = n if j == -1 else j + 1
+                    frames.pop()
+                    depth -= 1
+                else:
+                    j = i + 1
+                    while j < n and pattern[j] not in ":)":
+                        j += 1
+                    if j < n and pattern[j] == ":":
+                        i = j + 1
+                    elif j < n and pattern[j] == ")":
+                        frames.pop()
+                        depth -= 1
+                        i = j + 1
+                    else:
+                        i = n
+            prev_kind = "start"
+            prev_group_quantified = False
+            prev_group_alternation = False
+            continue
+        if ch == ")":
+            if len(frames) > 1:
+                frame = frames.pop()
+                depth -= 1
+                frames[-1]["quantifiers"] += frame["quantifiers"]
+                frames[-1]["alternation"] += frame["alternation"]
+                prev_kind = "group"
+                prev_group_quantified = frame["quantifiers"] > 0
+                prev_group_alternation = frame["alternation"] > 0
+            i += 1
+            continue
+        if ch == "|":
+            alternations += 1
+            frames[-1]["alternation"] += 1
+            if alternations > MAX_PATTERN_ALTERNATIONS:
+                return "too many alternations"
+            prev_kind = "start"
+            i += 1
+            continue
+        quant = None
+        if ch in "*+?":
+            quant = ch
+            step = 1
+        elif ch == "{":
+            m = re.match(r"\{(\d+)(?:,(\d*))?\}", pattern[i:])
+            if m:
+                upper = m.group(2)
+                if upper is not None and upper != "" and int(upper) > MAX_PATTERN_REPEAT:
+                    return "repetition count is too large"
+                if upper is None and int(m.group(1)) > MAX_PATTERN_REPEAT:
+                    return "repetition count is too large"
+                quant = m.group(0)
+                step = len(quant)
+        if quant is not None:
+            if prev_kind == "quant":
+                if ch == "?":
+                    i += 1  # lazy suffix
+                    continue
+                return "stacked quantifier"
+            if prev_kind == "group" and prev_group_quantified:
+                return "nested quantifier"
+            if prev_kind == "group" and prev_group_alternation:
+                return "quantified alternation"
+            quantifiers += 1
+            frames[-1]["quantifiers"] += 1
+            if quantifiers > MAX_PATTERN_QUANTIFIERS:
+                return "too many quantifiers"
+            prev_kind = "quant"
+            prev_group_quantified = False
+            prev_group_alternation = False
+            i += step
+            continue
+        prev_kind = "atom"
+        prev_group_quantified = False
+        prev_group_alternation = False
+        i += 1
+    return None
+
+
+def sanitize_url_for_alert(url: Any) -> str:
+    """알림 표시용 URL — 민감 query parameter 값은 가리고 fragment 는 제거한다.
+
+    실제 HTTP 요청에는 원본 URL 을 그대로 사용하고, 사용자에게 보이는 알림에만 이 함수를 쓴다.
+    """
+    text = str(url or "").strip()
+    if not text:
+        return text
+    try:
+        parts = urlparse.urlsplit(text)
+    except ValueError:
+        return text
+    query = parts.query
+    if query:
+        pairs = []
+        for pair in query.split("&"):
+            raw_key = pair.split("=", 1)[0]
+            name = urlparse.unquote_plus(raw_key).strip().lower()
+            if name in SENSITIVE_QUERY_KEYS:
+                pairs.append(f"{raw_key}={_REDACTED_MARK}")
+            else:
+                pairs.append(pair)
+        query = "&".join(pairs)
+    return urlparse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+
+
+def _mask_alert_text(text: str, redactor: Any) -> str:
+    """알림 본문 비밀값 마스킹 — web_qa 가 먼저 가린 민감 query parameter 쌍은 보존한다."""
+    protected = _SENSITIVE_PAIR_RE.sub(
+        lambda m: m.group(1)[:-1] + _REDACTED_SENTINEL, text,
+    )
+    masked = mask_secrets(protected, redactor=redactor)
+    return masked.replace(_REDACTED_SENTINEL, "=" + _REDACTED_MARK)
 
 
 def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -224,12 +428,17 @@ class _PageParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         tag = tag.lower()
+        suppress_refs = bool(self._skip_stack) and self._skip_stack[-1] in _HIDDEN_REF_TAGS
         if tag in _SKIP_TEXT_TAGS:
             self._skip_stack.append(tag)
-        self._handle_attrs(tag, attrs)
+        if not suppress_refs:
+            self._handle_attrs(tag, attrs)
 
     def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
-        self._handle_attrs(tag.lower(), attrs)
+        tag = tag.lower()
+        suppress_refs = bool(self._skip_stack) and self._skip_stack[-1] in _HIDDEN_REF_TAGS
+        if not suppress_refs:
+            self._handle_attrs(tag, attrs)
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
@@ -315,7 +524,8 @@ def issue_signature(issue: Dict[str, Any]) -> str:
         return (f"broken_link:{issue.get('role')}:{issue.get('url')}:"
                 f"{issue.get('status')}:{issue.get('error')}")
     if kind == "oversize_image":
-        return f"oversize_image:{issue.get('url')}:{issue.get('bytes')}:{issue.get('limit')}"
+        return (f"oversize_image:{issue.get('url')}:{issue.get('bytes')}:"
+                f"{issue.get('limit')}:{bool(issue.get('bytes_are_lower_bound'))}")
     if kind == "forbidden_pattern":
         return f"forbidden_pattern:{issue.get('pattern')}:{issue.get('match')}"
     return repr(sorted(issue.items()))
@@ -355,12 +565,17 @@ def issue_label(issue: Dict[str, Any]) -> str:
         return f"HTML 파싱 오류: {issue.get('error')}"
     if kind == "broken_link":
         role = "이미지" if issue.get("role") == "image" else "링크"
+        shown = sanitize_url_for_alert(issue.get("url"))
         if issue.get("status") is not None:
-            return f"깨진 {role} HTTP {issue.get('status')}: {issue.get('url')}"
-        return f"접근 실패 {role}: {issue.get('url')} ({issue.get('error')})"
+            return f"깨진 {role} HTTP {issue.get('status')}: {shown}"
+        return f"접근 실패 {role}: {shown} ({issue.get('error')})"
     if kind == "oversize_image":
+        shown = sanitize_url_for_alert(issue.get("url"))
+        if issue.get("bytes_are_lower_bound"):
+            return (f"과대 이미지 {int(issue.get('limit') or 0):,}B 초과"
+                    f"(수신 상한 {int(issue.get('bytes') or 0):,}B 도달): {shown}")
         return (f"과대 이미지 {int(issue.get('bytes') or 0):,}B > "
-                f"{int(issue.get('limit') or 0):,}B: {issue.get('url')}")
+                f"{int(issue.get('limit') or 0):,}B: {shown}")
     if kind == "forbidden_pattern":
         return f"금지 패턴 /{issue.get('pattern')}/ → \"{issue.get('excerpt')}\""
     return str(issue)[:120]
@@ -381,6 +596,117 @@ def _response_size(resp: Any) -> Optional[int]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# 응답 본문 상한(재사용: HttpResponse / UrllibTransport)
+# ---------------------------------------------------------------------------
+
+class _BoundedHttpResponse(HttpResponse):
+    """`HttpResponse` + 실제 수신 바이트 수·상한 도달 여부."""
+
+    __slots__ = ("bytes_received", "body_truncated")
+
+    def __init__(self, status: int, headers: Optional[Dict[str, Any]] = None, body: Any = b"",
+                 *, bytes_received: Optional[int] = None, body_truncated: bool = False) -> None:
+        super().__init__(status, headers, body)
+        self.bytes_received = len(self.body) if bytes_received is None else int(bytes_received)
+        self.body_truncated = bool(body_truncated)
+
+
+def _read_bounded(stream: Any, max_bytes: Optional[int], collect_body: bool = True
+                  ) -> Tuple[bytes, int, bool]:
+    """stream 에서 최대 max_bytes 만 읽는다 — 초과분은 읽지 않는다(메모리에 보관 안 함)."""
+    if max_bytes is None:
+        data = stream.read()
+        return (data if collect_body else b""), len(data), False
+    chunks: List[bytes] = []
+    total = 0
+    while total < max_bytes:
+        chunk = stream.read(min(READ_CHUNK_BYTES, max_bytes - total))
+        if not chunk:
+            break
+        if collect_body:
+            chunks.append(chunk)
+        total += len(chunk)
+    # 상한에 닿으면 더 읽지 않는다(EOF 추가 확인도 하지 않는다) — 보수적으로 초과로 본다
+    return b"".join(chunks), total, total >= max_bytes
+
+
+class _BoundedUrllibTransport(UrllibTransport):
+    """`UrllibTransport` 와 같은 요청/SSL/리다이렉트 미추적 동작 + 본문 수신 상한.
+
+    Range 를 무시하고 200 대용량 본문을 보내는 서버에도 응답을 끝까지 읽지 않는다.
+    """
+
+    def __init__(self, default_max_body_bytes: Optional[int] = None) -> None:
+        super().__init__()
+        self.default_max_body_bytes = default_max_body_bytes
+
+    def request(self, method: str, url: str, headers: Optional[Dict[str, str]] = None,
+                body: Any = None, timeout: float = 15, *,
+                max_body_bytes: Optional[int] = None, collect_body: bool = True) -> HttpResponse:
+        limit = self.default_max_body_bytes if max_body_bytes is None else max_body_bytes
+        hdrs = dict(headers or {})
+        data = None
+        if body is not None:
+            if isinstance(body, bytes):
+                data = body
+            elif isinstance(body, str):
+                data = body.encode("utf-8")
+            else:
+                data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                hdrs.setdefault("Content-Type", "application/json")
+        req = urlrequest.Request(url, data=data, headers=hdrs, method=method)
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                resp_headers = {k: v for k, v in resp.headers.items()}
+                low = {str(k).lower(): str(v) for k, v in resp_headers.items()}
+                if limit is not None and status == 200:
+                    declared = low.get("content-length")
+                    if declared and declared.strip().isdigit() and int(declared) > limit:
+                        # 헤더만으로 상한 초과를 알 수 있으면 본문을 읽지 않는다
+                        return _BoundedHttpResponse(status, resp_headers, b"",
+                                                    bytes_received=0, body_truncated=True)
+                payload, received, truncated = _read_bounded(resp, limit, collect_body)
+                return _BoundedHttpResponse(status, resp_headers, payload,
+                                            bytes_received=received, body_truncated=truncated)
+        except urlerror.HTTPError as exc:
+            try:
+                resp_headers = {k: v for k, v in exc.headers.items()} if exc.headers is not None else {}
+            except Exception:
+                resp_headers = {}
+            try:
+                payload, received, truncated = _read_bounded(exc, limit, collect_body)
+            except Exception:
+                payload, received, truncated = b"", 0, False
+            return _BoundedHttpResponse(exc.code, resp_headers, payload,
+                                        bytes_received=received, body_truncated=truncated)
+        except (urlerror.URLError, TimeoutError, OSError) as exc:
+            raise NetworkError(f"network error: {type(exc).__name__}") from None
+
+
+def _bound_response(resp: Any, max_body_bytes: int) -> Any:
+    """비-urllib(테스트 fake 등) 응답도 같은 상한으로 잘라 표시한다."""
+    if not isinstance(resp, HttpResponse):
+        return resp
+    body = resp.body or b""
+    if len(body) <= max_body_bytes:
+        return _BoundedHttpResponse(resp.status, resp.headers, body,
+                                    bytes_received=len(body), body_truncated=False)
+    return _BoundedHttpResponse(resp.status, resp.headers, body[:max_body_bytes],
+                                bytes_received=max_body_bytes, body_truncated=True)
+
+
+def _issue_alert_key(name: str, sig: str, bucket: int, cycle: int) -> str:
+    base = f"web_qa:{name}:issues:{sig}:{bucket}"
+    return base if cycle <= 0 else f"{base}:c{cycle}"
+
+
+def _recovered_alert_key(name: str, anchor: int, cycle: int) -> str:
+    base = f"web_qa:{name}:recovered:{anchor}"
+    return base if cycle <= 0 else f"{base}:c{cycle}"
+
+
 class WebQaModule(BaseModule):
     metadata = ModuleMetadata(
         name="web_qa",
@@ -392,19 +718,38 @@ class WebQaModule(BaseModule):
 
     # ------------------------------------------------------------------ 요청
 
+    def _bounded_transport_for(self, default_max_body_bytes: Optional[int] = None) -> Any:
+        transport = self.transport
+        if transport is None or isinstance(transport, UrllibTransport):
+            return _BoundedUrllibTransport(default_max_body_bytes)
+        return transport
+
     def _safe_request(self, url: str, *, allow_hosts: List[str], method: str,
                       timeout: float, max_redirects: int,
-                      extra_headers: Optional[Dict[str, str]] = None
+                      extra_headers: Optional[Dict[str, str]] = None,
+                      max_body_bytes: Optional[int] = None,
+                      collect_body: bool = True,
                       ) -> Tuple[str, HttpResponse]:
-        """validate_public_url(매 홉) + UrllibTransport. HEAD·GET 모두 리다이렉트를 검증해 따른다."""
+        """validate_public_url(매 홉) + UrllibTransport. HEAD·GET 모두 리다이렉트를 검증해 따른다.
+
+        max_body_bytes 가 있으면 실제 응답 본문 수신량을 그 상한까지만 읽는다.
+        """
         headers = {"Accept": "*/*", "User-Agent": USER_AGENT}
         if extra_headers:
             headers.update(extra_headers)
         current = validate_public_url(url, allow_hosts, resolver=self.resolver, check_dns=True)
-        transport = self.transport or UrllibTransport()
+        transport = self._bounded_transport_for()
+        bounded = isinstance(transport, _BoundedUrllibTransport)
         for hop in range(max_redirects + 1):
             try:
-                resp = transport.request(method, current, headers, None, timeout)
+                if bounded:
+                    resp = transport.request(method, current, headers, None, timeout,
+                                             max_body_bytes=max_body_bytes,
+                                             collect_body=collect_body)
+                else:
+                    resp = transport.request(method, current, headers, None, timeout)
+                    if max_body_bytes is not None:
+                        resp = _bound_response(resp, max_body_bytes)
             except SecurityError:
                 raise
             except Exception as exc:
@@ -439,21 +784,26 @@ class WebQaModule(BaseModule):
         if not isinstance(limit, int) or isinstance(limit, bool):
             limit = int(cfg["max_image_bytes"])
 
+        body_cap = min(int(limit) + 1, MAX_ASSET_BODY_BYTES)
         method = "HEAD"
         resp: Optional[HttpResponse] = None
         try:
+            # HEAD 응답 본문은 읽지 않는다(→ 본문 상한 0)
             _final, resp = self._safe_request(
                 url, allow_hosts=allow_hosts, method=method,
                 timeout=timeout, max_redirects=max_redirects,
+                max_body_bytes=0, collect_body=False,
             )
             status = int(resp.status)
             if status in (403, 405):
-                # HEAD 를 막는 서버는 소량 GET(Range) 으로 폴백
+                # HEAD 를 막는 서버는 소량 GET(Range) 으로 폴백 — Range 를 무시하는
+                # 200 대용량 응답도 body_cap 에서 수신을 중단한다.
                 method = "GET"
                 _final, resp = self._safe_request(
                     url, allow_hosts=allow_hosts, method="GET",
                     timeout=timeout, max_redirects=max_redirects,
                     extra_headers={"Range": "bytes=0-0"},
+                    max_body_bytes=body_cap, collect_body=False,
                 )
                 status = int(resp.status)
         except SSRFBlocked as exc:
@@ -470,14 +820,19 @@ class WebQaModule(BaseModule):
             return
         if role == "image":
             size = _response_size(resp)
+            lower_bound = False
             if size is None and method == "GET":
-                try:
-                    size = len(resp.body or b"")
-                except Exception:
-                    size = None
+                received = (resp.bytes_received if isinstance(resp, _BoundedHttpResponse)
+                            else len(resp.body or b""))
+                if received > limit:
+                    size = int(received)
+                    lower_bound = bool(getattr(resp, "body_truncated", False))
             if size is not None and size > limit:
-                issues.append({"kind": "oversize_image", "url": url,
-                               "bytes": int(size), "limit": int(limit)})
+                issue: Dict[str, Any] = {"kind": "oversize_image", "url": url,
+                                         "bytes": int(size), "limit": int(limit)}
+                if lower_bound:
+                    issue["bytes_are_lower_bound"] = True
+                issues.append(issue)
 
     def _inspect_html(self, target: Dict[str, Any], cfg: Dict[str, Any],
                       final_url: str, html_text: str, status: int,
@@ -528,7 +883,8 @@ class WebQaModule(BaseModule):
         status: Optional[int] = None
         try:
             final_url, resp = follow_safe_request(
-                target["url"], allow_hosts=cfg["allow_hosts"], transport=self.transport,
+                target["url"], allow_hosts=cfg["allow_hosts"],
+                transport=self._bounded_transport_for(int(cfg["max_html_bytes"]) + 1),
                 method="GET", headers={"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
                 timeout=float(cfg["timeout_seconds"]), max_redirects=int(cfg["max_redirects"]),
                 resolver=self.resolver, max_bytes=int(cfg["max_html_bytes"]),
@@ -567,18 +923,19 @@ class WebQaModule(BaseModule):
     def _format_issue_alert(self, name: str, url: str, issues: List[Dict[str, Any]],
                             status: Optional[int], stamp: str, *, compact: bool,
                             redactor: Any) -> str:
+        shown_url = sanitize_url_for_alert(url)
         counts = summarize_issues(issues)
         if compact:
             label = issue_label(issues[0]) if issues else ""
             text = two_line_alert(
                 "🧪 QA ISSUE", name,
                 f"문제 {len(issues)}건 · {label}",
-                url,
+                shown_url,
                 {"issues": len(issues), "broken": counts["broken"],
                  "image": counts["oversize"], "pattern": counts["pattern"],
                  "page": counts["page"]},
             )
-            return mask_secrets(text, redactor=redactor)
+            return _mask_alert_text(text, redactor)
         status_text = f"HTTP {status}" if status is not None else "HTTP 없음"
         lines = [
             f"🧪 웹 QA 문제 감지 — {name}",
@@ -590,25 +947,26 @@ class WebQaModule(BaseModule):
             lines.append(f"- {issue_label(issue)}")
         if len(issues) > MAX_ALERT_DETAIL_LINES:
             lines.append(f"- … 외 {len(issues) - MAX_ALERT_DETAIL_LINES}건")
-        lines.append(url)
+        lines.append(shown_url)
         lines.append(f"확인: {stamp}")
-        return mask_secrets("\n".join(lines), redactor=redactor)
+        return _mask_alert_text("\n".join(lines), redactor)
 
     def _format_recovered_alert(self, name: str, url: str, status: Optional[int],
                                 stamp: str, *, compact: bool, redactor: Any) -> str:
+        shown_url = sanitize_url_for_alert(url)
         status_text = f"HTTP {status}" if status is not None else "HTTP 없음"
         if compact:
             text = two_line_alert(
-                "✅ QA OK", name, f"{status_text} · 문제 0건", url, {"issues": 0},
+                "✅ QA OK", name, f"{status_text} · 문제 0건", shown_url, {"issues": 0},
             )
-            return mask_secrets(text, redactor=redactor)
+            return _mask_alert_text(text, redactor)
         lines = [
             f"✅ 웹 QA 정상 — {name}",
             f"{status_text} · 문제 0건",
-            url,
+            shown_url,
             f"확인: {stamp}",
         ]
-        return mask_secrets("\n".join(lines), redactor=redactor)
+        return _mask_alert_text("\n".join(lines), redactor)
 
     # ------------------------------------------------------------------ check
 
@@ -638,6 +996,9 @@ class WebQaModule(BaseModule):
             if not isinstance(prev_sig, str):
                 prev_sig = None
             alert_sent = bool(ts.get("alert_sent", True))
+            cycle = ts.get("issue_cycle")
+            if isinstance(cycle, bool) or not isinstance(cycle, int) or cycle < 0:
+                cycle = 0
 
             started = time.perf_counter()
             result = self._inspect_target(target, cfg)
@@ -654,11 +1015,16 @@ class WebQaModule(BaseModule):
             if issues:
                 sig = issues_signature(issues)
                 if sig != prev_sig:
+                    if prev_sig is None and ts.get("recovered_anchor") is not None:
+                        # ISSUE → RECOVERED → 재발: 새로운 issue cycle → 새 alert key
+                        cycle += 1
+                        ts["recovered_anchor"] = None
+                    ts["issue_cycle"] = cycle
                     if prev_sig is None or not isinstance(ts.get("issue_since"), int) \
                             or isinstance(ts.get("issue_since"), bool):
                         ts["issue_since"] = int(now_ts)
                     bucket = int(now_ts // bucket_seconds)
-                    key = f"web_qa:{name}:issues:{sig}:{bucket}"
+                    key = _issue_alert_key(name, sig, bucket, cycle)
                     text = self._format_issue_alert(
                         name, url, issues, status, stamp, compact=compact, redactor=redactor,
                     )
@@ -688,7 +1054,7 @@ class WebQaModule(BaseModule):
                     anchor = ts.get("issue_since")
                     if isinstance(anchor, bool) or not isinstance(anchor, int):
                         anchor = int(now_ts)
-                    key = f"web_qa:{name}:recovered:{anchor}"
+                    key = _recovered_alert_key(name, anchor, cycle)
                     text = self._format_recovered_alert(
                         name, url, status, stamp, compact=compact, redactor=redactor,
                     )

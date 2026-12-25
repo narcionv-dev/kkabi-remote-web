@@ -12,6 +12,7 @@ import io
 import json
 import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -800,6 +801,440 @@ class WebQaWorkerIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0)
         text = out.getvalue()
         self.assertIn("web_qa: 활성 · 3600s", text)
+
+
+class _FakeStream:
+    def __init__(self, total):
+        self.total = total
+        self.pos = 0
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            raise AssertionError("unbounded read is not allowed")
+        take = min(n, max(0, self.total - self.pos))
+        self.pos += take
+        return b"x" * take
+
+
+class _FakeUrllibResp:
+    def __init__(self, status, headers, stream):
+        self.status = status
+        self.headers = headers
+        self._stream = stream
+
+    def read(self, n=-1):
+        return self._stream.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class _FakeOpener:
+    def __init__(self, status, headers, stream):
+        self.status = status
+        self.headers = headers
+        self.stream = stream
+        self.calls = 0
+
+    def open(self, req, timeout=None):
+        self.calls += 1
+        return _FakeUrllibResp(self.status, self.headers, self.stream)
+
+
+class WebQaBoundedAssetTests(WebQaBase):
+    def _asset(self, name):
+        return f"https://narcion-spec.github.io/option-pro/single-vision/assets/{name}"
+
+    def test_get_fallback_200_ignoring_range_without_length_is_bounded(self):
+        asset = self._asset("stream.png")
+
+        def handler(method, url, headers):
+            if method == "HEAD":
+                return fakes.json_response(b"", status=405)
+            return fakes.json_response(b"x" * 2_000_000, status=200)  # Range 무시·CL 없음
+
+        world = make_world(page_html("<img src=\"assets/stream.png\">"))
+        world.files[asset] = handler
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, _ = module.check(self.cfg(), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("과대 이미지", alerts[0].text)
+        self.assertIn("수신 상한 1,500,001B", alerts[0].text)
+
+    def test_bounded_urllib_transport_stops_at_cap_and_never_reads_unbounded(self):
+        stream = _FakeStream(50_000_000)
+        transport = wq._BoundedUrllibTransport()
+        transport._opener = _FakeOpener(200, {"Content-Length": ""}, stream)
+        resp = transport.request("GET", "https://narcion-spec.github.io/a.png",
+                                 {"Range": "bytes=0-0"}, None, 5,
+                                 max_body_bytes=1001, collect_body=False)
+        self.assertEqual(resp.bytes_received, 1001)
+        self.assertEqual(stream.pos, 1001)  # 상한 초과 수신 0
+        self.assertTrue(resp.body_truncated)
+        self.assertEqual(resp.body, b"")
+
+    def test_bounded_transport_skips_body_when_content_length_already_oversize(self):
+        stream = _FakeStream(50_000_000)
+        transport = wq._BoundedUrllibTransport()
+        transport._opener = _FakeOpener(200, {"Content-Length": "9999999"}, stream)
+        resp = transport.request("GET", "https://narcion-spec.github.io/a.png",
+                                 {}, None, 5, max_body_bytes=1001)
+        self.assertEqual(stream.pos, 0)  # 본문 읽기 0
+        self.assertTrue(resp.body_truncated)
+        self.assertEqual(resp.headers.get("content-length"), "9999999")
+
+    def test_get_206_content_range_total_size_is_exact(self):
+        small = self._asset("ok.png")
+        big = self._asset("big.png")
+
+        def make(total):
+            def handler(method, url, headers):
+                if method == "HEAD":
+                    return fakes.json_response(b"", status=405)
+                self.assertIn("Range", headers)
+                return fakes.json_response(b"x", status=206,
+                                           headers={"Content-Range": f"bytes 0-0/{total}"})
+            return handler
+
+        world = make_world(page_html("<img src=\"assets/ok.png\"><img src=\"assets/big.png\">"))
+        world.files[small] = make(1499999)
+        world.files[big] = make(1500001)
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, state = module.check(self.cfg(), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("1,500,001B > 1,500,000B", alerts[0].text)
+        self.assertIn(big, alerts[0].text)
+        self.assertNotIn(small, alerts[0].text)
+        self.assertEqual(state["targets"]["sv"]["last_issue_count"], 1)
+
+    def test_get_200_without_content_length_small_body_is_ok(self):
+        asset = self._asset("small.png")
+
+        def handler(method, url, headers):
+            if method == "HEAD":
+                return fakes.json_response(b"", status=405)
+            return fakes.json_response(b"x" * 500, status=200)
+
+        world = make_world(page_html("<img src=\"assets/small.png\">"))
+        world.files[asset] = handler
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, state = module.check(self.cfg(), {})
+        self.assertEqual(alerts, [])
+        self.assertEqual(state["targets"]["sv"]["last_issue_count"], 0)
+
+    def test_get_200_with_oversize_content_length_is_flagged_without_body(self):
+        asset = self._asset("declared.png")
+
+        def handler(method, url, headers):
+            if method == "HEAD":
+                return fakes.json_response(b"", status=405)
+            return fakes.json_response(b"", status=200, headers={"Content-Length": "2500000"})
+
+        world = make_world(page_html("<img src=\"assets/declared.png\">"))
+        world.files[asset] = handler
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, _ = module.check(self.cfg(), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("2,500,000B > 1,500,000B", alerts[0].text)
+
+    def test_head_403_to_get_206_ok_and_head_403_to_get_403_broken(self):
+        ok_asset = self._asset("ok206.png")
+        denied = self._asset("denied403.png")
+
+        def ok_handler(method, url, headers):
+            if method == "HEAD":
+                return fakes.json_response(b"", status=403)
+            return fakes.json_response(b"x", status=206,
+                                       headers={"Content-Range": "bytes 0-0/2048"})
+
+        def denied_handler(method, url, headers):
+            return fakes.json_response(b"", status=403)
+
+        world = make_world(page_html("<img src=\"assets/ok206.png\"><img src=\"assets/denied403.png\">"))
+        world.files[ok_asset] = ok_handler
+        world.files[denied] = denied_handler
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, _ = module.check(self.cfg(), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("HTTP 403", alerts[0].text)
+        self.assertIn(denied, alerts[0].text)
+        self.assertNotIn(ok_asset, alerts[0].text)
+        self.assertEqual(world.methods_for(ok_asset), ["HEAD", "GET"])
+
+    def test_asset_redirect_intermediate_hop_outside_allow_hosts_blocked(self):
+        asset = self._asset("hop.png")
+        mid = "https://narcion-spec.github.io/option-pro/single-vision/mid/"
+        world = make_world(page_html("<img src=\"assets/hop.png\">"))
+        world.files[asset] = {"status": 302, "body": b"", "headers": {"Location": mid}}
+        world.files[mid] = {"status": 302, "body": b"", "headers": {"Location": "https://evil.example.com/x"}}
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, _ = module.check(self.cfg(), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("ssrf_blocked", alerts[0].text)
+        self.assertNotIn("https://evil.example.com/x", world.urls())
+
+    def test_asset_redirect_to_private_ip_blocked(self):
+        for target in ("https://127.0.0.1/x.png", "https://10.0.0.5/x.png", "https://169.254.169.254/latest/meta-data/"):
+            with self.subTest(target=target):
+                asset = self._asset("priv.png")
+                world = make_world(page_html("<img src=\"assets/priv.png\">"))
+                world.files[asset] = {"status": 302, "body": b"", "headers": {"Location": target}}
+                module = self.build(fakes.FakeTransport(world.handler))
+                alerts, _ = module.check(self.cfg(), {})
+                self.assertEqual(len(alerts), 1)
+                self.assertIn("ssrf_blocked", alerts[0].text)
+                self.assertNotIn(target, world.urls())
+
+    def test_redirect_hop_excess_fails_safely(self):
+        asset = self._asset("loop.png")
+        world = make_world(page_html("<img src=\"assets/loop.png\">"))
+        chain = [asset] + [self._asset(f"hop{i}.png") for i in range(1, 5)]
+        for i in range(4):
+            world.files[chain[i]] = {"status": 302, "body": b"",
+                                     "headers": {"Location": chain[i + 1]}}
+        world.files[chain[4]] = {"status": 200, "body": b"ok", "headers": {}}
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, _ = module.check(self.cfg(max_redirects=2), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("too many redirects", alerts[0].text)
+
+
+class WebQaRegexSafetyTests(WebQaBase):
+    def _cfg_pattern(self, pattern):
+        return self.cfg(targets=[{"name": "sv", "url": PAGE_URL, "forbidden_patterns": [pattern]}])
+
+    def test_nested_quantifier_patterns_rejected(self):
+        for pattern in ["(a+)+", "(a*)*", "(\\d+)*", "(?:a+){2,}", "([a-z]+)+", "(a+b?)+c"]:
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(ModuleConfigError):
+                    self.module.check(self._cfg_pattern(pattern), {})
+        self.assertEqual(self.world.requests, [])
+
+    def test_backreference_patterns_rejected(self):
+        for pattern in ["(a)\\1", "(?P<x>a)(?P=x)", "\\1"]:
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(ModuleConfigError):
+                    self.module.check(self._cfg_pattern(pattern), {})
+        self.assertEqual(self.world.requests, [])
+
+    def test_excessive_repetition_and_alternation_rejected(self):
+        for pattern in ["a{1,5000}b", "a{500}b", "((((((a))))))", "a|b|c|d|e|f|g|h|i|j", "(a|b)+", "a+*b"]:
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(ModuleConfigError):
+                    self.module.check(self._cfg_pattern(pattern), {})
+
+    def test_safe_patterns_still_allowed_and_matching(self):
+        for pattern in ["\\$\\s*\\d", "\\bUSD\\b", "\\d{2,3}", "(?:KRW|JPY)", "[\\$￥]\\d"]:
+            with self.subTest(pattern=pattern):
+                cfg = wq.load_module_config(self._cfg_pattern(pattern))
+                self.assertEqual(cfg["targets"][0]["forbidden_patterns"], [pattern])
+        world = make_world(page_html("<p>가격 $  45 · 12 USD</p>"))
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, _ = module.check(self._cfg_pattern("\\$\\s*\\d"), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("$ 45", alerts[0].text)
+
+    def test_500kb_visible_text_processed_quickly(self):
+        html = page_html("<p>" + ("a" * 480_000) + " $ 100" + ("b" * 10_000) + "</p>")
+        world = make_world(html)
+        module = self.build(fakes.FakeTransport(world.handler))
+        started = time.perf_counter()
+        alerts, _ = module.check(self._cfg_pattern("\\$\\s*\\d"), {})
+        elapsed = time.perf_counter() - started
+        self.assertEqual(len(alerts), 1)
+        self.assertLess(elapsed, 3.0)
+
+
+class WebQaUrlRedactionTests(WebQaBase):
+    def test_sanitize_url_for_alert_masks_sensitive_query_and_fragment(self):
+        cases = {
+            "https://example.com/a.png?token=abc123": "https://example.com/a.png?token=[REDACTED]***",
+            "https://example.com/a.png?api_key=abc": "https://example.com/a.png?api_key=[REDACTED]***",
+            "https://example.com/a.png?signature=abc": "https://example.com/a.png?signature=[REDACTED]***",
+            "https://example.com/a.png?SIG=abc&page=2": "https://example.com/a.png?SIG=[REDACTED]***&page=2",
+            "https://example.com/a.png?page=2&lang=ko": "https://example.com/a.png?page=2&lang=ko",
+            "https://example.com/a.png?token=abc#frag=SECRET": "https://example.com/a.png?token=[REDACTED]***",
+            "https://example.com/a.png#section": "https://example.com/a.png",
+        }
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(wq.sanitize_url_for_alert(url), expected)
+
+    def test_alert_masks_secret_query_but_request_keeps_original_url(self):
+        secret_url = PAGE_URL + "?token=abc123&api_key=xyz&page=2"
+        world = make_world()
+        world.add(secret_url, "down", status=503)
+        module = self.build(fakes.FakeTransport(world.handler))
+        for mode in ("default", "compact"):
+            with self.subTest(mode=mode):
+                alerts, _ = module.check(self.cfg(format_mode=mode, targets=[
+                    {"name": "sv", "url": secret_url}]), {})
+                self.assertEqual(len(alerts), 1)
+                text = alerts[0].text
+                self.assertIn("token=[REDACTED]", text)
+                self.assertIn("api_key=[REDACTED]", text)
+                self.assertIn("page=2", text)
+                self.assertNotIn("abc123", text)
+                self.assertNotIn("xyz", text)
+        self.assertIn(secret_url, world.urls())  # 실제 요청은 원본 URL
+
+    def test_broken_link_url_in_issue_label_is_sanitized(self):
+        bad = "https://narcion-spec.github.io/option-pro/lost/?signature=SECRETSIG&x=1#frag"
+        world = make_world(page_html("<a href=\"../lost/?signature=SECRETSIG&x=1#frag\">gone</a>"))
+        world.add("https://narcion-spec.github.io/option-pro/lost/?signature=SECRETSIG&x=1", "no", status=404)
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, _ = module.check(self.cfg(), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("signature=[REDACTED]", alerts[0].text)
+        self.assertNotIn("SECRETSIG", alerts[0].text)
+        self.assertIn(bad.split("#")[0], world.urls())
+
+
+class WebQaReissueCycleTests(WebQaBase):
+    MISSING = "https://narcion-spec.github.io/option-pro/missing/"
+
+    def _broken_world(self):
+        world = make_world(page_html("<a href=\"../missing/\">없음</a>"))
+        world.add(self.MISSING, "nope", status=404)
+        return world
+
+    def test_issue_recovered_reissue_same_bucket_gets_new_cycle_key(self):
+        world = self._broken_world()
+        module = self.build(fakes.FakeTransport(world.handler))
+        a1, s1 = module.check(self.cfg(), {})
+        self.assertEqual(len(a1), 1)
+        module.on_alerts_sent(s1, a1)
+        self.clock["t"] += 60
+        world.files[PAGE_URL]["body"] = healthy_html()
+        rec, s2 = module.check(self.cfg(), s1)
+        self.assertEqual(len(rec), 1)
+        module.on_alerts_sent(s2, rec)
+        self.clock["t"] += 60  # 같은 bucket
+        world.files[PAGE_URL]["body"] = page_html("<a href=\"../missing/\">없음</a>")
+        a2, s3 = module.check(self.cfg(), s2)
+        self.assertEqual(len(a2), 1)
+        self.assertNotEqual(a2[0].key, a1[0].key)
+        self.assertNotEqual(a2[0].key, rec[0].key)
+        self.assertTrue(a2[0].key.endswith(":c1"))
+        module.on_alerts_sent(s3, a2)
+        again, _ = module.check(self.cfg(), s3)
+        self.assertEqual(again, [])  # 지속 → 중복 없음
+
+    def test_partial_state_loss_reissue_key_is_deterministic(self):
+        world = self._broken_world()
+        module = self.build(fakes.FakeTransport(world.handler))
+        a1, s1 = module.check(self.cfg(), {})
+        module.on_alerts_sent(s1, a1)
+        world.files[PAGE_URL]["body"] = healthy_html()
+        rec, s2 = module.check(self.cfg(), s1)
+        module.on_alerts_sent(s2, rec)
+        world.files[PAGE_URL]["body"] = page_html("<a href=\"../missing/\">없음</a>")
+        a2, s3 = module.check(self.cfg(), s2)
+        self.assertEqual(len(a2), 1)
+        # 일부 상태 유실: issue_sig/issue_since/issue_cycle 만 사라지고 recovered_anchor 는 남음
+        partial = json.loads(json.dumps(s2))
+        ts = partial["targets"]["sv"]
+        for key in ("issue_sig", "issue_since", "issue_cycle"):
+            ts.pop(key, None)
+        a3, _ = module.check(self.cfg(), partial)
+        self.assertEqual(len(a3), 1)
+        self.assertEqual(a3[0].key, a2[0].key)
+        # 완전 유실 → 같은 bucket 의 기존 base 키로 돌아가 worker dedupe 가 막는다
+        a4, _ = module.check(self.cfg(), {})
+        self.assertEqual(len(a4), 1)
+        self.assertEqual(a4[0].key, a1[0].key)
+
+    def test_worker_alert_not_suppressed_after_recovery_and_reissue(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        clock = {"t": NOW}
+        world = self._broken_world()
+        transport = fakes.FakeTransport(world.handler)
+        cfg = {
+            "poll_slice_seconds": 1,
+            "modules": {"github_watcher": {"enabled": False}, "ddalkak_watcher": {"enabled": False},
+                        "notion_watcher": {"enabled": False}, "site_health": {"enabled": False},
+                        "web_qa": {"enabled": True, "interval_seconds": 10, "format_mode": "compact",
+                                  "targets": [{"name": "sv", "url": PAGE_URL}],
+                                  "allow_hosts": list(ALLOW)}},
+            "commands": {"enabled": False}, "telegram_commands": {"enabled": False},
+            "auto_update": {"enabled": False}, "handoff": {"enabled": False},
+        }
+        worker = Worker(cfg, {}, base, transport=transport, now_fn=lambda: clock["t"],
+                        sleep_fn=lambda s: None, resolver=fakes.public_resolver, log=lambda m: None)
+        r1 = worker.run_once(poll_telegram=False)["modules"]["web_qa"]
+        self.assertEqual(r1["alerts"], 1)
+        clock["t"] += 60
+        world.files[PAGE_URL]["body"] = healthy_html()
+        r2 = worker.run_once(poll_telegram=False)["modules"]["web_qa"]
+        self.assertEqual(r2["alerts"], 1)
+        clock["t"] += 60  # 같은 bucket 재발
+        world.files[PAGE_URL]["body"] = page_html("<a href=\"../missing/\">없음</a>")
+        r3 = worker.run_once(poll_telegram=False)["modules"]["web_qa"]
+        self.assertEqual(r3["alerts"], 1)
+        self.assertEqual(r3["delivered"], 1)
+        self.assertEqual(r3["dedupe_skipped"], 0)
+        self.assertEqual(len([e for e in worker.emitted if "QA ISSUE" in e]), 2)
+        self.assertEqual(len([e for e in worker.emitted if "QA OK" in e]), 1)
+        self.assertEqual(len(worker.state["dedupe"]["keys"]), 3)
+
+
+class WebQaParserPolicyTests(WebQaBase):
+    def test_special_tags_are_not_visible_text_or_refs(self):
+        html = (
+            "<html><head><title>$11 title</title></head><body>"
+            "<template><p>$22 templated</p><a href=\"../missing/\">x</a></template>"
+            "<noscript><p>$33 noscript</p><img src=\"assets/gone.png\"></noscript>"
+            "<textarea>$44 textarea</textarea>"
+            "<p>가격 150,000원</p></body></html>"
+        )
+        world = make_world(html)
+        world.add("https://narcion-spec.github.io/option-pro/missing/", "no", status=404)
+        world.add("https://narcion-spec.github.io/option-pro/single-vision/assets/gone.png", "no", status=404)
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, state = module.check(self.cfg(targets=[
+            {"name": "sv", "url": PAGE_URL, "forbidden_patterns": ["\\$\\s*\\d"]}]), {})
+        self.assertEqual(alerts, [])
+        self.assertEqual(state["targets"]["sv"]["last_issue_count"], 0)
+        self.assertFalse(any("missing" in u or "gone.png" in u for u in world.urls()))
+
+    def test_visible_body_text_still_flagged_and_attribute_ignored(self):
+        html = page_html("<p title=\"$60\">지금 $55 특가</p>")
+        world = make_world(html)
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, _ = module.check(self.cfg(targets=[
+            {"name": "sv", "url": PAGE_URL, "forbidden_patterns": ["\\$\\s*\\d"]}]), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("$55", alerts[0].text)
+        self.assertNotIn("$60", alerts[0].text)
+
+    def test_source_srcset_is_parsed(self):
+        a = "https://narcion-spec.github.io/option-pro/single-vision/assets/a.webp"
+        b = "https://narcion-spec.github.io/option-pro/single-vision/assets/b.webp"
+        html = page_html(
+            "<picture><source srcset=\"assets/a.webp 1x, assets/b.webp 2x\">"
+            "<img src=\"assets/a.webp\"></picture>")
+        world = make_world(html)
+        world.add(a, b"a", headers={"Content-Length": "10"})
+        world.add(b, b"b", headers={"Content-Length": "20"})
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, state = module.check(self.cfg(), {})
+        self.assertEqual(alerts, [])
+        self.assertIn(a, world.urls())
+        self.assertIn(b, world.urls())
+        self.assertEqual(state["targets"]["sv"]["assets_checked"], 2)
+
+    def test_external_link_outside_allow_hosts_never_requested(self):
+        html = page_html("<a href=\"https://evil.example.com/x\">x</a>"
+                         "<a href=\"https://narcion-spec.github.io/option-pro/contact/\">c</a>")
+        world = make_world(html)
+        module = self.build(fakes.FakeTransport(world.handler))
+        module.check(self.cfg(), {})
+        self.assertFalse(any("evil.example.com" in u for u in world.urls()))
 
 
 if __name__ == "__main__":

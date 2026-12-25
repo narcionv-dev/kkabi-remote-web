@@ -311,14 +311,19 @@ Python 표준 라이브러리(`html.parser`·`re`·`urllib`)만 사용합니다.
   HTML 페이지 GET 뿐 아니라 `HEAD`/`GET` 자산 점검과 리다이렉트 매 홉도 같은 SSRF 가드를 거칩니다.
 - **점검 항목** (target = `name`, `url`, 선택 `forbidden_patterns`, `max_image_bytes`, `check_assets`):
   1. HTML 페이지 GET — 크기 상한 `max_html_bytes`(기본 2MB)·`timeout_seconds`(기본 10초, 상한 60) 제한. HTTP 400+ / 네트워크 오류 / SSRF 차단은 이슈로 보고.
-  2. 페이지 안 `href`/`src` 중 **같은 `allow_hosts`** 의 상대/절대 링크만(중복 제거, `#`·`mailto:`·`javascript:`·외부 호스트·비HTTPS 제외) 최대 `max_links`(기본 20)개를 `HEAD` 로 점검 — 403/405 면 `Range: bytes=0-0` 소량 GET 폴백 → 404/5xx 깨진 링크·이미지 탐지.
+  2. 페이지 안 `href`/`src` 중 **같은 `allow_hosts`** 의 상대/절대 링크만(중복 제거, `#`·`mailto:`·`javascript:`·외부 호스트·비HTTPS 제외) 최대 `max_links`(기본 20)개를 `HEAD` 로 점검 — 403/405 면 `Range: bytes=0-0` GET 폴백 → 404/5xx 깨진 링크·이미지 탐지.
+     GET 폴백은 Range 를 무시하는 `200` 응답에도 실제 본문 수신량을 명확히 제한합니다: `Content-Length` 가 있으면 헤더로 판정하고 본문을 읽지 않으며, 없으면 `max_image_bytes+1` (절대 상한 4MB)까지만 스트림으로 받고 중단합니다(전체 파일을 메모리에 보관하지 않음). `206` 은 `Content-Range` 총량으로 판정합니다.
   3. 이미지(`img src`·`srcset`) 크기(`Content-Length` 또는 `Content-Range` 총량)가 `max_image_bytes`(기본 1,500,000B) 초과 → 과대 이미지 경고.
-  4. `forbidden_patterns`(예: 달러 금액 표기 `\$\s*\d`) 는 **실제 보이는 텍스트 노드에서만** 검사 — `<script>`·`<style>` 내부 코드, HTML 주석, 태그 속성은 제외(JS 템플릿 문자열 `$` 오탐 방지). `&#36;` 같은 charref 는 보이는 `$` 로 디코드됨.
+     **한계**: 이미지 크기 검사는 HTTP 응답 크기 기준이며, 압축(`Content-Encoding: gzip/br` 등) 전송의 경우 디코딩 후 원본 이미지 메모리 크기와 동일하지 않을 수 있습니다(압축 해제 계산 없음).
+  4. `forbidden_patterns`(예: 달러 금액 표기 `\$\s*\d`) 는 **HTML 보이는 텍스트 노드에서만** 검사 — `<script>`·`<style>` 내부 코드, HTML 주석, 태그 속성은 제외(JS 템플릿 문자열 `$` 오탐 방지). `&#36;` 같은 charref 는 보이는 `$` 로 디코드됨.
+     특수 태그 정책: `title`·`textarea`·`template`·`noscript` 본문은 보이는 본문 텍스트가 아니므로 검사에서 제외하고 내부 참조도 요청하지 않습니다(완전한 브라우저 visibility 구현은 아님).
+     **한계**: 실제 브라우저 렌더링(픽셀·computed style·visibility)이 아닌 **정적 HTML text-node 기반 검사**입니다. CSS `content:`·JavaScript 로 생성되는 텍스트·실제 visibility 는 검사하지 않습니다.
+  5. **정규식 안전성(ReDoS 방어)**: 표준 `re` 는 timeout 을 걸 수 없어 설정 단계에서 안전한 subset 만 허용합니다 — 길이 200자, 빈 문자열 매치 금지에 더해 **중첩 quantifier**(`(a+)+`, `(a*)*`, `(\d+)*`, `(?:...){2,}`), **quantifier 가 붙은 alternation**(`(a|b)+`), **backreference**(`\1`, `(?P=x)`), 과도한 반복(`{n}` > 100)·quantifier 12개 초과·alternation 8개 초과·그룹 중첩 5단계 초과를 거부합니다. `\$\s*\d`·`\bUSD\b` 같은 일반 패턴은 그대로 허용되며, 검사 대상 visible text 도 500,000자로 제한됩니다.
 - **알림·중복 억제**: 문제 집합의 결정적 시그니처로 `web_qa:<name>:issues:<sig>:<bucket>` 키를 만듭니다(시간 버킷은 `dedupe_bucket_seconds`, 기본 3600).
   문제가 그대로면 알림 0건, 발송 성공은 `on_alerts_sent` 로 기록해 미발송 알림은 같은 키로 재시도, 해결되면 `web_qa:<name>:recovered:<issue_since>` 로 복구 알림 1회.
-  상태가 유실돼도 같은 버킷 안에서는 키가 같아 worker-level dedupe(`state.dedupe.keys`)가 중복 발송을 막습니다.
+  **ISSUE → RECOVERED → 재발**은 새 issue cycle 로 보고 키에 `:c<cycle>` 을 붙여(첫 cycle 은 기존 형식 유지) 같은 bucket 재발에도 worker-level dedupe 가 새 알림을 막지 않습니다. 상태가 유실돼도 같은 버킷·같은 cycle 이면 키가 같아 중복 발송은 막습니다.
 - **`format_mode: "compact"`** → `[🧪 QA ISSUE] 이름 — 문제 N건 · 핵심 1줄` / `URL | issues=.. broken=.. image=.. pattern=.. page=..` 2줄 고정(복구는 `[✅ QA OK]`).
-  모든 알림 본문은 `SecretRedactor` 로 비밀값을 `***` 로 마스킹한 뒤 내보냅니다.
+  알림 URL 은 web_qa 가 먼저 정리합니다 — query parameter 이름이 `token`·`access_token`·`auth`·`authorization`·`key`·`api_key`·`apikey`·`secret`·`password`·`credential`·`signature`·`sig`(대소문자 무시) 면 값을 `[REDACTED]***` 로 가리고 fragment 는 제거합니다. **실제 HTTP 요청에는 원본 URL 을 그대로 사용**합니다. 그 밖의 비밀값은 `SecretRedactor` 로 `***` 마스킹합니다.
 - **실행**: `python3 worker.py --status` 의 모듈 목록에 `web_qa` 가 표시되고, 켜면 `--once`/`--dry-run --once` 와 제어판 `run_module {"module":"web_qa"}` 로 실행됩니다.
 
 ---
@@ -336,6 +341,8 @@ github_watcher backoff sleep(주입·상한·기본 time.sleep), 텔레그램 po
 허용 명령 검증, 비인가 `chat_id` 거부, AI 브리지 기본 비활성 및 활성화된 `ask_llm`/`handoff` 호출 경로,
 비밀값 가리기, atomic 상태 저장, PR-T3(2줄 고정 포맷·compact digest 1메시지·`site_health` 안정 dedupe key·코드포인트/emoji 안전 절단·
 비밀값 마스킹·unchanged 0건·worker dedupe 캐시 상한/TTL·opt-in AI 요약·기본 포맷 하위 호환),
-웹 QA(정상/404·5xx 깨진 링크·이미지, HEAD→GET 폴백, 과대 이미지, `<script>`·`<style>` 내 `$` 무오탐 vs 보이는 `$` 탐지,
-SSRF/리다이렉트 차단, 안정 dedupe_key·상태 유실·재시도·복구, compact 2줄, worker 통합)을 포함합니다.
-현재 테스트 수: 기존 193 + PR-T3 41 + 웹 QA 44 = **278**.
+웹 QA(정상/404·5xx 깨진 링크·이미지, HEAD→GET 폴백, GET 본문 수신 상한·206 Content-Range·Content-Length 없음·리다이렉트 중간 hop/사설 IP/초과 hop 차단, 과대 이미지,
+정규식 ReDoS 위험 패턴 거부·안전 패턴 허용·500KB visible text, URL 민감 query `[REDACTED]`·원본 요청 URL 유지·fragment 제거,
+ISSUE→RECOVERED→재발 cycle 키·부분 상태 유실·worker dedupe, `<script>`·`<style>`·주석·속성·`title`/`textarea`/`template`/`noscript` 무오탐 vs 보이는 `$` 탐지,
+SSRF/리다이렉트 차단, 안정 dedupe_key·재시도·복구, compact 2줄, worker 통합)을 포함합니다.
+현재 테스트 수: 기존 193 + PR-T3 41 + 웹 QA 44 + 웹 QA 리뷰 반영 25 = **303**.
