@@ -672,17 +672,23 @@ export async function contentEtag(resource: TokenSaverResource, payload: unknown
 /**
  * `eval` 결과인가 — ETag/304/sinceHash/캐싱 제외 대상.
  * `eval` 은 라우트가 아니라 명령 종류라서 결과의 `cmd` 또는 `batch` 결과 배열의 스텝 `type` 으로 판별한다.
+ * PR-T2 — 앱이 opt-in `summary`/`compact` 로 압축한 batch 결과는 `data` 가 객체이고
+ * 스텝 목록이 `data.steps[]`(`{ op, ok, ... }`)에 있으므로 그 배열의 `op`/`type`/`cmd` 도 본다.
  */
 export function resultContainsEval(result: RelayResult): boolean {
   if (result.cmd === "eval") return true;
   const data = result.data;
   if (Array.isArray(data)) {
-    for (const step of data) {
-      if (!isPlainObject(step)) continue;
-      if (step.type === "eval" || step.cmd === "eval" || step.op === "eval") return true;
-    }
-  } else if (isPlainObject(data)) {
-    if (data.type === "eval" || data.cmd === "eval" || data.op === "eval") return true;
+    return data.some(isEvalStep);
+  }
+  if (isPlainObject(data)) {
+    if (isEvalStep(data)) return true;
+    if (Array.isArray(data.steps)) return data.steps.some(isEvalStep);
   }
   return false;
+}
+
+function isEvalStep(step: unknown): boolean {
+  if (!isPlainObject(step)) return false;
+  return step.type === "eval" || step.cmd === "eval" || step.op === "eval";
 }

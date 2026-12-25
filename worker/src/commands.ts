@@ -82,6 +82,33 @@ export const MAX_STEP_RETRIES = 3;
 export const MAX_STEP_RETRY_DELAY_MS = 5_000;
 
 /**
+ * PR-T2 — `batch` 토큰 절약 옵트인 인자(모두 선택 불리언, 기본 false).
+ *
+ * - `screenshotOnErrorOnly`: batch 안 `screenshot` 스텝을 **앞선 스텝이 실패했을 때만** 실제 촬영·인코딩한다.
+ *   아직 실패가 없으면 촬영/base64 없이 `{ skipped: true, reason: "screenshotOnErrorOnly" }` 메타만 남긴다.
+ * - `summary` / `compact`: batch 결과 `data` 를 스텝별 원본 `value` 대신 짧은 요약
+ *   `{ ok, stepCount, passedCount, failedCount, failedStepIndex, summary, steps[] }` 으로 압축한다.
+ *   Worker 는 실행하지 않고 검증만 하며, 실제 실행·압축은 Android `WebCommandRunner.batch()` 가 한다.
+ */
+export const BATCH_TOKEN_SAVER_FIELDS = ["screenshotOnErrorOnly", "summary", "compact"] as const;
+export type BatchTokenSaverField = (typeof BATCH_TOKEN_SAVER_FIELDS)[number];
+
+export interface BatchTokenSaverOptions {
+  screenshotOnErrorOnly: boolean;
+  summary: boolean;
+  compact: boolean;
+}
+
+/** `batch` args 의 PR-T2 옵트인 불리언 3종을 읽는다(미지정 → false). 타입 검증은 validateBatchArgs 가 한다. */
+export function parseBatchTokenSaverOptions(args: Record<string, unknown>): BatchTokenSaverOptions {
+  return {
+    screenshotOnErrorOnly: args.screenshotOnErrorOnly === true,
+    summary: args.summary === true,
+    compact: args.compact === true,
+  };
+}
+
+/**
  * 원격 토렌트 명령(v0.5.0 PR A — 프로토콜·검증 계약).
  *
  * PR A는 명령 계약(검증·큐 저장)만 넣는다. 실제 다운로드 실행은 PR B의 앱 `TorrentManager`가 맡는다.
@@ -454,6 +481,12 @@ export function validateBatchArgs(args: Record<string, unknown>): string | null 
   }
   if (args.autoOledOnErrors !== undefined && typeof args.autoOledOnErrors !== "boolean") {
     return "batch의 autoOledOnErrors는 true/false여야 합니다";
+  }
+  // PR-T2 — 토큰 절약 옵트인 불리언 3종(미지정 = 기존 동작 그대로). 잘못된 타입만 거부한다.
+  for (const field of BATCH_TOKEN_SAVER_FIELDS) {
+    if (args[field] !== undefined && typeof args[field] !== "boolean") {
+      return `batch의 ${field}는 true/false여야 합니다`;
+    }
   }
 
   for (let index = 0; index < steps.length; index += 1) {

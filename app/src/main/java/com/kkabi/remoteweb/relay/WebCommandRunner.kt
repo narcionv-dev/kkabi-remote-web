@@ -417,6 +417,11 @@ class WebCommandRunner(
      *   결과 검증 완료, 상태가 `COMPLETED`(또는 `autoOledOnErrors`가 켜진 `COMPLETED_WITH_ERRORS`)일 때만
      *   `DeviceControl.oled(true)`를 호출한다. `FAILED`·`PAUSED`에서는 절대 켜지 않는다(`autoOled:false`로 끔).
      * - 결과 요약은 `CommandOutcome.Batch.summary` → `POST /result` 최상위 `batch` 필드로 실린다(기존 `data` 배열 유지).
+     *
+     * PR-T2 토큰 절약 옵트인(기본 false — 옵션 미지정 시 기존 동작·결과 구조 그대로):
+     * - `screenshotOnErrorOnly: true` — [BatchScreenshotGate] 가 앞선 스텝 실패를 기록하기 전에는 `screenshot` 스텝을
+     *   촬영·인코딩 없이 `{ skipped: true, reason: "screenshotOnErrorOnly" }` 메타만 남기고 건너뛴다.
+     * - `summary: true` / `compact: true` — 각 스텝 `value` 원본 대신 [BatchPolicy.compactSummary] 요약을 `data` 에 싣는다.
      */
     private fun batch(command: RelayCommand, once: OnceCallback) {
         val request = when (val parsed = BatchPolicy.parse(command)) {
@@ -427,6 +432,8 @@ class WebCommandRunner(
             is BatchParse.Ok -> parsed.request
         }
         val budget = request.timeoutMs.coerceIn(1L, BatchPolicy.MAX_TIMEOUT_MS)
+        // PR-T2 — `screenshotOnErrorOnly: true` 면 앞선 스텝 실패 전에는 `screenshot` 스텝의 촬영·인코딩을 건너뛴다.
+        val screenshotGate = BatchScreenshotGate(request.screenshotOnErrorOnly)
         val startedAtWall = System.currentTimeMillis()
         val startedAt = SystemClock.uptimeMillis()
         val machine = BatchStateMachine(
@@ -498,7 +505,15 @@ class WebCommandRunner(
             } else if (!machine.current.terminal) {
                 machine.fail(nowWall)
             }
-            val outcome = BatchPolicy.outcome(results).copy(summary = machine.toResultMap())
+            val outcome = BatchPolicy.outcome(results).let { base ->
+                // PR-T2 — opt-in `summary`/`compact` 일 때만 스텝 `value` 원본 대신 요약을 `data` 에 싣는다.
+                val compact = if (request.wantsSummary) {
+                    BatchPolicy.compactSummary(results, base.ok, base.error)
+                } else {
+                    null
+                }
+                base.copy(summary = machine.toResultMap(), compactData = compact)
+            }
             RemoteRingLog.ring.add(
                 RingLogKind.BATCH_STATE,
                 "${command.id}: ${machine.current.wire} ok=${outcome.ok} " +
@@ -511,6 +526,7 @@ class WebCommandRunner(
             if (finished) return
             val duration = (SystemClock.uptimeMillis() - currentStartedAt).coerceAtLeast(0L)
             results.add(BatchPolicy.stepResult(step.index, step.type, ok, duration, value, error))
+            screenshotGate.onStepResult(ok)
             currentIndex = -1
             remainingRetries.remove(step.index)
             if (skipped) {
@@ -547,6 +563,7 @@ class WebCommandRunner(
                         error = BatchPolicy.timeoutError(budget),
                     ),
                 )
+                screenshotGate.onStepResult(false)
                 machine.onStepFailed()
                 currentIndex = -1
             }
@@ -600,6 +617,7 @@ class WebCommandRunner(
                         error = BatchPolicy.timeoutError(budget),
                     ),
                 )
+                screenshotGate.onStepResult(false)
                 machine.onStepFailed()
                 deliverFinished()
                 return
@@ -639,6 +657,18 @@ class WebCommandRunner(
                 val stepCmd = step.cmd
                 if (stepCmd == null) {
                     completeStep(step, false, null, "스텝 명령이 없습니다")
+                    return@shouldSkip
+                }
+                if (stepCmd == CommandName.SCREENSHOT && screenshotGate.shouldSkipScreenshotStep()) {
+                    // PR-T2 — screenshotOnErrorOnly: 아직 실패한 스텝이 없으면 실제 캡처·인코딩 없이 스킵 메타만 남긴다.
+                    recordStepResult(
+                        step,
+                        ok = true,
+                        skipped = true,
+                        value = screenshotGate.skippedValue(),
+                        error = null,
+                    )
+                    mainHandler.post { runStepRef(step.index + 1) }
                     return@shouldSkip
                 }
                 val synthetic = RelayCommand(id = command.id, cmd = stepCmd, args = step.args, at = command.at)

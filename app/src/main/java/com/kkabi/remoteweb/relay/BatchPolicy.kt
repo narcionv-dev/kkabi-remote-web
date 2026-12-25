@@ -1,5 +1,7 @@
 package com.kkabi.remoteweb.relay
 
+import com.kkabi.remoteweb.state.RingLog
+
 /**
  * `batch` 명령(v0.6.0 — 속도·KV 절약) 해석·검증과 결과 조립(순수 Kotlin).
  *
@@ -61,7 +63,16 @@ data class BatchRequest(
     val autoOled: Boolean = BatchPolicy.DEFAULT_AUTO_OLED,
     /** v0.7.1 — 실패 항목이 남은 `COMPLETED_WITH_ERRORS`에서도 자동 전환할지(기본 false). */
     val autoOledOnErrors: Boolean = false,
-)
+    /** PR-T2 (opt-in) — 앞선 스텝이 실패했을 때만 batch 안 `screenshot` 스텝을 실제로 촬영한다(기본 false). */
+    val screenshotOnErrorOnly: Boolean = false,
+    /** PR-T2 (opt-in) — batch 결과 `data` 를 짧은 요약(stepCount·passedCount·failedCount·summary·steps)으로 압축한다(기본 false). */
+    val summary: Boolean = false,
+    /** PR-T2 (opt-in) — `summary` 와 같은 결과 압축의 별칭(기본 false). */
+    val compact: Boolean = false,
+) {
+    /** PR-T2 — 결과 요약 압축을 요청했는가(`summary` 또는 `compact`). 기본(false)이면 기존 결과 배열을 그대로 쓴다. */
+    val wantsSummary: Boolean get() = summary || compact
+}
 
 object BatchPolicy {
 
@@ -129,6 +140,22 @@ object BatchPolicy {
             is Boolean -> raw
             else -> return BatchParse.Invalid("batch의 autoOledOnErrors는 true/false여야 합니다")
         }
+        // PR-T2 — 토큰 절약 옵트인 불리언 3종(미지정 = 기존 동작 그대로). 잘못된 타입만 거부한다.
+        val screenshotOnErrorOnly = when (val raw = args["screenshotOnErrorOnly"]) {
+            null -> false
+            is Boolean -> raw
+            else -> return BatchParse.Invalid("batch의 screenshotOnErrorOnly는 true/false여야 합니다")
+        }
+        val summary = when (val raw = args["summary"]) {
+            null -> false
+            is Boolean -> raw
+            else -> return BatchParse.Invalid("batch의 summary는 true/false여야 합니다")
+        }
+        val compact = when (val raw = args["compact"]) {
+            null -> false
+            is Boolean -> raw
+            else -> return BatchParse.Invalid("batch의 compact는 true/false여야 합니다")
+        }
 
         val steps = ArrayList<BatchStep>(rawSteps.size)
         for (index in rawSteps.indices) {
@@ -143,6 +170,9 @@ object BatchPolicy {
                 timeoutMs = timeoutMs,
                 autoOled = autoOled,
                 autoOledOnErrors = autoOledOnErrors,
+                screenshotOnErrorOnly = screenshotOnErrorOnly,
+                summary = summary,
+                compact = compact,
             ),
         )
     }
@@ -287,6 +317,107 @@ object BatchPolicy {
     fun timeoutError(timeoutMs: Long): String = "배치 전체 시간 초과(${timeoutMs}ms)"
 
     /**
+     * PR-T2 — `summary: true` / `compact: true`(opt-in) batch 결과 `data` 요약.
+     *
+     * 기본 결과 배열(`[{index, type, ok, durationMs, value, error}]`, `value` 는 단일 명령 `data` 원본)은
+     * 성공 스텝의 `ringLog`·base64·긴 HTML/텍스트까지 통째로 실려 크다. opt-in 시에는 스텝별 원본 `value` 를
+     * 버리고 `{ ok, stepCount, passedCount, failedCount, failedStepIndex, summary, steps[] }` 만 남긴다.
+     * - `steps[]` 항목: `{ index, op, ok, durationMs }` + 성공 스텝은 짧은 스칼라 결과면 `detail`,
+     *   skipIf 로 건너뛴 스텝은 `skipped: true`, 실패 스텝은 비밀값을 가린 짧은 `error`.
+     * - `summary`: 전부 성공이면 `"5/5 done"`, 실패가 있으면 `"4/5 done · 1 failed (step 3 click): <error>"`.
+     * - `failedStepIndex` 는 첫 실패 스텝의 0부터 시작하는 `index`(실패가 없으면 null).
+     */
+    fun compactSummary(
+        steps: List<Map<String, Any?>>,
+        ok: Boolean,
+        error: String?,
+        maxDetailChars: Int = DEFAULT_SUMMARY_DETAIL_CHARS,
+    ): Map<String, Any?> {
+        val stepCount = steps.size
+        val passedCount = steps.count { it["ok"] == true }
+        val failedCount = stepCount - passedCount
+        val firstFailure = steps.firstOrNull { it["ok"] != true }
+        val failedStepIndex = firstFailure?.let { (it["index"] as? Number)?.toInt() ?: 0 }
+        val rows = ArrayList<Map<String, Any?>>(stepCount)
+        for (item in steps) {
+            val stepOk = item["ok"] == true
+            val op = item["type"]?.toString().orEmpty().ifBlank { "step" }
+            val row = linkedMapOf<String, Any?>(
+                "index" to ((item["index"] as? Number)?.toInt() ?: rows.size),
+                "op" to op,
+                "ok" to stepOk,
+            )
+            (item["durationMs"] as? Number)?.let { row["durationMs"] = it.toLong().coerceAtLeast(0L) }
+            val value = item["value"]
+            if (stepOk) {
+                if (value is Map<*, *> && value["skipped"] == true) {
+                    row["skipped"] = true
+                } else {
+                    shortDetailOf(value, maxDetailChars)?.let { row["detail"] = it }
+                }
+            } else {
+                row["error"] = compactText(item["error"]?.toString(), MAX_SUMMARY_ERROR_CHARS) ?: "스텝 실패"
+            }
+            rows.add(row)
+        }
+        val summary = if (failedCount == 0) {
+            "$passedCount/$stepCount done"
+        } else {
+            val failureOp = firstFailure?.get("type")?.toString().orEmpty()
+            val reason = compactText(firstFailure?.get("error")?.toString(), MAX_SUMMARY_ERROR_CHARS).orEmpty()
+            val attempt = (failedStepIndex ?: 0) + 1
+            buildString {
+                append("$passedCount/$stepCount done · $failedCount failed (step $attempt")
+                if (failureOp.isNotBlank()) append(" $failureOp")
+                append(")")
+                if (reason.isNotBlank()) append(": $reason")
+            }
+        }
+        return linkedMapOf(
+            "ok" to ok,
+            "stepCount" to stepCount,
+            "passedCount" to passedCount,
+            "failedCount" to failedCount,
+            "failedStepIndex" to failedStepIndex,
+            "summary" to summary,
+            "steps" to rows,
+        )
+    }
+
+    const val DEFAULT_SUMMARY_DETAIL_CHARS = 120
+    const val MAX_SUMMARY_ERROR_CHARS = 160
+
+    /**
+     * 요약용 한 줄 텍스트 — [RingLog.sanitize] 로 비밀값(Bearer·token·password 등)을 가리고 개행을 없앤 뒤
+     * [maxChars] 로 자른다. 비밀값 마스킹을 자르기보다 먼저 해서 잘린 토큰 조각도 남기지 않는다.
+     */
+    private fun compactText(raw: String?, maxChars: Int): String? {
+        if (raw == null) return null
+        val sanitized = RingLog.sanitize(raw)
+        if (sanitized.isEmpty()) return null
+        return if (sanitized.length > maxChars) sanitized.take(maxChars - 1) + "…" else sanitized
+    }
+
+    /**
+     * 성공 스텝의 짧은 결과 단서 — 스칼라(또는 `eval` 의 `{result: 스칼라}`)가 [maxChars] 이하일 때만 남긴다.
+     * `state`·`screenshot` 같은 객체형 `value`(ringLog·base64·긴 HTML/텍스트)는 버린다.
+     */
+    private fun shortDetailOf(value: Any?, maxChars: Int): String? {
+        val scalar: Any? = when (value) {
+            is Map<*, *> -> value["result"]
+            else -> value
+        }
+        val text = when (scalar) {
+            null -> return null
+            is String -> scalar
+            is Number, is Boolean -> scalar.toString()
+            else -> return null
+        }
+        if (text.isEmpty() || text.length > maxChars) return null
+        return compactText(text, maxChars)
+    }
+
+    /**
      * v0.7.1 — 완료 검증(P0). "마지막 tap이 성공했다"가 아니라 **모든 예정 스텝의 결과가 계산됐는지**를 본다.
      * - 결과 개수가 예정 수와 같고, `index`가 0..expected-1을 빠짐·중복 없이 덮으며,
      * - 각 항목에 불리언 `ok`와 오류 문자열(실패일 때 비어 있지 않음)이 있는가.
@@ -344,5 +475,39 @@ object BatchPolicy {
         if (expectedCount != completedCount + failedCount + skippedCount) return false
         if (expectedCount <= 0) return false
         return true
+    }
+}
+
+/**
+ * PR-T2 — `batch.args.screenshotOnErrorOnly: true` 일 때 `screenshot` 스텝의 촬영 게이트(순수 Kotlin).
+ *
+ * - 기본(false): [shouldSkipScreenshotStep] 는 항상 false — 기존처럼 batch 안 `screenshot` 스텝은 항상 촬영한다.
+ * - true: 이 batch 에서 **앞선 스텝이 하나라도 실패하기 전에는** 실제 캡처·인코딩을 건너뛰고
+ *   `{ skipped: true, reason: "screenshotOnErrorOnly" }` 메타만 남긴다. 실패가 한 번 기록되면 이후
+ *   `screenshot` 스텝은 그대로 촬영한다(전체 성공 batch → 촬영 0회, 일부 실패 batch → 실패 뒤 촬영).
+ */
+class BatchScreenshotGate(screenshotOnErrorOnly: Boolean) {
+    private val enabled: Boolean = screenshotOnErrorOnly
+    private var failedSoFar: Boolean = false
+
+    /** 스텝 결과를 기록할 때마다 부른다. 실패(ok=false)면 이후 촬영을 허용한다. */
+    fun onStepResult(ok: Boolean) {
+        if (!ok) failedSoFar = true
+    }
+
+    /** true 면 이 `screenshot` 스텝은 촬영·인코딩 없이 스킵 메타만 기록한다. */
+    fun shouldSkipScreenshotStep(): Boolean = enabled && !failedSoFar
+
+    /** 촬영을 건너뛴 `screenshot` 스텝의 결과 값. */
+    fun skippedValue(): Map<String, Any?> = skippedValueOf()
+
+    companion object {
+        const val SKIP_REASON = "screenshotOnErrorOnly"
+
+        /** 촬영 대신 남기는 메타 — base64 는 없다. */
+        fun skippedValueOf(): Map<String, Any?> = linkedMapOf(
+            "skipped" to true,
+            "reason" to SKIP_REASON,
+        )
     }
 }
