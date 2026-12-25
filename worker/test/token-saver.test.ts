@@ -457,6 +457,9 @@ test("PR-T1 contentEtag — /status 는 time·ageMs·kvEstimate 를 빼고 같�
   assert.equal(first.etag, `"sha256:${first.hash}"`);
   assert.equal(first.etag, formatEtag(first.hash));
 
+  const pollMoved = await contentEtag("status", { ...base, lastPollAt: 5000, ageMs: 4000 });
+  assert.equal(pollMoved.hash, first.hash, "lastPollAt·ageMs 는 기기 폴링마다 바뀌므로 해시에서 제외");
+
   const changed = await contentEtag("status", { ...base, queueLen: 1 });
   assert.notEqual(changed.hash, first.hash, "내용이 바뀌면 다른 해시");
 
@@ -623,7 +626,11 @@ test("PR-T1 /status?compact=1 — 안내문·추정치 생략, Before/After 바�
   assert.equal(typeof compact.textSnippet, "string");
   assert.ok(compact.textSnippet.includes("health="));
   assert.equal(compact.truncated, true, "안내문 등을 생략했으므로 축소 표시");
-  assert.equal(compact.fullBytes, utf8ByteLength(fullText), "fullBytes = 원본 응답 UTF-8 바이트");
+  // full 과 compact 를 따로 호출하면 그 사이 ageMs 자릿수(한 자리→두 자리) 등으로 몇 바이트 달라질 수 있다
+  assert.ok(
+    Math.abs(compact.fullBytes - utf8ByteLength(fullText)) <= 16,
+    `fullBytes(${compact.fullBytes}) 는 원본 응답 UTF-8 바이트(${utf8ByteLength(fullText)})와 비슷해야 한다`,
+  );
   assert.deepEqual([...compact.omittedFields].sort(), ["kvEstimate", "observationNote", "service", "time"]);
   assert.equal("observationNote" in compact, false);
   assert.equal("kvEstimate" in compact, false);
@@ -669,8 +676,9 @@ test("PR-T1 /result/:id?compact=1 — 스크린샷 base64 제거로 1/10 이상 
   assert.ok(fullBytes >= base64.length, "원본은 base64 전체 포함");
   assert.ok(compactBytes * 10 <= fullBytes, `1/10 이상 절감이어야 한다 (full=${fullBytes}, compact=${compactBytes})`);
   assert.equal(compact.screenshotBytes, rawBytes, "디코드 원본 바이트 수");
+  assert.equal(compact.base64Chars, base64.length, "생략한 base64 문자 수");
   assert.deepEqual(compact.omittedFields, ["data.screenshot"]);
-  assert.equal("screenshot" in compactData, false, "스크린샷 base64 제거");
+  assert.equal(compactData.screenshot, "[omitted]", "키 구조 유지 + 짧은 placeholder");
   assert.equal(compactData.width, 1080);
   assert.equal(compactData.height, 2400);
   assert.equal(compactData.format, "jpeg");
@@ -710,8 +718,8 @@ test("PR-T1 /result/:id?compact=1 — HTML/DOM·stack 제거 + 텍스트 단서,
   assert.equal(compact.ok, false);
   assert.equal(compact.error, "boom");
   assert.deepEqual([...(compact.omittedFields ?? [])].sort(), ["data.html", "data.stack"].sort());
-  assert.equal("html" in data, false);
-  assert.equal("stack" in data, false);
+  assert.equal(data.html, "[omitted]", "HTML/DOM 키 구조 유지 + placeholder");
+  assert.equal(data.stack, "[omitted]", "stack 키 구조 유지 + placeholder");
   assert.equal(data.message, "페이지 오류");
   assert.deepEqual(data.nested, { list: [1, 2, 3], label: "보존" }, "JSON 구조 보존");
   assert.equal(Array.from(data.longText as string).length, DEFAULT_MAX_CHARS, "긴 문자열 필드는 기본 1000 에서 절단");
@@ -720,11 +728,34 @@ test("PR-T1 /result/:id?compact=1 — HTML/DOM·stack 제거 + 텍스트 단서,
   assert.ok(compact.textSnippet.includes("가격표"));
   assert.equal(compactText.includes("<h1>"), false, "HTML 태그 제거");
   assert.equal(compactText.includes("window.secret"), false, "script 내용 제거");
-  assert.equal(compactText.includes("at step1"), false, "stack 제거");
-  assert.ok(utf8ByteLength(compactText) * 5 <= utf8ByteLength(fullText), "HTML·stack·긴 문자열 절감");
+  assert.equal(compactText.includes("at step1"), false, "stack 제거");  assert.ok(utf8ByteLength(compactText) * 5 <= utf8ByteLength(fullText), "HTML·stack·긴 문자열 절감");
   console.log(
     `[PR-T1] GET /result/:id (HTML ${utf8ByteLength(html)}B + stack ${utf8ByteLength(stack)}B + longText 5000자)  full=${utf8ByteLength(fullText)}B → compact=${utf8ByteLength(compactText)}B`,
   );
+});
+
+test("PR-T1 /result/:id?compact=1 — eval 결과의 긴 HTML(data.result 등 임의 키·문자열 data)도 placeholder + 텍스트 단서로 축약", async () => {
+  const { env } = makeEnv();
+  const html = `<div>${'<p class="row">안경렌즈 견적 결과</p>'.repeat(400)}</div>`;
+  await postResult(env, { id: "evalhtml", cmd: "eval", ok: true, data: { result: html, count: 400 }, error: null });
+  const fullText = await (await call(env, { path: "/result/evalhtml" })).text();
+  const compactText = await (await call(env, { path: "/result/evalhtml?compact=1" })).text();
+  const compact = JSON.parse(compactText) as CompactResultResponse;
+  const data = compact.data as Record<string, unknown>;
+  assert.equal(data.result, "[omitted]");
+  assert.equal(data.count, 400);
+  assert.deepEqual(compact.omittedFields, ["data.result"]);
+  assert.ok(compact.textSnippet.includes("안경렌즈 견적 결과"), "HTML 텍스트 단서");
+  assert.equal(compactText.includes("<p class="), false);
+  assert.ok(utf8ByteLength(compactText) * 5 <= utf8ByteLength(fullText), "HTML 축약");
+
+  // data 자체가 HTML 문자열인 경우
+  await postResult(env, { id: "evalhtml2", cmd: "eval", ok: true, data: `<!doctype html><html><body>${html}</body></html>`, error: null });
+  const htmlString = (await (await call(env, { path: "/result/evalhtml2?compact=1" })).json()) as CompactResultResponse;
+  assert.equal(htmlString.data, "[omitted]");
+  assert.deepEqual(htmlString.omittedFields, ["data"]);
+  assert.ok(htmlString.textSnippet.includes("안경렌즈 견적 결과"));
+  assert.equal(JSON.stringify(htmlString).includes("<div>"), false);
 });
 
 test("PR-T1 /result/:id?compact=1 — base64 문자열 data·data URL·batch 스텝 스크린샷도 생략한다", async () => {
@@ -733,8 +764,9 @@ test("PR-T1 /result/:id?compact=1 — base64 문자열 data·data URL·batch 스
   await postResult(env, { id: "b64data", cmd: "screenshot", ok: true, data: b64, error: null });
   const direct = (await (await call(env, { path: "/result/b64data?compact=1" })).json()) as CompactResultResponse;
   assert.equal(direct.screenshotBytes, 3000);
+  assert.equal(direct.base64Chars, b64.length);
   assert.deepEqual(direct.omittedFields, ["data"]);
-  assert.equal(direct.data, undefined);
+  assert.equal(direct.data, "[omitted]");
   assert.equal(JSON.stringify(direct).includes(b64.slice(0, 64)), false);
 
   await postResult(env, {
@@ -761,10 +793,83 @@ test("PR-T1 /result/:id?compact=1 — base64 문자열 data·data URL·batch 스
   const batch = (await (await call(env, { path: "/result/batchshot?compact=1" })).json()) as CompactResultResponse;
   const steps = batch.data as Array<{ ok: boolean; value: Record<string, unknown> }>;
   assert.equal(batch.screenshotBytes, 3000);
+  assert.equal(batch.base64Chars, 22 + b64.length, "data URL 접두사 포함 base64 문자 수");
   assert.deepEqual(batch.omittedFields, ["data[1].value.screenshot"]);
-  assert.equal("screenshot" in steps[1].value, false);
+  assert.equal(steps[1].value.screenshot, "[omitted]");
   assert.equal(steps[0].ok, true);
   assert.equal(batch.batch?.status, "COMPLETED");
+});
+
+test("PR-T1 /result/:id?compact=1 — state 의 ringLog 제외 + ringLogCount(실측 90.1% 병목), batch 스텝 안의 ringLog/base64 도 축약", async () => {
+  const { env } = makeEnv();
+  const ringLog = Array.from({ length: 200 }, (_, i) => ({
+    at: 1_700_000_000_000 + i * 1000,
+    kind: i % 2 === 0 ? "POLL" : "RESULT_SUCCESS",
+    detail: `명령 결과 처리 상세 로그 ${i} — ${"가".repeat(40)}`,
+  }));
+  const stateData = {
+    url: "https://shop.example/item/1",
+    title: "상품 상세",
+    readyState: "complete",
+    viewport: { w: 1080, h: 2400 },
+    device: { battery: 88, mode: "idle" },
+    ringLog,
+  };
+  await postResult(env, { id: "ring1", cmd: "state", ok: true, data: stateData, error: null });
+
+  const fullText = await (await call(env, { path: "/result/ring1" })).text();
+  const compactRes = await call(env, { path: "/result/ring1?compact=1" });
+  assert.equal(compactRes.status, 200);
+  const compactText = await compactRes.text();
+  const compact = JSON.parse(compactText) as CompactResultResponse;
+  const data = compact.data as Record<string, unknown>;
+
+  assert.equal("ringLog" in data, false, "compact 에서 ringLog 통째로 제외");
+  assert.equal(compact.ringLogCount, 200, "건수 메타만 남김");
+  assert.deepEqual(compact.omittedFields, ["data.ringLog"]);
+  assert.equal(data.url, "https://shop.example/item/1");
+  assert.equal(data.title, "상품 상세");
+  assert.deepEqual(data.viewport, { w: 1080, h: 2400 });
+  assert.deepEqual(data.device, { battery: 88, mode: "idle" });
+  assert.equal(compactText.includes("명령 결과 처리 상세 로그"), false, "로그 내용 미포함");
+  assert.equal(compactText.includes("POLL"), false);
+  assert.equal(compact.truncated, true);
+  assert.equal(compact.fullBytes, utf8ByteLength(fullText));
+  const fullBytes = utf8ByteLength(fullText);
+  const compactBytes = utf8ByteLength(compactText);
+  assert.ok(fullBytes >= 10_000, "원본은 ringLog 200건 포함");
+  assert.ok(compactBytes * 5 <= fullBytes, `ringLog 200건 제외로 1/5 이하 (full=${fullBytes}, compact=${compactBytes})`);
+  console.log(`[PR-T1] GET /result/:id (state + ringLog 200건)  full=${fullBytes}B → compact=${compactBytes}B (${((compactBytes / fullBytes) * 100).toFixed(1)}%)`);
+
+  // 빈 ringLog 는 그대로 둔다(생략 문구·건수 메타 없음)
+  await postResult(env, { id: "ring0", cmd: "state", ok: true, data: { url: "https://a.example", ringLog: [] }, error: null });
+  const ring0 = (await (await call(env, { path: "/result/ring0?compact=1" })).json()) as CompactResultResponse;
+  assert.deepEqual((ring0.data as Record<string, unknown>).ringLog, []);
+  assert.equal(ring0.ringLogCount, undefined);
+
+  // batch 스텝 value 안의 ringLog·base64 도 축약된다
+  const b64 = syntheticPngBytes(3000).toString("base64");
+  await postResult(env, {
+    id: "batch-ring",
+    cmd: "batch",
+    ok: true,
+    data: [
+      { index: 0, type: "state", ok: true, durationMs: 4, value: stateData, error: null },
+      { index: 1, type: "screenshot", ok: true, durationMs: 8, value: { format: "jpeg", width: 1080, height: 2400, quality: 60, base64: b64 }, error: null },
+    ],
+    error: null,
+  });
+  const batchText = await (await call(env, { path: "/result/batch-ring?compact=1" })).text();
+  const batch = JSON.parse(batchText) as CompactResultResponse;
+  const steps = batch.data as Array<{ value: Record<string, unknown> }>;
+  assert.equal(batch.ringLogCount, 200);
+  assert.equal(batch.screenshotBytes, 3000);
+  assert.equal(batch.base64Chars, b64.length);
+  assert.deepEqual([...(batch.omittedFields ?? [])].sort(), ["data[0].value.ringLog", "data[1].value.base64"].sort());
+  assert.equal("ringLog" in steps[0].value, false);
+  assert.equal(steps[1].value.base64, "[omitted]");
+  assert.equal(batchText.includes("명령 결과 처리 상세 로그"), false);
+  assert.equal(batchText.includes(b64.slice(0, 64)), false);
 });
 
 // ---- 7. HTTP: maxChars=100 전 문자권 ----------------------------------------
@@ -877,10 +982,18 @@ test("PR-T1 ETag 결정론 — /status?compact=1 두 번 호출(시각·ageMs �
   assert.notEqual(firstBody.ageMs, secondBody.ageMs, "compact 의 ageMs 도 실제로 달라졌다");
   assert.equal("time" in firstBody, false, "compact 에는 비결정적 time 이 없다");
 
-  // 내용이 바뀌면 ETag 도 바뀐다 — /next 로 폴링 시각(lastPollAt)이 바뀜
+  // 기기 폴링(lastPollAt)이 갱신돼도 내용이 같으면 ETag 유지
   await call(env, { path: "/next" });
+  const afterPollRes = await call(env, { path: "/status?compact=1" });
+  assert.equal(afterPollRes.headers.get("etag"), firstEtag, "lastPollAt 갱신만으로는 ETag 불변");
+  await afterPollRes.arrayBuffer();
+
+  // 의미 있는 내용 변화(대기 명령 추가 → queueLen) → ETag 변화
+  await call(env, { method: "POST", path: "/cmd", body: { cmd: "state" } });
   const thirdRes = await call(env, { path: "/status?compact=1" });
+  const thirdBody = (await thirdRes.json()) as Record<string, unknown>;
   const thirdEtag = thirdRes.headers.get("etag");
+  assert.equal(thirdBody.queueLen, 1);
   assert.ok(thirdEtag?.startsWith('"sha256:'));
   assert.notEqual(thirdEtag, firstEtag, "내용 변화 → ETag 변화");
 });
@@ -1070,7 +1183,8 @@ test("PR-T1 eval 결과는 ETag 미발급·304 미응답·sinceHash 무시(compa
   const compact = (await compactRes.json()) as CompactResultResponse;
   assert.equal(compact.id, "eval1");
   assert.equal(typeof compact.textSnippet, "string");
-  assert.equal(compact.data && typeof compact.data === "object" && "html" in compact.data, false);
+  assert.equal((compact.data as Record<string, unknown>).html, "[omitted]", "HTML 은 placeholder");
+  assert.equal((compact.data as Record<string, unknown>).result, "1+1=2");
 
   // If-None-Match: * → 200 (304 금지)
   const wildcard = await call(env, { path: "/result/eval1", headers: { "if-none-match": "*" } });

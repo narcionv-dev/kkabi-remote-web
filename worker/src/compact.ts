@@ -211,6 +211,21 @@ const HTML_KEY_PATTERN =
 const STACK_KEY_PATTERN = /^(?:stack|stack_?trace|trace_?back|traceback)$/i;
 
 /**
+ * 키 이름과 무관하게 긴 HTML/DOM 마크업 문자열인가 — `eval` 결과 `data.result` 처럼
+ * 임의 키에 큰 HTML 이 들어오는 경우(`cmd: "eval"`)를 잡기 위함.
+ * (256자 미만은 건드리지 않고, 문서 수준 테그로 시작하거나 테그가 8개 이상이면 true)
+ */
+export function looksLikeHtmlMarkup(value: string): boolean {
+  if (value.length < 256) return false;
+  const head = value.trimStart().slice(0, 64).toLowerCase();
+  if (/^<(!doctype|html|head|body|div|main|section|article|table|ul|ol|form|script|style|svg|template)\b/.test(head)) {
+    return true;
+  }
+  const tags = value.match(/<[a-z][a-z0-9-]*(\s[^<>]*)?>/gi);
+  return tags !== null && tags.length >= 8;
+}
+
+/**
  * `data:image/...;base64,…` 이거나 길고 공백 없는 base64 문자열인가(스크린샷 추정).
  *
  * 일반 텍스트가 base64 처럼 보이는 오탐(`"A".repeat(5000)` → `AAAA…` → 0x00 반복)을 막기 위해
@@ -298,7 +313,7 @@ export interface CompactResultResponse {
   reportedAt?: number;
   duplicate?: true;
   batch?: RelayResult["batch"];
-  /** 필드 단위로 절단·마스킹한 data(스크린샷 base64 등은 생략). */
+  /** 필드 단위로 절단·마스킹한 data(스크린샷 base64 는 `"[omitted]"` placeholder, ringLog 는 생략). */
   data?: unknown;
   /** 응답 핵심 텍스트(≤ maxChars 코드포인트, 비밀값 마스킹). */
   textSnippet: string;
@@ -306,18 +321,30 @@ export interface CompactResultResponse {
   truncated: boolean;
   /** compact 전 원본 JSON 응답의 UTF-8 바이트 수. */
   fullBytes: number;
-  /** 생략한 필드 경로 목록(예: `data.screenshot`, `data.html`). 생략한 필드가 있을 때만 포함. */
+  /** 생략한 필드 경로 목록(예: `data.screenshot`, `data.ringLog`). 생략한 필드가 있을 때만 포함. */
   omittedFields?: string[];
   /** 생략한 스크린샷 base64 의 디코드된 원본 바이트 합. 스크린샷을 생략했을 때만 포함. */
   screenshotBytes?: number;
+  /** 생략한 스크린샷 base64 문자열의 문자 수 합(`Base64.NO_WRAP` 기준. data URL 접두사 포함). */
+  base64Chars?: number;
+  /** 생략한 `ringLog` 항목 수 합(state 결과의 로그 링버퍼 — 최대 200건). 있으면 포함. */
+  ringLogCount?: number;
 }
 
 interface CompactionState {
   omittedFields: string[];
   screenshotBytes: number;
+  base64Chars: number;
+  ringLogCount: number;
   truncated: boolean;
   textParts: string[];
 }
+
+/** 생략한 큰 필드 자리에 남기는 짧은 placeholder. */
+export const OMITTED_PLACEHOLDER = "[omitted]";
+
+/** `state` 결과의 로그 링버퍼 필드 — `data.ringLog`(항목 `{at, kind, detail}` 의 배열, 최대 200건). */
+const RING_LOG_KEY_PATTERN = /^ring_?log$/i;
 
 function compactValue(value: unknown, path: string, maxChars: number, state: CompactionState): unknown {
   if (typeof value === "string") {
@@ -333,6 +360,16 @@ function compactValue(value: unknown, path: string, maxChars: number, state: Com
     for (const [key, raw] of Object.entries(value)) {
       if (raw === undefined) continue;
       const fieldPath = path ? `${path}.${key}` : key;
+      // state 결과의 로그 링버퍼(최대 200건×160자) — compact 에서는 통째로 제외하고 건수만 남긴다.
+      if (
+        RING_LOG_KEY_PATTERN.test(key) &&
+        ((Array.isArray(raw) && raw.length > 0) || (typeof raw === "string" && raw.length > 0))
+      ) {
+        state.omittedFields.push(fieldPath);
+        state.ringLogCount += Array.isArray(raw) ? raw.length : 1;
+        state.truncated = true;
+        continue;
+      }
       if (typeof raw === "string") {
         if (SECRET_KEY_PATTERN.test(key) && raw.length > 0) {
           out[key] = MASK;
@@ -340,20 +377,25 @@ function compactValue(value: unknown, path: string, maxChars: number, state: Com
         }
         if (SCREENSHOT_KEY_PATTERN.test(key) || looksLikeBase64Image(raw)) {
           state.screenshotBytes += base64DecodedBytes(raw);
+          state.base64Chars += raw.length;
           state.omittedFields.push(fieldPath);
           state.truncated = true;
+          // 원본 키 구조는 유지 — 큰 base64 만 짧은 placeholder 로 바꾼다.
+          out[key] = OMITTED_PLACEHOLDER;
           continue;
         }
-        if (HTML_KEY_PATTERN.test(key)) {
+        if (HTML_KEY_PATTERN.test(key) || looksLikeHtmlMarkup(raw)) {
           state.omittedFields.push(fieldPath);
           state.truncated = true;
           const text = htmlToText(raw);
           if (text.length > 0) state.textParts.push(text);
+          out[key] = OMITTED_PLACEHOLDER;
           continue;
         }
         if (STACK_KEY_PATTERN.test(key)) {
           state.omittedFields.push(fieldPath);
           state.truncated = true;
+          out[key] = OMITTED_PLACEHOLDER;
           continue;
         }
         out[key] = compactValue(raw, fieldPath, maxChars, state);
@@ -368,13 +410,52 @@ function compactValue(value: unknown, path: string, maxChars: number, state: Com
 }
 
 /**
+ * 스니펫용 짧은 data 요약 — 원본 압축 `data` 를 JSON 으로 그대로 복제하지 않는다(중복 토큰 방지).
+ * - 문자열: 그대로(placeholder 는 빈 문자열)
+ * - 객체: 최상위 스칼라 필드만 `key=value` 로(중첩 객체·배열은 생략)
+ * - 배열(batch 스텝): `type✓/✗` 목록
+ */
+function summarizeDataForSnippet(data: unknown): string {
+  if (typeof data === "string") return data === OMITTED_PLACEHOLDER ? "" : data;
+  if (isPlainObject(data)) {
+    const parts: string[] = [];
+    for (const [key, value] of Object.entries(data)) {
+      if (value === null || typeof value === "number" || typeof value === "boolean") {
+        parts.push(`${key}=${value}`);
+      } else if (typeof value === "string") {
+        parts.push(`${key}=${value}`);
+      }
+    }
+    return parts.join(" ");
+  }
+  if (Array.isArray(data)) {
+    const steps = data.filter(
+      (item): item is { type: string; ok: boolean } =>
+        isPlainObject(item) && typeof item.type === "string" && typeof item.ok === "boolean",
+    );
+    if (steps.length === data.length && steps.length > 0) {
+      return `steps ${steps.length}: ${steps.map((s) => `${s.type}${s.ok ? "✓" : "✗"}`).join(" ")}`;
+    }
+    return JSON.stringify(data);
+  }
+  return String(data);
+}
+
+/**
  * `GET /result/:id?compact=1` 응답을 만든다.
  * 원본 `RelayResult` 구조(`id`·`cmd`·`ok`·`error`·`at`·타임라인·`batch`·`data`)를 유지한 채
  * 문자열만 안전 절단·마스킹하고, screenshot/HTML/DOM/stack 은 요약으로 대체한다.
  */
 export function compactResult(result: RelayResult, maxChars: number = DEFAULT_MAX_CHARS): CompactResultResponse {
   const fullBytes = utf8ByteLength(JSON.stringify(result));
-  const state: CompactionState = { omittedFields: [], screenshotBytes: 0, truncated: false, textParts: [] };
+  const state: CompactionState = {
+    omittedFields: [],
+    screenshotBytes: 0,
+    base64Chars: 0,
+    ringLogCount: 0,
+    truncated: false,
+    textParts: [],
+  };
 
   let errorText: string | null = null;
   if (result.error !== null && result.error !== undefined) {
@@ -388,9 +469,16 @@ export function compactResult(result: RelayResult, maxChars: number = DEFAULT_MA
   if (typeof result.data === "string") {
     if (looksLikeBase64Image(result.data)) {
       state.screenshotBytes += base64DecodedBytes(result.data);
+      state.base64Chars += result.data.length;
       state.omittedFields.push("data");
       state.truncated = true;
-      data = undefined;
+      data = OMITTED_PLACEHOLDER;
+    } else if (looksLikeHtmlMarkup(result.data)) {
+      state.omittedFields.push("data");
+      state.truncated = true;
+      const text = htmlToText(result.data);
+      if (text.length > 0) state.textParts.push(text);
+      data = OMITTED_PLACEHOLDER;
     } else {
       const t = truncateCodePoints(maskSecrets(result.data), maxChars);
       if (t.truncated) state.truncated = true;
@@ -407,11 +495,11 @@ export function compactResult(result: RelayResult, maxChars: number = DEFAULT_MA
     }
   }
 
-  // textSnippet — error·문자열 data·HTML 단서가 없으면 압축된 data JSON 으로 대신한다.
+  // textSnippet — error·문자열 data·HTML 단서가 없으면 압축된 data 의 짧은 요약으로 대신한다.
   const snippetParts = [...state.textParts];
   if (snippetParts.length === 0 && data !== undefined && data !== null) {
-    if (typeof data === "string") snippetParts.push(data);
-    else snippetParts.push(JSON.stringify(data));
+    const summary = summarizeDataForSnippet(data);
+    if (summary.length > 0) snippetParts.push(summary);
   }
   const snippet = truncateCodePoints(maskSecrets(snippetParts.join(" · ")), maxChars);
   if (snippet.truncated) state.truncated = true;
@@ -434,6 +522,8 @@ export function compactResult(result: RelayResult, maxChars: number = DEFAULT_MA
     fullBytes,
     ...(state.omittedFields.length > 0 ? { omittedFields: state.omittedFields } : {}),
     ...(state.screenshotBytes > 0 ? { screenshotBytes: state.screenshotBytes } : {}),
+    ...(state.base64Chars > 0 ? { base64Chars: state.base64Chars } : {}),
+    ...(state.ringLogCount > 0 ? { ringLogCount: state.ringLogCount } : {}),
   };
 }
 
@@ -490,10 +580,12 @@ export function compactStatus(status: RelayStatusResponse, maxChars: number = DE
 /**
  * `/status` 해시에서 제외하는 비결정적 필드.
  * - `time`·`ageMs`: 호출마다 달라진다.
+ * - `lastPollAt`: 기기 `/next` 폴링마다 갱신된다(내용이 그대로여도 해시가 매 폴링 달라져 304 가 안 떨어짐).
  * - `kvEstimate`: 이 아이솔레이트가 시도한 KV 호출 수·시작 시각이라 요청 자체로 변한다.
- * `health`·`alive` 는 `ageMs` 에서 파생되지만 상태의 의미 있는 변화(ONLINE→STALE→OFFLINE)이므로 남긴다.
+ * `health`·`alive` 는 `lastPollAt`/`ageMs` 에서 파생되지만 상태의 의미 있는 변화
+ * (ONLINE→STALE→OFFLINE)이므로 남긴다.
  */
-export const STATUS_ETAG_OMIT_KEYS: ReadonlySet<string> = new Set(["time", "ageMs", "kvEstimate"]);
+export const STATUS_ETAG_OMIT_KEYS: ReadonlySet<string> = new Set(["time", "ageMs", "lastPollAt", "kvEstimate"]);
 
 /** 키를 사전순 정렬한 결정적 JSON 직렬화(객체 최상위에서 `omitKeys` 만 제외, `undefined` 생략). */
 export function canonicalJson(value: unknown, omitKeys?: ReadonlySet<string>): string {

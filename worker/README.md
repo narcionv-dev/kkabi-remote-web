@@ -127,9 +127,9 @@ screenshot base64)가 매번 컨텍스트로 들어가 토큰을 낭비하는 �
 
 | 옵트인 | 동작 |
 | --- | --- |
-| `?compact=1` | `GET /status`: `service`·`time`·`observationNote`·`kvEstimate` 생략 + `{ textSnippet, truncated, fullBytes, omittedFields }` 추가. `GET /result/:id`: 문자열 필드를 필드 단위로 안전 절단·비밀값 마스킹하고 **screenshot/base64 필드는 제거**해 `screenshotBytes`(디코드 원본 바이트 합)·`omittedFields`로 대체, **HTML/DOM·stack trace 필드는 제거**하고 `htmlToText` 텍스트 단서를 `textSnippet`에 반영. 원본 `data` 구조(객체·배열)는 보존. |
+| `?compact=1` | `GET /status`: `service`·`time`·`observationNote`·`kvEstimate` 생략 + `{ textSnippet, truncated, fullBytes, omittedFields }` 추가. `GET /result/:id`: 문자열 필드를 필드 단위로 안전 절단·비밀값 마스킹. **`state` 결과 `data.ringLog`(Android `RingLog` 최대 200건×160자 — 실측 병목 1위 90.1%)는 통째로 제외**하고 `ringLogCount`(건수)만 남김. **screenshot `data.base64` 같은 base64 필드는 `"[omitted]"` placeholder**로 바꾸고 `screenshotBytes`(디코드 원본 바이트 합)·`base64Chars`(base64 문자 수) 를 메타로 남김. **HTML/DOM·stack 필드(및 `eval` 이 임의 키에 실은 긴 HTML)는 `"[omitted]"` placeholder** + `htmlToText` 단서를 `textSnippet` 에 반영. 원본 `data` 키 구조(객체·배열)는 유지. |
 | `?maxChars=800\|1200\|2000` | 코드포인트(서로게이트 페어) 단위 절단 상한. 기본 **1000**, **100~4000 클램프**(`maxChars=50`→100, `999999`→4000, 정수 아님→1000). `maxChars=100` 지원. `compact=1` 없이 단독으로는 아무 일도 하지 않습니다. |
-| `ETag` / `If-None-Match` | 응답 본문의 **결정적 정규화 JSON**(키 정렬)의 SHA-256 → `ETag: "sha256:<64hex>"`. `/status` 해시는 비결정적 필드 `time`·`ageMs`·`kvEstimate` 제외(의미 있는 `health`·`alive`·`lastPollAt` 등은 포함). `If-None-Match` 일치(`W/`·목록·`*`·접두사 허용) 시 **`304 Not Modified`(본문 0바이트)**. |
+| `ETag` / `If-None-Match` | 응답 본문의 **결정적 정규화 JSON**(키 정렬)의 SHA-256 → `ETag: "sha256:<64hex>"`. `/status` 해시는 비결정적 필드 `time`·`ageMs`·`lastPollAt`·`kvEstimate` 제외(기기 `/next` 폴링으로 `lastPollAt` 이 매번 바뀌어도 내용이 같으면 해시 불변; 의미 있는 `health`·`alive`·`mode`·`queueLen` 등은 포함). `If-None-Match` 일치(`W/`·목록·`*`·접두사 허용) 시 **`304 Not Modified`(본문 0바이트)**. |
 | `?sinceHash=<hex>` | 헤더를 못 쓰는 환경용 fallback. 현재 해시와 같으면 `200 { "ok": true, "unchanged": true, "hash": "<64hex>" }`(~102 B)만 반환. 다르면 정상 응답(`compact=1`이면 compact, ETag 헤더 포함). 64자리 hex가 아닌 값은 무시. |
 
 - **ETag 헤더가 붙는 때**: opt-in 요청(`compact=1`·`sinceHash`·`If-None-Match` 중 하나라도 있을 때). 기본 호출은 헤더까지 기존과 같게 두려고 ETag를 붙이지 않으므로,
@@ -141,8 +141,7 @@ screenshot base64)가 매번 컨텍스트로 들어가 토큰을 낭비하는 �
   마스킹은 절단보다 먼저 해서 잘린 토큰 조각도 남기지 않으며, 원본 저장 값과 기본 응답은 바뀌지 않습니다.
 - **`eval` 결과 제외**: `cmd: "eval"` 또는 `data` 배열에 `type: "eval"` 스텝이 있는 결과는 ETag 미발급·`If-None-Match` 무시(304 미응답)·
   `sinceHash` 무시(unchanged 미반환). `compact=1` 축소는 허용합니다.
-- **크기 참고(실측, 합성 fixture)**: screenshot base64 160,000 B → 257 B(**623배**), HTML 34 KB+stack 8 KB → 2.7 KB(**15.8배**),
-  `/status` 898 B → 520 B(57.9%), 304 본문 0 B, unchanged 102 B. 작은 결과는 `textSnippet`·`fullBytes` 메타데이터 때문에 원본보다 조금 클 수 있습니다(+100 B 수준).
+- **크기 참고(실측, 합성 fixture)**: screenshot raw 80,000 B/base64 106,668 chars → 106,819 B → **351 B(304배)**, `state`+`ringLog` 200건 52,562 B → **877 B(60배)**, batch 5스텝(ringLog 포함) 53,021 B → 1,282 B(41배), batch 5스텝(screenshot 포함) 107,282 B → 817 B(131배), HTML+stack 30 KB → 5.6 KB, `/status` 898 B → 520 B(57.9%), 304 본문 0 B, unchanged 102 B. `ringLog` 0건처럼 원래 작은 결과는 `textSnippet`·`fullBytes` 메타데이터 때문에 원본보다 조금 클 수 있습니다(실측 +82~+164 B).
 - **롤백**: 이 기능은 `worker/src/compact.ts` 추가 + `worker/src/index.ts`의 `withTokenSaver` 배선뿐이라 `git revert <PR-T1 merge commit>` 또는 `index.ts`에서
   `withTokenSaver` 호출을 `json(...)`로 되돌리면 즉시 사라집니다(저장 데이터·KV 구조 변경 없음).
 
@@ -273,7 +272,7 @@ npm run typecheck # tsc --noEmit (src + test)
 
 v0.8.0 업로드 테스트 포함 — **100개**(기준 87 + 신규 13): 파일명 정제·MIME 화이트리스트·base64 크기/형식, `POST /upload` 201·검증 400/413·토큰 401·저장 실패 503·TTL 60~600 클램프, `GET /file/:id` 단발 소비(두 번째 404·delete 1회·list 0회)·동시 소비 경합(하나만 200)·만료/형식/405, `upload_file`·`set_file_input` 인자 검증과 큐 저장(본문 없이 `file_id`만), `/upload → /cmd → /next → /file → /result` 왕복.
 v0.9.0 DO 1단계 테스트 추가 — **147개**(기존 123 + 신규 24, `test/do-backend.test.ts`): `node:sqlite` 어댑터로 `CommandQueueDO` 내부 op 전수(마이그레이션 v1·v2·v3, enqueue/next 왕복·FIFO·중복 id·dedupe_key·큐 상한 32·만료·lease 회수 3회→failed·upload 95초 lease·apply-result·getCommand·pause/resume·동시 claim 1건), **빈 폴링 행 쓰기 0회**, `DOCommandBackend`(결과 KV 유지·관측 isolate memory·pause/resume), factory 옵트인 게이트(기본 KV·바인딩 없음·허용 목록 밖), Worker 통합(`/cmd`→DO→`/next` 1회→`/result`→`/result/:id`→`/status`→`/health`, 중복·409·404·`/upload`·`/file/:id`)와 **KV 즉시 롤백**.
-PR-T1 토큰 절약 테스트 추가 — **177개**(기존 147 + 신규 30, `test/token-saver.test.ts`): 기본 호출 하위 호환(필드·헤더 그대로, ETag 없음), `compact=1` 축소·Before/After 바이트 실측(스크린샷 base64 160,000 B → 257 B = 1/10 이상 절감, HTML+stack 42.5 KB → 2.7 KB), `maxChars=100`(ASCII·한글·日本語·中文·emoji 서로게이트 페어 경계·긴 문자열·빈 문자열·null·클램프), `ETag` 결정론(`time`·`ageMs`·`kvEstimate` 제외)·`If-None-Match`→`304`(본문 0바이트)·`sinceHash` unchanged/changed, **eval 결과(및 eval 스텝이 든 batch) 304/캐싱 금지**, synthetic secret masking(API key·Bearer·Cookie·Authorization·Worker secret·PAT·JWT), compact/304/unchanged 의 KV 호출 추가 0.
+PR-T1 토큰 절약 테스트 추가 — **179개**(기존 147 + 신규 32, `test/token-saver.test.ts`): 기본 호출 하위 호환(필드·헤더 그대로, ETag 없음), `compact=1` 축소·Before/After 바이트 실측(screenshot base64 160,000 B → 342 B = 1/10 이상 절감, `state`+`ringLog` 200건 43 KB → 407 B, HTML+stack 30 KB → 5.6 KB), `maxChars=100`(ASCII·한글·日本語·中文·emoji 서로게이트 페어 경계·긴 문자열·빈 문자열·null·클램프), `ETag` 결정론(`time`·`ageMs`·`lastPollAt`·`kvEstimate` 제외 — `/next` 폴링 후에도 같은 ETag)·`If-None-Match`→`304`(본문 0바이트)·`sinceHash` unchanged/changed, **eval 결과(및 eval 스텝이 든 batch) 304/캐싱 금지**, synthetic secret masking(API key·Bearer·Cookie·Authorization·Worker secret·PAT·JWT), compact/304/unchanged 의 KV 호출 추가 0.
 
 테스트가 확인하는 것: 토큰 없음/오류/형식 오류 `401`, `RELAY_TOKEN` 미설정 시 전면 차단,
 명령 검증(허용 목록 22종·인자·https·`type`/`scroll`/전원 제어·`batch` 스텝/상한·`light_mode`·토렌트 마그넷 v1/v2 및 HTTPS `.torrent` URL·id·`deleteFiles`·`upload_file`),
