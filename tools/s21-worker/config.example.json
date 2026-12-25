@@ -73,6 +73,38 @@
       "timeout_seconds": 10,
       "max_redirects": 3,
       "failure_threshold": 2
+    },
+    "web_qa": {
+      "enabled": false,
+      "interval_seconds": 3600,
+      "format_mode": "default",
+      "dedupe_bucket_seconds": 3600,
+      "timeout_seconds": 10,
+      "max_redirects": 3,
+      "max_html_bytes": 2097152,
+      "max_links": 20,
+      "max_image_bytes": 1500000,
+      "check_assets": true,
+      "allow_hosts": ["narcion-spec.github.io", "narcionv-dev.github.io"],
+      "targets": [
+        {
+          "name": "sv-single-vision",
+          "url": "https://narcion-spec.github.io/option-pro/single-vision/",
+          "forbidden_patterns": ["\\$\\s*\\d"],
+          "max_image_bytes": 1500000,
+          "check_assets": true
+        },
+        {
+          "name": "sv-contact",
+          "url": "https://narcion-spec.github.io/option-pro/contact/",
+          "forbidden_patterns": ["\\$\\s*\\d"]
+        },
+        {
+          "name": "office-fx",
+          "url": "https://narcionv-dev.github.io/kkabi-office/fx/",
+          "forbidden_patterns": ["\\$\\s*\\d"]
+        }
+      ]
     }
   },
   "security": {
