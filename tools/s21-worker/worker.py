@@ -3,8 +3,9 @@
 
 - 활성 모듈을 주기(interval_seconds)에 맞춰 실행하고, 알림은 텔레그램으로 보낸다.
 - 공유 제어판 commands.json 의 허용 명령을 처리한다 (command_runner.py).
-- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff).
+- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle).
 - 선택적 안전 자동 업데이트 (기본 비활성, auto_update.py).
+- 선택적 원격 스위치 (기본 비활성, remote_config.py) — 공개 remote-config.json 의 허용 키만 반영.
 - 선택적 AI 브리지 경로: `ask_llm` / `handoff` (기본 비활성 — LLM_API_KEY·HANDOFF_ENABLED 설정 시에만).
 - 상태는 state.json 에 atomic write. `WORKER_TRIGGER_ENABLED=false` 는 건드리지 않는다
   (Shell 명령 실행·SSH 기능 없음).
@@ -36,6 +37,7 @@ import auto_update
 import ai_handoff
 import command_runner
 import llm_client
+import remote_config
 import telegram_bot
 from modules.base import Alert, ModuleError
 from modules.ddalkak_watcher import DdalkakWatcherModule
@@ -87,6 +89,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                           "poll_timeout_seconds": DEFAULT_TELEGRAM_POLL_TIMEOUT_SECONDS},
     "auto_update": {"enabled": False},
     "handoff": {"enabled": False},
+    "remote_config": {"enabled": False},
     "alerts": {
         "format_mode": "default",
         "dedupe_enabled": True,
@@ -112,6 +115,9 @@ def default_worker_state() -> Dict[str, Any]:
         "last_run": {},
         "telegram_update_offset": None,
         "auto_update": {"last_check_at": None, "last_status": None},
+        "remote_config": {"last_check_at": None, "last_status": None, "last_error": None,
+                          "overrides": {}},
+        "module_toggles": {},
         "handoff": {"sent_keys": {}, "last_post_at": None},
         # PR-T3: worker-level 알림 key dedupe 캐시(상한 있음) · 모듈별 unchanged 판별 상태
         "dedupe": {"keys": {}},
@@ -182,6 +188,11 @@ class Worker:
         else:
             self.modules = self._build_modules()
 
+        # 원격 스위치(공개 remote-config.json) — config 에 없으면 기본 비활성(네트워크 요청 0회).
+        self._base_config = config
+        self._remote_overrides: Dict[str, Any] = {}
+        self._restore_remote_overrides()
+
         # 선택 AI 브리지 경로 — 키/스위치가 없으면 둘 다 비활성 상태로 남는다.
         self.llm_client = self._build_llm_client()
         self.handoff_poster = ai_handoff.HandoffPoster(
@@ -223,6 +234,11 @@ class Worker:
             self.state["dedupe"]["keys"] = {}
         if not isinstance(self.state.get("unchanged"), dict):
             self.state["unchanged"] = {}
+        if not isinstance(self.state.get("remote_config"), dict):
+            self.state["remote_config"] = {"last_check_at": None, "last_status": None,
+                                           "last_error": None, "overrides": {}}
+        if not isinstance(self.state.get("module_toggles"), dict):
+            self.state["module_toggles"] = {}
 
     def _build_modules(self) -> Dict[str, Any]:
         common = dict(transport=self.transport, now_fn=self.now_fn, log=self.log,
@@ -734,9 +750,16 @@ class Worker:
             _ok, message = self.post_handoff(body)
             return message
 
+        def toggle(arg: str) -> str:
+            parts = (arg or "").split()
+            if len(parts) != 2 or parts[1].lower() not in ("on", "off"):
+                return "사용법: /toggle <module> on|off"
+            _ok, message = self.toggle_module(parts[0], parts[1].lower() == "on")
+            return message
+
         return {"status": status, "digest": digest, "ddalkak": ddalkak,
                 "check": check, "pause": pause, "resume": resume,
-                "ask": ask, "handoff": handoff}
+                "ask": ask, "handoff": handoff, "toggle": toggle}
 
     def telegram_enabled(self) -> bool:
         cfg = self.config.get("telegram_commands")
@@ -786,12 +809,112 @@ class Worker:
         self.save()
         return result
 
+    # ---------------------------------------------------------------- 원격 스위치 (remote-config.json)
+
+    def _persisted_module_toggles(self) -> Dict[str, bool]:
+        toggles = self.state.get("module_toggles")
+        if not isinstance(toggles, dict):
+            return {}
+        return {name: value for name, value in toggles.items()
+                if name in self.modules and isinstance(value, bool)}
+
+    def _apply_effective_config(self) -> None:
+        """로컬 config.json(_base_config) + /toggle 상태 + 검증된 원격 overrides → self.config."""
+        overrides: Dict[str, Any] = {}
+        toggles = self._persisted_module_toggles()
+        if toggles:
+            overrides = {"modules": {name: {"enabled": value} for name, value in toggles.items()}}
+        if self._remote_overrides:
+            overrides = remote_config.merge_overrides(overrides, self._remote_overrides)
+        if not overrides:
+            self.config = self._base_config
+            return
+        self.config = remote_config.apply_overrides(self._base_config, overrides)
+
+    def _restore_remote_overrides(self) -> None:
+        """재시작 뒤에도 마지막으로 검증된 원격 적용값·/toggle 상태를 이어받는다."""
+        self._remote_overrides = {}
+        try:
+            settings = remote_config.load_remote_config_settings(self._base_config)
+        except remote_config.RemoteConfigConfigError as exc:
+            self.log(f"[WARN] remote_config config: {exc}")
+            self._apply_effective_config()
+            return
+        cached = self.state.get("remote_config", {}).get("overrides") \
+            if isinstance(self.state.get("remote_config"), dict) else None
+        if settings["enabled"] and isinstance(cached, dict) and cached:
+            try:
+                self._remote_overrides = remote_config.validate_remote_payload(
+                    cached, allowed_modules=tuple(self.modules.keys()))
+            except remote_config.RemoteConfigValidationError as exc:
+                self._remote_overrides = {}
+                self.log(f"[WARN] remote_config cache ignored: {exc}")
+        self._apply_effective_config()
+
+    def maybe_refresh_remote_config(self, now: float) -> Optional[Dict[str, Any]]:
+        """remote_config.enabled=true 일 때만 공개 remote-config.json 을 확인해 허용 키만 반영한다."""
+        try:
+            settings = remote_config.load_remote_config_settings(self._base_config)
+        except remote_config.RemoteConfigConfigError as exc:
+            self.log(f"[WARN] remote_config config: {exc}")
+            return None
+        if not settings["enabled"] or not settings["url"]:
+            return None
+        rc_state = self.state.get("remote_config")
+        if not isinstance(rc_state, dict):
+            rc_state = {"last_check_at": None, "last_status": None, "last_error": None,
+                        "overrides": {}}
+            self.state["remote_config"] = rc_state
+        last = rc_state.get("last_check_at")
+        if isinstance(last, (int, float)) and now - float(last) < float(settings["check_interval_seconds"]):
+            return None
+        rc_state["last_check_at"] = now
+        allowed_modules = tuple(self.modules.keys())
+        try:
+            raw = remote_config.fetch_remote_config(
+                settings["url"], self.transport, settings["allow_hosts"],
+                timeout=float(settings["request_timeout_seconds"]),
+                max_redirects=int(settings["max_redirects"]),
+                max_bytes=int(settings["max_bytes"]), resolver=self.resolver,
+            )
+            overrides = remote_config.validate_remote_payload(
+                raw, allowed_modules=allowed_modules)
+        except remote_config.RemoteConfigError as exc:
+            message = self.redactor.redact(str(exc))
+            rc_state["last_status"] = "error"
+            rc_state["last_error"] = message
+            self.log(f"[WARN] remote_config: {message}")
+            self.save()
+            return {"status": "error", "message": message}
+        self._remote_overrides = overrides
+        self._apply_effective_config()
+        rc_state["last_status"] = "applied"
+        rc_state["last_error"] = None
+        rc_state["overrides"] = overrides
+        self.log(f"[INFO] remote_config applied: {len(overrides.get('modules', {}))} module(s)")
+        self.save()
+        return {"status": "applied", "overrides": overrides}
+
+    def toggle_module(self, name: str, enabled: bool) -> Tuple[bool, str]:
+        """텔레그램 /toggle 용 — 허용된 모듈의 enabled 만 상태에 기록해 즉시 반영한다."""
+        if name not in self.modules:
+            available = ", ".join(self.modules.keys())
+            return False, f"알 수 없는 모듈: {name} (사용 가능: {available})"
+        toggles = self.state.get("module_toggles")
+        if not isinstance(toggles, dict):
+            toggles = {}
+            self.state["module_toggles"] = toggles
+        toggles[name] = bool(enabled)
+        self._apply_effective_config()
+        self.save()
+        return True, f"{name}: {'켜짐' if enabled else '꺼짐'}"
+
     # ---------------------------------------------------------------- 1회 실행
 
     def run_once(self, *, poll_telegram: bool = True, now: Optional[float] = None) -> Dict[str, Any]:
         now_ts = self.now() if now is None else float(now)
         summary: Dict[str, Any] = {"modules": {}, "commands": [], "paused": False,
-                                   "auto_update": None}
+                                   "auto_update": None, "remote_config": None}
         self.state["control"] = self.state.get("control", {"paused": False, "paused_until": None})
 
         if self.commands_enabled:
@@ -800,6 +923,13 @@ class Worker:
                 summary["commands"] = [r.status for r in results]
             except Exception as exc:
                 self.log(f"[ERROR] commands: {type(exc).__name__}: {exc}")
+
+        try:
+            rc_result = self.maybe_refresh_remote_config(now_ts)
+            if rc_result is not None:
+                summary["remote_config"] = rc_result.get("status")
+        except Exception as exc:
+            self.log(f"[ERROR] remote_config: {type(exc).__name__}: {exc}")
 
         paused = self._is_paused(now_ts)
         summary["paused"] = paused
@@ -871,6 +1001,12 @@ class Worker:
         except auto_update.UpdateConfigError:
             upd_text = "설정 오류"
         lines.append(f"자동 업데이트: {upd_text}")
+        try:
+            rc = remote_config.load_remote_config_settings(self._base_config)
+            rc_text = "활성" if rc["enabled"] and rc["url"] else "비활성"
+        except remote_config.RemoteConfigConfigError:
+            rc_text = "설정 오류"
+        lines.append(f"원격 설정: {rc_text}")
         lines.append(f"AI 브리지(LLM): {'활성' if self.llm_enabled() else '비활성'}")
         lines.append(f"AI 핸드오프([S21일꾼]): {'활성' if self.handoff_enabled() else '비활성'}")
         return "\n".join(lines)

@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-25",
+  "notes": "s21-worker 원격 스위치 예시. 허용된 키만 적용되며, 그 밖의 키가 하나라도 있으면 문서 전체가 거부됩니다. .env·토큰·security.allow_hosts·auto_update.*·commands·telegram_commands·handoff 는 바꿀 수 없습니다.",
+  "modules": {
+    "ddalkak_watcher": {
+      "enabled": true,
+      "interval_seconds": 1800
+    },
+    "site_health": {
+      "enabled": true,
+      "interval_seconds": 300
+    }
+  },
+  "alerts": {
+    "format_mode": "default",
+    "dedupe_enabled": true,
+    "unchanged_suppression": true
+  }
+}

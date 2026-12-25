@@ -2,7 +2,8 @@
 """telegram_bot.py — 선택적 텔레그램 2-way 명령 핸들러 (long polling).
 
 `TELEGRAM_CHAT_ID` 로 설정된 단 하나의 채팅에서 온 명령만 처리한다.
-허용 명령: /status, /digest, /ddalkak, /check <url>, /pause, /resume, /ask <질문>, /handoff <메시지>
+허용 명령: /status, /digest, /ddalkak, /check <url>, /pause, /resume, /ask <질문>, /handoff <메시지>,
+/toggle <module> on|off
 - 다른 chat_id 에서 온 업데이트는 조용히 무시한다 (핸들러 호출 없음).
 - 봇 토큰이 포함된 URL 은 로그에 남기지 않는다 (예외는 타입만).
 - getUpdates offset 을 상태에 저장해 같은 업데이트를 다시 처리하지 않는다.
@@ -21,8 +22,8 @@ TELEGRAM_MAX_CHARS = 4096
 MAX_POLL_TIMEOUT_SECONDS = 50
 
 ALLOWED_BOT_COMMANDS = ("status", "digest", "ddalkak", "check", "pause", "resume",
-                        "ask", "handoff")
-ARG_BOT_COMMANDS = ("check", "pause", "ask", "handoff")
+                        "ask", "handoff", "toggle")
+ARG_BOT_COMMANDS = ("check", "pause", "ask", "handoff", "toggle")
 
 
 def clamp_poll_timeout(value: Any, *, default: float = 0.0) -> int:
@@ -141,7 +142,7 @@ class TelegramCommandBot:
     def _help_text(self) -> str:
         return (
             "허용 명령: /status · /digest · /ddalkak · /check <url> · /pause · /resume · "
-            "/ask <질문> · /handoff <메시지>"
+            "/ask <질문> · /handoff <메시지> · /toggle <module> on|off"
         )
 
     def dispatch(self, message: Dict[str, Any], dispatchers: Dict[str, Callable[..., str]]) -> Tuple[bool, str]:
