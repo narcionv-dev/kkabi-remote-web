@@ -1122,6 +1122,23 @@ class WebQaRegexSafetyTests(WebQaBase):
                 cfg = wq.load_module_config(self._cfg_pattern(pattern))
                 self.assertEqual(cfg["targets"][0]["forbidden_patterns"], [pattern])
 
+    def test_alternation_branch_unbounded_inside_group_patterns_rejected(self):
+        # `|` 뒤 분기에서 unbounded 를 0 으로 덮어쓰던 우회(branch_max 미보존) 회귀 테스트
+        for pattern in ["(?:.*|a).*x", "(?:.*|a)(?:.*|b)x", "(?:.*|a)(?:.*|b)(?:.*|c)x",
+                        "(?:a|.*).*x"]:
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(ModuleConfigError):
+                    self.module.check(self._cfg_pattern(pattern), {})
+        self.assertEqual(self.world.requests, [])
+
+    def test_root_level_alternation_and_safe_patterns_still_allowed(self):
+        # 루트 frame 에는 `)` 가 없어 branch_max 가 관여하지 않으므로 안전한 분기는 그대로 허용된다.
+        for pattern in ["a.*|b.*|c.*", "\\$\\s*\\d", "\\d+\\.\\d+", "\\bUSD\\b", "\\d+\\s*원",
+                        "\\d{2,3}", "(?:\\d+\\.\\d+)|(?:\\d+\\.\\d+)", "(?:KRW|JPY)"]:
+            with self.subTest(pattern=pattern):
+                cfg = wq.load_module_config(self._cfg_pattern(pattern))
+                self.assertEqual(cfg["targets"][0]["forbidden_patterns"], [pattern])
+
     def test_500kb_visible_text_processed_quickly(self):
         html = page_html("<p>" + ("a" * 480_000) + " $ 100" + ("b" * 10_000) + "</p>")
         world = make_world(html)

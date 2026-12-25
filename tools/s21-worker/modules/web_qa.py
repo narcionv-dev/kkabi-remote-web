@@ -225,13 +225,14 @@ def _pattern_risk_reason(pattern: str) -> Optional[str]:
     `MAX_PATTERN_UNBOUNDED_QUANTIFIERS` 개를 초과하면 거부한다(`.*.*.*.*.*x`, `.*a.*a.*a.*x` 우회 차단).
     내부에 변폭 quantifier 가 있는 그룹(`(?:.*)`, `(?=.*)`)은 부모 frame 에서 변폭 atom 처럼 취급해
     인접(`.*(?:.*)x`, `(?:a+)(?:a+)x`, `.*(?=.*)x`)을 거부하고, 가변 유한 반복(`a{0,100}`)도 변폭으로 센다.
+    `|` 분기 안의 변폭 quantifier 는 `branch_max` 로 보존해 괄호 닫힘 시 그룹 전체의 변폭 여부를 판정한다(`(?:.*|a).*x` 거부).
     `\\$\\s*\\d` 같은 일반 패턴은 그대로 통과한다.
     """
     n = len(pattern)
     i = 0
     depth = 0
     frames: List[Dict[str, Any]] = [
-        {"quantifiers": 0, "alternation": 0, "unbounded": 0, "open_prev": None}]
+        {"quantifiers": 0, "alternation": 0, "unbounded": 0, "branch_max": 0, "open_prev": None}]
     quantifiers = 0
     alternations = 0
     prev_kind = "start"  # start | atom | quant | group
@@ -285,7 +286,7 @@ def _pattern_risk_reason(pattern: str) -> Optional[str]:
             if depth > MAX_PATTERN_GROUP_DEPTH:
                 return "group nesting is too deep"
             frames.append({"quantifiers": 0, "alternation": 0, "unbounded": 0,
-                           "open_prev": last_unbounded_sig})
+                           "branch_max": 0, "open_prev": last_unbounded_sig})
             last_unbounded_sig = None
             atom_after_unbounded = False
             i += 1
@@ -324,9 +325,12 @@ def _pattern_risk_reason(pattern: str) -> Optional[str]:
             if len(frames) > 1:
                 frame = frames.pop()
                 depth -= 1
+                # `|` 로 여러 분기를 지나면 마지막 분기의 unbounded 는 0 일 수 있으므로
+                # 분기별 최대치(branch_max)와 합쳐 그룹 전체의 변폭 여부를 판정한다.
+                effective = max(frame["unbounded"], frame.get("branch_max", 0))
                 frames[-1]["quantifiers"] += frame["quantifiers"]
                 frames[-1]["alternation"] += frame["alternation"]
-                frames[-1]["unbounded"] += frame["unbounded"]
+                frames[-1]["unbounded"] += effective
                 if frames[-1]["unbounded"] > MAX_PATTERN_UNBOUNDED_QUANTIFIERS:
                     return "too many unbounded quantifiers"
                 prev_kind = "group"
@@ -334,7 +338,7 @@ def _pattern_risk_reason(pattern: str) -> Optional[str]:
                 prev_group_alternation = frame["alternation"] > 0
                 prev_atom_sig = "group"
                 open_prev = frame["open_prev"]
-                if frame["unbounded"] > 0:
+                if effective > 0:
                     # 내부에 변폭 quantifier 가 있는 그룹은 부모 frame 입장에서 변폭 atom(그룹 요약)이다.
                     # 직전 변폭 atom 과 인접하면(`(?:.*)(?:.*)x`, `.*(?=.*)x`) 거부하고 이후 판정에도 참여한다.
                     if open_prev is not None and _unbounded_atoms_may_overlap(open_prev, "group"):
@@ -354,7 +358,9 @@ def _pattern_risk_reason(pattern: str) -> Optional[str]:
         if ch == "|":
             alternations += 1
             frames[-1]["alternation"] += 1
-            frames[-1]["unbounded"] = 0  # | 분기는 서로 배타적 — 분기별로 센다
+            # | 분기는 서로 배타적 — 분기별로 세되, 그룹 전체 판정을 위해 최대치를 보존한다.
+            frames[-1]["branch_max"] = max(frames[-1].get("branch_max", 0), frames[-1]["unbounded"])
+            frames[-1]["unbounded"] = 0
             if alternations > MAX_PATTERN_ALTERNATIONS:
                 return "too many alternations"
             prev_kind = "start"
