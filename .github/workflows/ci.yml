@@ -1,10 +1,32 @@
-# CI — 앱(Android) 단위 테스트·린트·APK 빌드 + Worker 타입 검사·테스트
+# CI — 앱(Android) 단위 테스트·린트·APK 빌드 + Worker 타입 검사·테스트 + S21 Worker Python unittest
 #
 # 정책(AI/TASKS.md 운영 규칙 1): PR 단계에서는 APK를 사람에게 전달하지 않는다.
 # 여기서 만드는 APK는 Actions 아티팩트로만 남고, 최종 APK는 `main` 병합 후 한 사람이 전달한다.
 #
 # 고정 서명: Secrets(KEYSTORE_BASE64 · KEYSTORE_PASSWORD · KEY_ALIAS · KEY_PASSWORD)가
 # 있으면 release APK를 그 키로 서명하고, 없으면 debug 서명 APK만 만든다(빌드는 항상 성공).
+#
+# 경로 필터(PR 속도 최적화):
+#   `main` 브랜치 보호의 필수 상태 검사 2개(`Android — 테스트 · 린트 · APK`, `Worker — typecheck · test`)를
+#   유지하기 위해 `on.pull_request.paths` 는 쓰지 않는다(해당 잡이 아예 실행되지 않아 PR이 Pending으로 막힘).
+#   세 잡 모두 매 이벤트에서 실행되고, 각 잡의 첫 스텝이 `git diff` 로 변경 경로를 판별해
+#   관련 파일이 없으면 나머지 스텝을 건너뛰고 요약에 사유를 남긴 뒤 success 로 끝난다.
+#   - pull_request: base...head(3점 diff, merge-base 기준)의 변경 파일로 판별. 판별 실패 시 안전하게 전체 실행.
+#   - push(main) · workflow_dispatch · merge_group: 항상 전체 실행.
+#
+# 속도 최적화:
+#   - Gradle 캐시는 `gradle/actions/setup-gradle@v4` 한 곳으로 단일화(설정 자바의 중복 `cache: gradle` 제거).
+#   - `testDebugUnitTest` · `lintDebug` · `assembleDebug` 를 `./gradlew` 한 번으로 실행(`--continue` 미사용: 빠른 실패 우선).
+#     실패 시 실패한 태스크만 `::error::` 주석과 Step Summary 에 요약하고 원래 Gradle exit code 를 보존한다.
+#   - 고정 서명 Secret 4개가 모두 있으면 assembleRelease 후 Release APK 를 검증한다(생성 여부 · 0바이트 아님 ·
+#     Debug/Release versionName 일치 · apksigner verify --print-certs 성공 · SHA-256 생성 · SHA-256 파일 생성 확인).
+#     Secret 이 없으면 Release 검증 없이 debug APK 만으로 성공한다.
+#   - 위험 권한 검사는 금지 권한 배열(FORBIDDEN_PERMISSIONS)과 `aapt2 dump permissions` 의 실제 uses-permission 선언만 대조한다.
+#   - Android 경로 패턴에는 아직 저장소에 없지만 향후 추가될 수 있는 `buildSrc/` · `build-logic/` 도 포함한다.
+#
+# S21 Worker: `tools/s21-worker` 의 표준 라이브러리 기반 Python unittest 를 별도 잡(`s21-worker`)으로 실행한다.
+#   pip 등 외부 패키지는 설치하지 않으며 ubuntu-latest 기본 python3 를 사용한다.
+#   이 잡은 기존 필수 체크 2개의 이름에 영향을 주지 않는 별도 잡이다.
 name: CI
 
 on:
@@ -12,6 +34,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
@@ -29,36 +53,188 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # 경로 필터의 3점 diff(merge-base)에 전체 이력이 필요하다. 이 저장소는 이력이 짧아(수십 커밋) 비용이 작다.
+          fetch-depth: 0
+
+      - name: 변경 경로 확인 (경로 필터)
+        id: changes
+        working-directory: ${{ github.workspace }}
+        env:
+          FILTER_LABEL: Android
+          # Android 잡이 실제로 검증하는 경로만.
+          # - app/ gradle/ (gradle/libs.versions.toml 은 gradle/ prefix 가 이미 잡는다 — 중복 패턴 없음)
+          # - build.gradle / settings.gradle (Groovy DSL) · build.gradle.kts / settings.gradle.kts
+          # - buildSrc/ · build-logic/ 은 현재 저장소에는 없지만, 향후 Gradle build logic 이 추가된 PR 에서
+          #   Android CI 가 누락되지 않도록 미리 패턴에 넣어 둔다(디렉터리를 만드는 것은 아니다).
+          # - contracts/ 는 CommandContractTest 가 읽는 공유 계약 파일이다.
+          RELEVANT_PATTERNS: |
+            app/
+            gradle/
+            build.gradle.kts
+            build.gradle
+            settings.gradle.kts
+            settings.gradle
+            gradle.properties
+            gradlew
+            gradlew.bat
+            contracts/
+            buildSrc/
+            build-logic/
+            .github/workflows/ci.yml
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          OUT="${GITHUB_OUTPUT:-/dev/stdout}"
+          SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          LABEL="${FILTER_LABEL:-CI}"
+
+          # 기본은 안전한 쪽(전체 실행)이다. PR의 3점 diff 가 성공하고 관련 경로가 하나도 없을 때만 run=false.
+          run="true"
+          reason="${EVENT_NAME:-unknown} 이벤트 — 경로 필터 없이 전체 실행"
+          matched_files=""
+          changed_count="0"
+
+          pr_detect() {
+            local base="${PR_BASE_SHA:-}"
+            local head="${PR_HEAD_SHA:-}"
+            local sha missing=0 changed file pat
+
+            if [ -z "$base" ] || [ -z "$head" ]; then
+              run="true"
+              reason="PR base/head SHA 없음 — 안전 폴백(전체 실행)"
+              return 0
+            fi
+
+            # base·head 커밋이 로컬에 없으면 받아 온다(fetch-depth: 0 이라 보통 이미 있다). 끝내 없으면 전체 실행.
+            for sha in "$base" "$head"; do
+              if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+                GIT_TERMINAL_PROMPT=0 git fetch --no-tags --quiet origin "$sha" >/dev/null 2>&1 || true
+                if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+                  missing=1
+                fi
+              fi
+            done
+            if [ "$missing" -ne 0 ]; then
+              run="true"
+              reason="base/head 커밋 확보 실패(git cat-file) — 안전 폴백(전체 실행)"
+              return 0
+            fi
+
+            # 3점 diff(base...head): base 브랜치가 전진해도 PR 자체의 merge-base 기준 변경만 판정한다(2점 diff 금지).
+            if ! changed="$(git diff --name-only "${base}...${head}" 2>/dev/null)"; then
+              run="true"
+              reason="git diff 실패 — 안전 폴백(전체 실행)"
+              return 0
+            fi
+
+            run="false"
+            reason="관련 경로 변경 없음 — 이 잡을 건너뜁니다"
+            changed_count="0"
+            while IFS= read -r file; do
+              [ -n "$file" ] || continue
+              changed_count=$((changed_count + 1))
+              while IFS= read -r pat; do
+                [ -n "$pat" ] || continue
+                case "$file" in
+                  "$pat"*)
+                    run="true"
+                    reason="관련 경로 변경 감지 — 실행"
+                    matched_files="${matched_files}${file}"$'\n'
+                    break
+                    ;;
+                esac
+              done <<< "${RELEVANT_PATTERNS:-}"
+            done <<< "$changed"
+            return 0
+          }
+
+          if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+            if ! pr_detect; then
+              run="true"
+              reason="경로 판별 중 예상하지 못한 오류 — 안전 폴백(전체 실행)"
+            fi
+          fi
+
+          {
+            echo "run=${run}"
+            echo "reason=${reason}"
+          } >> "$OUT"
+          echo "경로 필터(${LABEL}): run=${run} — ${reason}"
+
+          {
+            echo "### ${LABEL} 경로 필터"
+            echo "- 판정: \`run=${run}\` — ${reason}"
+            if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+              echo "- 변경 파일 ${changed_count}개 · 관련 파일 $(printf '%s' "$matched_files" | grep -c . || true)개"
+              if [ -n "$matched_files" ]; then
+                echo '```'
+                printf '%s' "$matched_files"
+                echo '```'
+              fi
+            fi
+          } >> "$SUMMARY"
 
       - name: JDK 17 (Temurin)
+        if: steps.changes.outputs.run == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
 
       - name: Android SDK (compileSdk 35 · build-tools 35.0.0)
+        if: steps.changes.outputs.run == 'true'
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
       - name: Gradle 8.9 설정 · 캐시
+        if: steps.changes.outputs.run == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: 단위 테스트 (testDebugUnitTest)
-        run: ./gradlew --stacktrace testDebugUnitTest
-
-      - name: 린트 (lintDebug — 0 errors 확인)
-        run: ./gradlew --stacktrace lintDebug
-
-      - name: Debug APK 빌드 (assembleDebug)
-        run: ./gradlew --stacktrace assembleDebug
+      # Gradle 초기화(설정 단계)를 한 번만 거치도록 세 태스크를 한 번에 실행한다.
+      # --continue 는 쓰지 않는다(빠른 실패 우선). 실패한 태스크만 ::error:: 주석과 Step Summary 에 요약하고,
+      # 태스크를 하나도 추출하지 못하더라도 원래 Gradle exit code 를 그대로 보존한다.
+      - name: Gradle 검증 · APK 빌드 (testDebugUnitTest · lintDebug · assembleDebug)
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          set +e
+          set +o pipefail
+          ./gradlew --stacktrace --console=plain testDebugUnitTest lintDebug assembleDebug 2>&1 | tee gradle-build.log
+          status=${PIPESTATUS[0]}
+          set -e
+          set -o pipefail
+          if [ "$status" -eq 0 ]; then
+            exit 0
+          fi
+          FAILED_TASKS=$(grep -E '^> Task .* FAILED$' gradle-build.log | sed -E 's/^> Task (.*) FAILED$/\1/' | sort -u || true)
+          echo "::error::Gradle 실패 (exit code ${status})"
+          grep -E '^> Task .* FAILED$|^Execution failed for task' gradle-build.log | sort -u | sed 's/^/::error::/' || true
+          {
+            echo "### Gradle 실패"
+            echo ""
+            if [ -n "$FAILED_TASKS" ]; then
+              echo "다음 Gradle 태스크에서 실패가 감지되었습니다."
+              echo ""
+              while IFS= read -r task; do
+                if [ -n "$task" ]; then
+                  echo "- \`${task}\`"
+                fi
+              done <<< "$FAILED_TASKS"
+            else
+              echo "실패한 태스크를 \`gradle-build.log\` 에서 추출하지 못했습니다(종료 코드 ${status}). 실행 로그를 확인하세요."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          exit "$status"
 
       # 고정 서명 키는 base64로 들어오므로 파일로 풀어 KEYSTORE_PATH 로 넘긴다.
-      # 시크릿이 비어 있으면 아무 것도 하지 않는다(debug 서명 폴백).
+      # 시크릿이 비어 있으면 아무 것도 하지 않는다(debug 서명 폴백). keystore 파일은 워크스페이스 안에만 두고 Artifact 로 올리지 않는다.
       - name: 고정 서명 키 준비 (선택)
+        if: steps.changes.outputs.run == 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
@@ -73,6 +249,8 @@ jobs:
           echo "고정 서명 키를 keystore/release.jks 로 풀었습니다." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Release APK 빌드 (고정 서명이 있을 때만)
+        id: release
+        if: steps.changes.outputs.run == 'true'
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -81,12 +259,15 @@ jobs:
           set -euo pipefail
           if [ -z "${KEYSTORE_PATH:-}" ] || [ -z "${KEYSTORE_PASSWORD:-}" ] \
              || [ -z "${KEY_ALIAS:-}" ] || [ -z "${KEY_PASSWORD:-}" ]; then
+            echo "enabled=false" >> "${GITHUB_OUTPUT:-/dev/stdout}"
             echo "고정 서명 미설정 — release 빌드는 건너뜁니다(debug APK만 배포)." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          echo "enabled=true" >> "${GITHUB_OUTPUT:-/dev/stdout}"
           ./gradlew --stacktrace assembleRelease
 
       - name: APK 이름 정리 (kkabi-remote-web-v{versionName})
+        if: steps.changes.outputs.run == 'true'
         id: apk
         run: |
           set -euo pipefail
@@ -102,12 +283,90 @@ jobs:
           echo "debug apk: $DEBUG_APK (v$VERSION)"
           if [ -f app/build/outputs/apk/release/app-release.apk ]; then
             cp app/build/outputs/apk/release/app-release.apk "kkabi-remote-web-v${VERSION}-release.apk"
-            sha256sum "kkabi-remote-web-v${VERSION}-release.apk" | tee "kkabi-remote-web-v${VERSION}-release.apk.sha256"
             echo "release apk: app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_STEP_SUMMARY"
           fi
           ls -lh kkabi-remote-web-v* || true
 
+      # 고정 서명이 활성화된 경우에만 Release APK 를 추가 검증한다(Secret 이 없으면 debug APK 만으로 성공).
+      # 1) Release APK 생성 여부 · 2) 0바이트 아님 · 3) Debug/Release versionName 일치 ·
+      # 4) apksigner verify --print-certs 성공 · 5) SHA-256 생성 · 6) SHA-256 파일 생성 여부.
+      # 하나라도 어긋나면 Release APK 가 있어야 하는 상황이므로 CI 를 실패시킨다.
+      - name: Release APK 검증 (고정 서명 활성화 시)
+        if: steps.changes.outputs.run == 'true'
+        env:
+          VERSION: ${{ steps.apk.outputs.version }}
+          RELEASE_SIGNING: ${{ steps.release.outputs.enabled }}
+        run: |
+          set -euo pipefail
+          SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          if [ "${RELEASE_SIGNING:-}" != "true" ]; then
+            echo "고정 서명 비활성화 — Release APK 검증을 건너뜁니다(debug APK만 생성)." >> "$SUMMARY"
+            exit 0
+          fi
+          REL="kkabi-remote-web-v${VERSION}-release.apk"
+
+          # 1) 실제 생성 여부 확인 — 있어야 하는데 없으면 성공 처리하지 않는다.
+          if [ ! -f "$REL" ]; then
+            echo "::error::고정 서명이 활성화되었는데 Release APK 가 생성되지 않았습니다: ${REL}"
+            echo "### Release APK 검증 실패" >> "$SUMMARY"
+            echo "- Release APK 없음: \`${REL}\`" >> "$SUMMARY"
+            exit 1
+          fi
+          # 2) 0바이트가 아닌지 확인
+          if [ ! -s "$REL" ]; then
+            echo "::error::Release APK 파일 크기가 0입니다: ${REL}"
+            exit 1
+          fi
+
+          # 3) Debug APK 와 Release APK 의 versionName 일치(APK metadata 기준)
+          DEBUG_VERSION_NAME=$(python3 - <<'PY'
+          import json
+          with open("app/build/outputs/apk/debug/output-metadata.json", encoding="utf-8") as f:
+              print(json.load(f)["elements"][0]["versionName"])
+          PY
+          )
+          RELEASE_VERSION_NAME=$(python3 - <<'PY'
+          import json
+          with open("app/build/outputs/apk/release/output-metadata.json", encoding="utf-8") as f:
+              print(json.load(f)["elements"][0]["versionName"])
+          PY
+          )
+          if [ "$DEBUG_VERSION_NAME" != "$RELEASE_VERSION_NAME" ]; then
+            echo "::error::Debug/Release APK versionName 불일치: debug=${DEBUG_VERSION_NAME} release=${RELEASE_VERSION_NAME}"
+            exit 1
+          fi
+          if [ "$RELEASE_VERSION_NAME" != "$VERSION" ]; then
+            echo "::error::Release APK versionName 이 파일명 버전과 다릅니다: metadata=${RELEASE_VERSION_NAME} 파일명=${VERSION}"
+            exit 1
+          fi
+
+          # 4) apksigner verify --print-certs 성공 여부
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+          if ! "$APKSIGNER" verify --print-certs "$REL" > release-apksigner.txt 2>&1; then
+            cat release-apksigner.txt
+            echo "::error::apksigner verify 실패 — Release APK 서명 검증을 통과하지 못했습니다."
+            exit 1
+          fi
+          grep -E "Signer #1 certificate (DN|SHA-256)" release-apksigner.txt || true
+
+          # 5) SHA-256 생성 + 6) SHA-256 파일 생성 여부 확인
+          sha256sum "$REL" > "${REL}.sha256"
+          if [ ! -s "${REL}.sha256" ]; then
+            echo "::error::Release APK SHA-256 파일이 생성되지 않았습니다: ${REL}.sha256"
+            exit 1
+          fi
+          sha256sum -c "${REL}.sha256"
+
+          {
+            echo "### Release APK 검증"
+            echo "- Release APK: \`${REL}\` ($(stat -c%s "$REL") bytes)"
+            echo "- versionName: \`${RELEASE_VERSION_NAME}\` (Debug 와 일치)"
+            echo "- apksigner verify --print-certs: 성공"
+            echo "- SHA-256: \`$(cut -d' ' -f1 "${REL}.sha256")\` · \`${REL}.sha256\` 생성 확인"
+          } >> "$SUMMARY"
+
       - name: 서명 확인 (누가 서명했는지)
+        if: steps.changes.outputs.run == 'true'
         run: |
           set -euo pipefail
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
@@ -116,21 +375,48 @@ jobs:
             "$APKSIGNER" verify --print-certs "$f" | grep -E "Signer #1 certificate (DN|SHA-256)" || true
           done | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # 위험 권한 검사: `aapt2 dump permissions` 결과의 실제 uses-permission 선언만 검사한다(APK 전체 문자열 grep 아님).
+      # 금지 권한은 아래 배열에 한 줄 추가하면 된다. 패키지 이름·앱 내부 문자열·자체 선언 권한은 오탐하지 않는다.
       - name: 권한·서비스 타입 확인 (위험 권한 0건 점검)
+        if: steps.changes.outputs.run == 'true'
         run: |
           set -euo pipefail
+          SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n1)
-          APK=$(ls kkabi-remote-web-v*-debug.apk | head -n1)
+          APK=$(find . -maxdepth 1 -name 'kkabi-remote-web-v*-debug.apk' | sort | head -n1)
           "$AAPT2" dump permissions "$APK" | tee aapt-permissions.txt
-          echo "--- foregroundServiceType ---" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          echo "--- foregroundServiceType ---" | tee -a "$SUMMARY"
           "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" \
-            | grep -i "foregroundServiceType" | tee -a "$GITHUB_STEP_SUMMARY" || true
-          if grep -Ei "accessibility|SYSTEM_ALERT_WINDOW|READ_SMS" aapt-permissions.txt; then
-            echo "::error::위험 권한이 포함되었습니다."
+            | grep -i "foregroundServiceType" | tee -a "$SUMMARY" || true
+
+          # 금지 권한 정책 목록(배열) — 추가는 이 배열에 항목 하나만 더하면 된다.
+          FORBIDDEN_PERMISSIONS=(
+            "android.permission.BIND_ACCESSIBILITY_SERVICE"
+            "android.permission.SYSTEM_ALERT_WINDOW"
+            "android.permission.READ_SMS"
+          )
+
+          # `uses-permission` · `uses-permission-sdk-23` 등 실제 Android 권한 선언 줄에서 선언된 권한 이름만 추출한다.
+          DECLARED_PERMISSIONS=$(grep -E "^uses-permission(-sdk-[0-9]+)?: name='[^']+'" aapt-permissions.txt \
+            | sed -E "s/^[^:]+: name='([^']+)'.*$/\1/" | sort -u || true)
+
+          FOUND=0
+          for perm in "${FORBIDDEN_PERMISSIONS[@]}"; do
+            if printf '%s\n' "$DECLARED_PERMISSIONS" | grep -Fxq "$perm"; then
+              echo "::error::위험 권한이 포함되었습니다."
+              echo "  - $perm"
+              FOUND=1
+            fi
+          done
+          if [ "$FOUND" -ne 0 ]; then
             exit 1
           fi
+          DECLARED_COUNT=$(printf '%s\n' "$DECLARED_PERMISSIONS" | grep -c . || true)
+          echo "위험 권한 검사: 실제 uses-permission 선언 ${DECLARED_COUNT}개 · 금지 권한 0건" | tee -a "$SUMMARY"
 
       - name: 아티팩트 업로드 (debug)
+        if: steps.changes.outputs.run == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: kkabi-remote-web-v${{ steps.apk.outputs.version }}-debug
@@ -139,13 +425,14 @@ jobs:
           retention-days: 14
 
       - name: 아티팩트 업로드 (release, 고정 서명 시)
+        if: steps.changes.outputs.run == 'true' && steps.release.outputs.enabled == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: kkabi-remote-web-v${{ steps.apk.outputs.version }}-release
           path: |
             kkabi-remote-web-v*-release.apk
             kkabi-remote-web-v*-release.apk.sha256
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 14
 
   worker:
@@ -158,8 +445,117 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 변경 경로 확인 (경로 필터)
+        id: changes
+        # 잡 기본값(working-directory: worker)을 덮어써 저장소 루트에서 git 을 실행한다.
+        working-directory: ${{ github.workspace }}
+        env:
+          FILTER_LABEL: Worker
+          # Worker 잡이 실제로 검증하는 경로만. `contracts/` 는 worker.test.ts 가 읽는 공유 계약 파일이다.
+          RELEVANT_PATTERNS: |
+            worker/
+            contracts/
+            .github/workflows/ci.yml
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          OUT="${GITHUB_OUTPUT:-/dev/stdout}"
+          SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          LABEL="${FILTER_LABEL:-CI}"
+
+          # 기본은 안전한 쪽(전체 실행)이다. PR의 3점 diff 가 성공하고 관련 경로가 하나도 없을 때만 run=false.
+          run="true"
+          reason="${EVENT_NAME:-unknown} 이벤트 — 경로 필터 없이 전체 실행"
+          matched_files=""
+          changed_count="0"
+
+          pr_detect() {
+            local base="${PR_BASE_SHA:-}"
+            local head="${PR_HEAD_SHA:-}"
+            local sha missing=0 changed file pat
+
+            if [ -z "$base" ] || [ -z "$head" ]; then
+              run="true"
+              reason="PR base/head SHA 없음 — 안전 폴백(전체 실행)"
+              return 0
+            fi
+
+            # base·head 커밋이 로컬에 없으면 받아 온다(fetch-depth: 0 이라 보통 이미 있다). 끝내 없으면 전체 실행.
+            for sha in "$base" "$head"; do
+              if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+                GIT_TERMINAL_PROMPT=0 git fetch --no-tags --quiet origin "$sha" >/dev/null 2>&1 || true
+                if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+                  missing=1
+                fi
+              fi
+            done
+            if [ "$missing" -ne 0 ]; then
+              run="true"
+              reason="base/head 커밋 확보 실패(git cat-file) — 안전 폴백(전체 실행)"
+              return 0
+            fi
+
+            # 3점 diff(base...head): base 브랜치가 전진해도 PR 자체의 merge-base 기준 변경만 판정한다(2점 diff 금지).
+            if ! changed="$(git diff --name-only "${base}...${head}" 2>/dev/null)"; then
+              run="true"
+              reason="git diff 실패 — 안전 폴백(전체 실행)"
+              return 0
+            fi
+
+            run="false"
+            reason="관련 경로 변경 없음 — 이 잡을 건너뜁니다"
+            changed_count="0"
+            while IFS= read -r file; do
+              [ -n "$file" ] || continue
+              changed_count=$((changed_count + 1))
+              while IFS= read -r pat; do
+                [ -n "$pat" ] || continue
+                case "$file" in
+                  "$pat"*)
+                    run="true"
+                    reason="관련 경로 변경 감지 — 실행"
+                    matched_files="${matched_files}${file}"$'\n'
+                    break
+                    ;;
+                esac
+              done <<< "${RELEVANT_PATTERNS:-}"
+            done <<< "$changed"
+            return 0
+          }
+
+          if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+            if ! pr_detect; then
+              run="true"
+              reason="경로 판별 중 예상하지 못한 오류 — 안전 폴백(전체 실행)"
+            fi
+          fi
+
+          {
+            echo "run=${run}"
+            echo "reason=${reason}"
+          } >> "$OUT"
+          echo "경로 필터(${LABEL}): run=${run} — ${reason}"
+
+          {
+            echo "### ${LABEL} 경로 필터"
+            echo "- 판정: \`run=${run}\` — ${reason}"
+            if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+              echo "- 변경 파일 ${changed_count}개 · 관련 파일 $(printf '%s' "$matched_files" | grep -c . || true)개"
+              if [ -n "$matched_files" ]; then
+                echo '```'
+                printf '%s' "$matched_files"
+                echo '```'
+              fi
+            fi
+          } >> "$SUMMARY"
 
       - name: Node 22
+        if: steps.changes.outputs.run == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -167,12 +563,15 @@ jobs:
           cache-dependency-path: worker/package-lock.json
 
       - name: 의존성 설치 (npm ci)
+        if: steps.changes.outputs.run == 'true'
         run: npm ci
 
       - name: 타입 검사 (npm run typecheck)
+        if: steps.changes.outputs.run == 'true'
         run: npm run typecheck
 
       - name: 테스트 (npm test — node --test)
+        if: steps.changes.outputs.run == 'true'
         run: |
           set +e
           set +o pipefail
@@ -183,5 +582,136 @@ jobs:
           if [ "$status" -ne 0 ]; then
             echo "::error::Worker 테스트 실패 — worker-test.log 의 'not ok' 항목을 확인하세요."
             grep -n "^not ok" worker-test.log || true
+          fi
+          exit "$status"
+
+  # tools/s21-worker 의 오프라인 Python unittest(표준 라이브러리만 사용). 외부 패키지(pip)는 설치하지 않는다.
+  # 기존 필수 체크 2개의 이름과 무관한 별도 잡이며, 관련 경로가 없으면 테스트를 건너뛰고 success 로 끝난다.
+  s21-worker:
+    name: S21 Worker — unittest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 변경 경로 확인 (경로 필터)
+        id: changes
+        working-directory: ${{ github.workspace }}
+        env:
+          FILTER_LABEL: S21 Worker
+          # tools/s21-worker 테스트가 읽는 경로만. 워크플로우 파일 자체도 포함(CI 규칙 변경 검증).
+          RELEVANT_PATTERNS: |
+            tools/s21-worker/
+            .github/workflows/ci.yml
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          OUT="${GITHUB_OUTPUT:-/dev/stdout}"
+          SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          LABEL="${FILTER_LABEL:-CI}"
+
+          # 기본은 안전한 쪽(전체 실행)이다. PR의 3점 diff 가 성공하고 관련 경로가 하나도 없을 때만 run=false.
+          run="true"
+          reason="${EVENT_NAME:-unknown} 이벤트 — 경로 필터 없이 전체 실행"
+          matched_files=""
+          changed_count="0"
+
+          pr_detect() {
+            local base="${PR_BASE_SHA:-}"
+            local head="${PR_HEAD_SHA:-}"
+            local sha missing=0 changed file pat
+
+            if [ -z "$base" ] || [ -z "$head" ]; then
+              run="true"
+              reason="PR base/head SHA 없음 — 안전 폴백(전체 실행)"
+              return 0
+            fi
+
+            # base·head 커밋이 로컬에 없으면 받아 온다(fetch-depth: 0 이라 보통 이미 있다). 끝내 없으면 전체 실행.
+            for sha in "$base" "$head"; do
+              if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+                GIT_TERMINAL_PROMPT=0 git fetch --no-tags --quiet origin "$sha" >/dev/null 2>&1 || true
+                if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+                  missing=1
+                fi
+              fi
+            done
+            if [ "$missing" -ne 0 ]; then
+              run="true"
+              reason="base/head 커밋 확보 실패(git cat-file) — 안전 폴백(전체 실행)"
+              return 0
+            fi
+
+            # 3점 diff(base...head): base 브랜치가 전진해도 PR 자체의 merge-base 기준 변경만 판정한다(2점 diff 금지).
+            if ! changed="$(git diff --name-only "${base}...${head}" 2>/dev/null)"; then
+              run="true"
+              reason="git diff 실패 — 안전 폴백(전체 실행)"
+              return 0
+            fi
+
+            run="false"
+            reason="관련 경로 변경 없음 — 이 잡을 건너뜁니다"
+            changed_count="0"
+            while IFS= read -r file; do
+              [ -n "$file" ] || continue
+              changed_count=$((changed_count + 1))
+              while IFS= read -r pat; do
+                [ -n "$pat" ] || continue
+                case "$file" in
+                  "$pat"*)
+                    run="true"
+                    reason="관련 경로 변경 감지 — 실행"
+                    matched_files="${matched_files}${file}"$'\n'
+                    break
+                    ;;
+                esac
+              done <<< "${RELEVANT_PATTERNS:-}"
+            done <<< "$changed"
+            return 0
+          }
+
+          if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+            if ! pr_detect; then
+              run="true"
+              reason="경로 판별 중 예상하지 못한 오류 — 안전 폴백(전체 실행)"
+            fi
+          fi
+
+          {
+            echo "run=${run}"
+            echo "reason=${reason}"
+          } >> "$OUT"
+          echo "경로 필터(${LABEL}): run=${run} — ${reason}"
+
+          {
+            echo "### ${LABEL} 경로 필터"
+            echo "- 판정: \`run=${run}\` — ${reason}"
+            if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+              echo "- 변경 파일 ${changed_count}개 · 관련 파일 $(printf '%s' "$matched_files" | grep -c . || true)개"
+              if [ -n "$matched_files" ]; then
+                echo '```'
+                printf '%s' "$matched_files"
+                echo '```'
+              fi
+            fi
+          } >> "$SUMMARY"
+
+      - name: S21 Worker unittest (python3 -m unittest discover -s tools/s21-worker -v)
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          set +e
+          set +o pipefail
+          python3 -m unittest discover -s tools/s21-worker -v 2>&1 | tee s21-worker-test.log
+          status=${PIPESTATUS[0]}
+          set -e
+          set -o pipefail
+          if [ "$status" -ne 0 ]; then
+            echo "::error::S21 Worker unittest 실패 — s21-worker-test.log 를 확인하세요."
+            grep -nE '^(FAIL|ERROR):' s21-worker-test.log || true
           fi
           exit "$status"
