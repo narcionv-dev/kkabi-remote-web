@@ -68,6 +68,7 @@ python3 worker.py                   # 상시 실행
 | `ai_handoff.py` | 선택 `[S21일꾼]` 핸드오프 포스터 — Notion 댓글 / GitHub 이슈·PR 댓글 (기본 비활성). `worker.py` 의 `post_handoff` 경로(텔레그램 `/handoff`, commands.json `handoff`)로만 호출 |
 | `storage.py` | `.env` 파싱, 원자적 JSON 상태 저장(`tmp` → `fsync` → `os.replace`) |
 | `setkey.py` | 텔레그램 `/setkey` 용 `.env` 원자적 갱신(임시 파일 `O_EXCL`·`0o600` → `os.replace`, `LLM_PROVIDER`·`LLM_MODEL`·`LLM_API_KEY` 만 수정, 나머지 줄 원문 보존) |
+| `modules/mini_coder.py` | 미니 코더 모드 — 텔레그램 `/task <repo_alias> <지시문>` (기본 비활성·opt-in). LLM JSON 계획의 정확 문자열 치환만 적용 → 하드코딩 테스트 게이트 → 새 브랜치 → Draft PR 만. 차단 경로·상한·일일 카운트·비밀값 마스킹 |
 | `config.example.json` / `.env.example` / `manifest.example.json` / `commands.example.json` / `remote-config.example.json` | 예시 설정 |
 | `test_*.py` | 오프라인 `unittest` 모음 |
 
@@ -177,6 +178,7 @@ python3 worker.py                   # 상시 실행
 | `/handoff <메시지>` | (선택 핸드오프) `HANDOFF_ENABLED=true` + 대상·토큰이 있을 때만 게시. 없으면 비활성 안내 |
 | `/toggle <module> on|off` | 허용된 모듈의 `enabled` 즉시 켜기/끄기 (`state.json → module_toggles`, 재시작에도 유지) |
 | `/setkey <provider> <api_key> [model]` · `/setkey off` | (허용된 `TELEGRAM_CHAT_ID` 전용) LLM 키를 `.env` 에 원자적 저장(0o600)하고 재시작 없이 즉시 반영 · 원본 메시지 자동 삭제 |
+| `/task <repo_alias> <지시문>` · `/task status` | (미니 코더 — 기본 비활성) 허용 저장소의 작은 수정 1건 → 테스트 통과 시 새 브랜치 + Draft PR 만 (§11) |
 
 - ⚠️ `/setkey` 의 키는 텔레그램 대화방에 **평문으로 전송**되므로 원본 메시지 삭제 실패·기기/계정 노출에 주의하고, 노출이 의심되면 발급처에서 키를 바로 폐기·재발급하세요.
 
@@ -354,8 +356,9 @@ ISSUE→RECOVERED→재발 cycle 키·부분 상태 유실·worker dedupe, `<scr
 SSRF/리다이렉트 차단, 안정 dedupe_key·재시도·복구, compact 2줄, worker 통합)을 포함합니다.
 원격 스위치(허용 키 화이트리스트·금지 키 문서 전체 거부·HTTPS/allow_hosts/SSRF 가드·상태 저장·재시작 이어받기·
 /toggle 허용 목록·`--status` 원격 설정 줄·`web_qa` 공존)을 포함합니다.
-현재 테스트 수: 기존 193 + PR-T3 41 + 웹 QA 44 + 웹 QA 리뷰 반영 25 + 웹 QA 차단결함 회귀 4 + 웹 QA 2차 리뷰 반영 4 + 웹 QA 3차 리뷰 반영 2 + 웹 QA 최종 리뷰 반영 2 + 원격 스위치 25 + `/setkey` 19 = **359**.
+현재 테스트 수: 기존 193 + PR-T3 41 + 웹 QA 44 + 웹 QA 리뷰 반영 25 + 웹 QA 차단결함 회귀 4 + 웹 QA 2차 리뷰 반영 4 + 웹 QA 3차 리뷰 반영 2 + 웹 QA 최종 리뷰 반영 2 + 원격 스위치 25 + `/setkey` 19 + 미니 코더 36 = **395**.
 `/setkey`(기본 모델·커스텀 모델·`openai-compatible` 기존 모델 유지·`off` 해제·2줄 사용법·주입 거부·미지원 provider·비인가 chat_id·`deleteMessage` 실패 시에도 저장/비노출·쓰기 실패 비노출·0o600 원자 저장·CRLF/주석 보존·즉시 반영)을 포함합니다.
+미니 코더(비활성 기본·LLM_API_KEY 미설정 안내·미등록 alias 거부·정상 흐름 Draft PR/브랜치 prefix/main 보호·테스트 실패 시 커밋/푸시/PR 0회·원복·차단 경로 7종 포함 29개 경로·prefix 경계·max_files/max_patch_bytes/max_tasks_per_day 초과·날짜별 리셋·search 불일치/다중 일치·심링크·LLM 셸 명령 필드 거부·Draft 강제·본문 1,500 B·비밀값 비노출·worker/telegram `/task` 연결)을 포함합니다.
 
 ---
 
@@ -386,3 +389,36 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
   원격 문서에서 키를 빼면 로컬 `config.json` 값으로 돌아갑니다.
 - 우선순위: 원격 문서 > `/toggle` 상태 > 로컬 `config.json` (`state.interval_overrides` 는 기존처럼 최우선)
 - `--status` 의 `원격 설정:` 줄이 활성/비활성 상태를 보여 줍니다. 예시: `remote-config.example.json`
+
+---
+
+## 11. 미니 코더 모드 — `modules/mini_coder.py` (기본 비활성 · Draft PR 전용)
+
+까비·까바 토큰을 아끼거나 한도가 끝났을 때, S21 이 밤새 **작은 수정 → 검증 테스트 → Draft PR** 만 안전하게 수행하는 opt-in 기능입니다.
+기본값 `mini_coder.enabled = false` · `LLM_API_KEY` 없으면 안내만 반환(예외·네트워크 호출 0).
+
+- **명령**: `/task <repo_alias> <지시문>` · `/task status` — 인자 없으면 2줄 사용법.
+- **LLM 계약**: 기존 `LLMClient` 로 `{"summary": "…", "edits": [{"path", "search", "replace"}]}` JSON 만. 허용 외 필드(예: `commands`)는 거부하고 **LLM 응답의 셸 명령은 절대 실행하지 않음**. 오직 `search` 가 파일에서 정확히 1회 일치할 때만 `replace` 로 치환(0회/다중 일치 거부). `edits ≤ max_files`, `search+replace ≤ max_patch_bytes`.
+- **차단 경로(하드코딩 — 설정으로 우회 불가)**: `.env`, `.env.*`, `.git/`, `.github/workflows/`, `AndroidManifest.xml`, `signing/`, `*.keystore`, `*.jks`, `*.pem`, `*.key`, `security.py`, `setkey.py`, `secrets`, 절대 경로, `..`, 심링크. `allowed_path_prefixes` 가 비어 있지 않으면 그 prefix 안만 허용.
+- **브랜치/PR**: `main`/`master` 직접 커밋·푸시 금지. 항상 `branch_prefix + slug + timestamp` 새 브랜치 → **항상 Draft PR(`draft: true`)만**. PR 본문 ≤ 1,500 B, 모든 응답·본문·로그는 `SecretRedactor` 마스킹.
+- **검증 게이트**: 하드코딩 프로파일 `python_unittest` / `py_compile` 만 `shell=False`(argv, `git`·`python3` 외 실행 금지)로 실행. 실패 시 커밋·푸시·PR 0회, 수정 원복, 2줄 실패 요약.
+- **일일 상한**: `state.json → mini_coder.daily_count` 에 날짜별 기록(KST 기준 날짜가 바뀌면 리셋), `max_tasks_per_day` 초과 시 거부.
+- **테스트**: `Runner` / `GitHubClient` / LLM 을 전부 목으로 바꿔 외부 네트워크·실제 푸시 없이 검증.
+
+```json
+"mini_coder": {
+  "enabled": false,
+  "allowed_repos": {
+    "kkabi-remote-web": {"repo": "narcionv-dev/kkabi-remote-web", "test_profile": "python_unittest"}
+  },
+  "allowed_path_prefixes": ["tools/s21-worker"],
+  "max_files": 3,
+  "max_patch_bytes": 16384,
+  "max_tasks_per_day": 5,
+  "open_draft_pr": true,
+  "branch_prefix": "bot/s21-task-",
+  "timeout_seconds": 120
+}
+```
+
+`allowed_repos` 항목은 `repo`·`test_profile`(하드코딩된 2종만) 외에 선택 `base_branch`(기본 `main`)·`work_dir`(기본 `base_dir/mini_coder_work/<alias>`)을 받습니다. `work_dir` 가 없으면 `https://github.com/<repo>.git` 을 `git clone` 합니다(공개 저장소 또는 이미 인증된 git 설정 기준 — 비공개 저장소는 미리 clone 해 둔 `work_dir` 를 지정). `open_draft_pr: false` 면 브랜치 푸시까지만 하고 PR 은 생략합니다(비-Draft PR 은 만들지 않음).

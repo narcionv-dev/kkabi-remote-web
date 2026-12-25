@@ -164,6 +164,17 @@
     "max_redirects": 3,
     "max_bytes": 32768
   },
+  "mini_coder": {
+    "enabled": false,
+    "allowed_repos": {},
+    "allowed_path_prefixes": [],
+    "max_files": 3,
+    "max_patch_bytes": 16384,
+    "max_tasks_per_day": 5,
+    "open_draft_pr": true,
+    "branch_prefix": "bot/s21-task-",
+    "timeout_seconds": 120
+  },
   "handoff": {
     "enabled": false,
     "notion_page_id": "",

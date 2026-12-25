@@ -3,7 +3,7 @@
 
 - 활성 모듈을 주기(interval_seconds)에 맞춰 실행하고, 알림은 텔레그램으로 보낸다.
 - 공유 제어판 commands.json 의 허용 명령을 처리한다 (command_runner.py).
-- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey).
+- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /task).
 - 선택적 안전 자동 업데이트 (기본 비활성, auto_update.py).
 - 선택적 원격 스위치 (기본 비활성, remote_config.py) — 공개 remote-config.json 의 허용 키만 반영.
 - 선택적 AI 브리지 경로: `ask_llm` / `handoff` (기본 비활성 — LLM_API_KEY·HANDOFF_ENABLED 설정 시에만).
@@ -46,6 +46,7 @@ from modules.formatting import (
     alerts_hash, mask_secrets, prune_cache, stable_state_hash, truncate_utf16,
 )
 from modules.github_watcher import GitHubWatcherModule
+from modules.mini_coder import MiniCoder
 from modules.notion_watcher import NotionWatcherModule
 from modules.site_health import SiteHealthModule, check_single_url
 from modules.web_qa import WebQaModule
@@ -91,6 +92,18 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_update": {"enabled": False},
     "handoff": {"enabled": False},
     "remote_config": {"enabled": False},
+    # 미니 코더 모드 — 기본 비활성(opt-in). 텔레그램 /task 로만 동작.
+    "mini_coder": {
+        "enabled": False,
+        "allowed_repos": {},
+        "allowed_path_prefixes": [],
+        "max_files": 3,
+        "max_patch_bytes": 16384,
+        "max_tasks_per_day": 5,
+        "open_draft_pr": True,
+        "branch_prefix": "bot/s21-task-",
+        "timeout_seconds": 120,
+    },
     "alerts": {
         "format_mode": "default",
         "dedupe_enabled": True,
@@ -123,6 +136,7 @@ def default_worker_state() -> Dict[str, Any]:
         # PR-T3: worker-level 알림 key dedupe 캐시(상한 있음) · 모듈별 unchanged 판별 상태
         "dedupe": {"keys": {}},
         "unchanged": {},
+        "mini_coder": {"daily_count": {"date": None, "count": 0}, "last_task": None},
     }
 
 
@@ -213,6 +227,12 @@ class Worker:
             self._build_command_handlers(), allowed_modules=tuple(self.modules.keys()),
             now_fn=self.now_fn, log=self.log,
         )
+        # 미니 코더 모드 — 기본 비활성. 상태는 state.json → mini_coder.daily_count.
+        self.mini_coder = MiniCoder(
+            self.env, self.config, base_dir=self.base_dir,
+            state=self.state["mini_coder"], llm_client=self.llm_client,
+            transport=self.transport, now_fn=self.now_fn, log=self.log, save_fn=self.save,
+        )
 
     # ------------------------------------------------------------------ 상태
 
@@ -243,6 +263,12 @@ class Worker:
                                            "last_error": None, "overrides": {}}
         if not isinstance(self.state.get("module_toggles"), dict):
             self.state["module_toggles"] = {}
+        mc_state = self.state.get("mini_coder")
+        if not isinstance(mc_state, dict):
+            mc_state = {"daily_count": {"date": None, "count": 0}, "last_task": None}
+            self.state["mini_coder"] = mc_state
+        if not isinstance(mc_state.get("daily_count"), dict):
+            mc_state["daily_count"] = {"date": None, "count": 0}
 
     def _build_modules(self) -> Dict[str, Any]:
         common = dict(transport=self.transport, now_fn=self.now_fn, log=self.log,
@@ -367,6 +393,11 @@ class Worker:
             inside = f"{detail} · {deletion}" if detail else deletion
             reply = f"{reply} ({inside})"
         return self.redactor.redact(reply)
+
+    def handle_task(self, arg: str) -> str:
+        """텔레그램 /task — 미니 코더 모드 (기본 비활성 · 가드 fail-closed)."""
+        self.mini_coder.llm_client = self.llm_client
+        return self.mini_coder.handle_command(arg)
 
     def now(self) -> float:
         return float(self.now_fn())
@@ -827,10 +858,13 @@ class Worker:
         def setkey_cmd(arg: str, message: Dict[str, Any]) -> str:
             return self.handle_setkey_message(arg, message)
 
+        def task(arg: str) -> str:
+            return self.handle_task(arg)
+
         return {"status": status, "digest": digest, "ddalkak": ddalkak,
                 "check": check, "pause": pause, "resume": resume,
                 "ask": ask, "handoff": handoff, "toggle": toggle,
-                "setkey": setkey_cmd}
+                "setkey": setkey_cmd, "task": task}
 
     def telegram_enabled(self) -> bool:
         cfg = self.config.get("telegram_commands")
@@ -1080,6 +1114,7 @@ class Worker:
         lines.append(f"원격 설정: {rc_text}")
         lines.append(f"AI 브리지(LLM): {'활성' if self.llm_enabled() else '비활성'}")
         lines.append(f"AI 핸드오프([S21일꾼]): {'활성' if self.handoff_enabled() else '비활성'}")
+        lines.append(f"미니 코더: {'활성' if self.mini_coder.is_enabled() else '비활성'}")
         return "\n".join(lines)
 
 
