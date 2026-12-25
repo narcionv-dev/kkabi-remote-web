@@ -17,10 +17,18 @@ from security import UrllibTransport, make_safe_logger
 
 try:
     from .base import Alert, BaseModule, ModuleConfigError, ModuleError, ModuleMetadata
+    from .formatting import (
+        FORMAT_MODE_COMPACT, make_redactor, mask_secrets, normalize_format_mode,
+        truncate_codepoints, two_line_alert,
+    )
 except ImportError:  # pragma: no cover
     from modules.base import Alert, BaseModule, ModuleConfigError, ModuleError, ModuleMetadata
+    from modules.formatting import (
+        FORMAT_MODE_COMPACT, make_redactor, mask_secrets, normalize_format_mode,
+        truncate_codepoints, two_line_alert,
+    )
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 NOTION_API_BASE = "https://api.notion.com"
 NOTION_API_VERSION = "2022-06-28"
 PAGE_ID_PATTERN = re.compile(
@@ -38,6 +46,8 @@ DEFAULTS: Dict[str, Any] = {
     "max_comments": 30,
     "request_timeout_seconds": 15,
     "max_alert_chars": 300,
+    # PR-T3 (opt-in): "default" = 기존 포맷 그대로, "compact"/"digest_2line" = 2줄 고정 포맷
+    "format_mode": "default",
 }
 
 
@@ -75,6 +85,10 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not isinstance(raw_ids, list):
         raise ModuleConfigError("config value page_ids must be a list")
     cfg["page_ids"] = [normalize_page_id(item) for item in raw_ids]
+    try:
+        cfg["format_mode"] = normalize_format_mode(cfg.get("format_mode"))
+    except ValueError as exc:
+        raise ModuleConfigError(f"config value format_mode: {exc}") from None
     return cfg
 
 
@@ -200,6 +214,8 @@ class NotionWatcherModule(BaseModule):
             raise ModuleConfigError("page_ids is empty")
 
         safe_log = make_safe_logger(self.log, self.env)
+        alert_redactor = make_redactor(self.env)
+        compact = cfg.get("format_mode") == FORMAT_MODE_COMPACT
         client = NotionClient(token, transport=self.transport,
                               timeout=float(cfg["request_timeout_seconds"]), log=safe_log)
         now_ts = self.now()
@@ -240,16 +256,24 @@ class NotionWatcherModule(BaseModule):
                     pages[page_id] = ps
                 else:
                     ps["title"] = title
+                    page_url = f"https://www.notion.so/{page_id.replace('-', '')}"
                     if cfg["watch_page_edits"] and last_edited and last_edited != prev_edited:
-                        alerts.append(Alert(
-                            key=f"notion:{page_id}:edit:{last_edited}",
-                            text="\n".join([
+                        if compact:
+                            edit_text = mask_secrets(two_line_alert(
+                                "📝 PAGE EDIT", title, "", page_url,
+                                {"last_edited": last_edited},
+                            ), redactor=alert_redactor)
+                        else:
+                            edit_text = "\n".join([
                                 "📝 Notion 페이지 수정됨",
                                 f"[{title}]",
                                 f"수정 시각: {last_edited}",
                                 f"확인: {stamp}",
-                                f"https://www.notion.so/{page_id.replace('-', '')}",
-                            ]),
+                                page_url,
+                            ])
+                        alerts.append(Alert(
+                            key=f"notion:{page_id}:edit:{last_edited}",
+                            text=edit_text,
                             module="notion_watcher",
                             meta={"type": "page_edit", "page_id": page_id,
                                   "last_edited_time": last_edited},
@@ -270,18 +294,29 @@ class NotionWatcherModule(BaseModule):
                                     continue
                                 author = extract_comment_author(comment)
                                 text = extract_comment_text(comment)
-                                excerpt = text[: int(cfg["max_alert_chars"])]
-                                if len(text) > len(excerpt):
-                                    excerpt += "…"
-                                alerts.append(Alert(
-                                    key=f"notion:{page_id}:comment:{cid}",
-                                    text="\n".join(filter(None, [
+                                if compact:
+                                    compact_chars = min(int(cfg["max_alert_chars"]), 80)
+                                    excerpt = truncate_codepoints(text, compact_chars)
+                                    comment_text = mask_secrets(two_line_alert(
+                                        "💬 COMMENT", title,
+                                        f"{author or '알 수 없음'}: {excerpt or '(내용 없음)'}",
+                                        page_url,
+                                        {"comment": cid},
+                                    ), redactor=alert_redactor)
+                                else:
+                                    excerpt = text[: int(cfg["max_alert_chars"])]
+                                    if len(text) > len(excerpt):
+                                        excerpt += "…"
+                                    comment_text = "\n".join(filter(None, [
                                         "💬 Notion 새 댓글",
                                         f"[{title}]",
                                         f"작성자: {author or '알 수 없음'}",
                                         excerpt or "(내용 없음)",
-                                        f"https://www.notion.so/{page_id.replace('-', '')}",
-                                    ])),
+                                        page_url,
+                                    ]))
+                                alerts.append(Alert(
+                                    key=f"notion:{page_id}:comment:{cid}",
+                                    text=comment_text,
                                     module="notion_watcher",
                                     meta={"type": "comment", "page_id": page_id, "comment_id": cid},
                                 ))

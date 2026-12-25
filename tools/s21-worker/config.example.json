@@ -5,6 +5,7 @@
     "github_watcher": {
       "enabled": true,
       "interval_seconds": 120,
+      "format_mode": "default",
       "repos": [
         "narcionv-dev/kkabi-remote-web",
         "narcionv-dev/kkabi-office",
@@ -27,6 +28,7 @@
     "ddalkak_watcher": {
       "enabled": true,
       "interval_seconds": 1800,
+      "format_mode": "default",
       "url": "https://ddalkak.work/events.json",
       "allow_hosts": ["ddalkak.work"],
       "exclude_expired": true,
@@ -48,6 +50,7 @@
     "notion_watcher": {
       "enabled": false,
       "interval_seconds": 300,
+      "format_mode": "default",
       "page_ids": [],
       "watch_page_edits": true,
       "watch_comments": true,
@@ -58,6 +61,8 @@
     "site_health": {
       "enabled": true,
       "interval_seconds": 300,
+      "format_mode": "default",
+      "dedupe_bucket_seconds": 3600,
       "targets": [
         {"name": "option-pro", "url": "https://narcion-spec.github.io/option-pro/"},
         {"name": "kkabi-office", "url": "https://narcionv-dev.github.io/kkabi-office/"},
@@ -84,6 +89,17 @@
   "telegram_commands": {
     "enabled": true,
     "poll_timeout_seconds": 25
+  },
+  "alerts": {
+    "format_mode": "default",
+    "dedupe_enabled": true,
+    "dedupe_ttl_seconds": 86400,
+    "dedupe_max_keys": 2000,
+    "unchanged_suppression": true,
+    "ai_summary": {
+      "enabled": false,
+      "max_chars": 500
+    }
   },
   "auto_update": {
     "enabled": false,

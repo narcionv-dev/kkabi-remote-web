@@ -24,10 +24,18 @@ from storage import now_utc_iso
 
 try:  # 패키지로 import 될 때와 최상위 모듈로 import 될 때 모두 지원
     from .base import Alert, BaseModule, ModuleConfigError, ModuleMetadata
+    from .formatting import (
+        FORMAT_MODE_COMPACT, make_redactor, mask_secrets, normalize_format_mode,
+        two_line_alert,
+    )
 except ImportError:  # pragma: no cover
     from modules.base import Alert, BaseModule, ModuleConfigError, ModuleMetadata
+    from modules.formatting import (
+        FORMAT_MODE_COMPACT, make_redactor, mask_secrets, normalize_format_mode,
+        two_line_alert,
+    )
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 KST = timezone(timedelta(hours=9))
 
 CI_ALERT_CONCLUSIONS = ("success", "failure", "cancelled", "timed_out", "startup_failure")
@@ -52,6 +60,8 @@ DEFAULTS: Dict[str, Any] = {
     "backoff_base_seconds": 1.0,
     "max_backoff_seconds": 30.0,
     "init_baseline": False,
+    # PR-T3 (opt-in): "default" = 기존 포맷 그대로, "compact"/"digest_2line" = 2줄 고정 포맷
+    "format_mode": "default",
 }
 
 HARD_MAX_BACKOFF_SECONDS = 60.0
@@ -317,19 +327,44 @@ def pr_transition(prev: Dict[str, Any], cur: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def build_commit_alert(display: str, full: str, branch: str, latest: Dict[str, str]) -> Alert:
+def build_commit_alert(display: str, full: str, branch: str, latest: Dict[str, str], *,
+                       format_mode: str = "default", redactor: Any = None) -> Alert:
     sha = latest["sha"]
     url = latest.get("url") or f"https://github.com/{full}/commit/{sha}"
-    line = f"{latest.get('short_sha') or sha[:7]} {latest.get('message') or ''}".rstrip()
+    short = latest.get("short_sha") or sha[:7]
+    line = f"{short} {latest.get('message') or ''}".rstrip()
+    if normalize_format_mode(format_mode) == FORMAT_MODE_COMPACT:
+        text = two_line_alert("NEW COMMIT", display, line, url, {"branch": branch})
+        return Alert(key=f"{full}:commit:{sha}:new",
+                     text=mask_secrets(text, redactor=redactor), module="github_watcher",
+                     meta={"repo": full})
     text = "\n".join([f"[{display}]", "NEW COMMIT", line, f"Branch: {branch}", url])
     return Alert(key=f"{full}:commit:{sha}:new", text=text, module="github_watcher",
                  meta={"repo": full})
 
 
-def build_pr_alert(display: str, full: str, label: str, cur: Dict[str, Any]) -> Alert:
+def build_pr_alert(display: str, full: str, label: str, cur: Dict[str, Any], *,
+                   format_mode: str = "default", redactor: Any = None) -> Alert:
     title_map = {"opened": "PR OPENED", "updated": "PR UPDATED", "merged": "PR MERGED",
                  "closed": "PR CLOSED"}
-    lines = [f"[{display}]", title_map.get(label, f"PR {label.upper()}")]
+    state_label = title_map.get(label, f"PR {label.upper()}")
+    url = cur.get("url") or f"https://github.com/{full}/pull/{cur.get('number')}"
+    if normalize_format_mode(format_mode) == FORMAT_MODE_COMPACT:
+        summary = f"#{cur.get('number')} {cur.get('title') or ''}".rstrip()
+        meta: Dict[str, Any] = {"state": str(cur.get("state") or "").upper()}
+        if label == "merged":
+            merge_sha = str(cur.get("merge_commit_sha") or "")[:7]
+            if merge_sha:
+                meta["merge"] = merge_sha
+        elif label == "updated" and cur.get("head_sha"):
+            meta["commit"] = str(cur["head_sha"])[:7]
+        elif label == "opened" and cur.get("user"):
+            meta["author"] = cur["user"]
+        text = two_line_alert(state_label, display, summary, url, meta)
+        return Alert(key=f"{full}:pr:{cur.get('number')}:{label}",
+                     text=mask_secrets(text, redactor=redactor), module="github_watcher",
+                     meta={"repo": full})
+    lines = [f"[{display}]", state_label]
     lines.append(f"#{cur.get('number')} {cur.get('title') or ''}".rstrip())
     if label == "merged":
         merge_sha = str(cur.get("merge_commit_sha") or "")[:7]
@@ -343,7 +378,6 @@ def build_pr_alert(display: str, full: str, label: str, cur: Dict[str, Any]) -> 
         lines.append("State: CLOSED")
     elif label == "opened" and cur.get("user"):
         lines.append(f"Author: {cur['user']}")
-    url = cur.get("url") or f"https://github.com/{full}/pull/{cur.get('number')}"
     lines.append(url)
     return Alert(key=f"{full}:pr:{cur.get('number')}:{label}", text="\n".join(lines),
                  module="github_watcher", meta={"repo": full})
@@ -355,7 +389,21 @@ def ci_label(conclusion: Optional[str]) -> str:
     return CI_LABEL_BY_CONCLUSION.get(conclusion, f"CI {conclusion.upper()}")
 
 
-def build_ci_alert(display: str, full: str, run: Dict[str, Any], kst_now: datetime) -> Alert:
+def build_ci_alert(display: str, full: str, run: Dict[str, Any], kst_now: datetime, *,
+                   format_mode: str = "default", redactor: Any = None) -> Alert:
+    url = run.get("url") or f"https://github.com/{full}/actions/runs/{run.get('id')}"
+    key = f"{full}:ci:{run.get('id')}:{run.get('conclusion')}"
+    if normalize_format_mode(format_mode) == FORMAT_MODE_COMPACT:
+        summary = f"{run.get('name') or 'workflow'}"
+        if run.get("head_branch"):
+            summary += f" @{run['head_branch']}"
+        if run.get("head_sha"):
+            summary += f" {str(run['head_sha'])[:7]}"
+        meta = {"run": run.get("id"), "conclusion": run.get("conclusion") or "none",
+                "time": kst_now.strftime("%H:%M") + "KST"}
+        text = two_line_alert(ci_label(run.get("conclusion")), display, summary, url, meta)
+        return Alert(key=key, text=mask_secrets(text, redactor=redactor),
+                     module="github_watcher", meta={"repo": full})
     lines = [f"[{display}]", ci_label(run.get("conclusion"))]
     lines.append(f"Workflow: {run.get('name') or 'workflow'}")
     if run.get("head_sha"):
@@ -363,9 +411,7 @@ def build_ci_alert(display: str, full: str, run: Dict[str, Any], kst_now: dateti
     if run.get("head_branch"):
         lines.append(f"Branch: {run['head_branch']}")
     lines.append(f"시간: {kst_now.strftime('%H:%M')} KST")
-    url = run.get("url") or f"https://github.com/{full}/actions/runs/{run.get('id')}"
     lines.append(url)
-    key = f"{full}:ci:{run.get('id')}:{run.get('conclusion')}"
     return Alert(key=key, text="\n".join(lines), module="github_watcher",
                  meta={"repo": full})
 
@@ -423,6 +469,11 @@ class GitHubWatcherModule(BaseModule):
         if max_backoff < 0:
             raise ModuleConfigError("max_backoff_seconds must be >= 0")
         max_backoff = min(max_backoff, HARD_MAX_BACKOFF_SECONDS)
+        try:
+            format_mode = normalize_format_mode(cfg.get("format_mode"))
+        except ValueError as exc:
+            raise ModuleConfigError(f"format_mode: {exc}") from None
+        alert_redactor = make_redactor(self.env)
 
         sleep_impl = self.sleep_fn or time.sleep
 
@@ -506,7 +557,9 @@ class GitHubWatcherModule(BaseModule):
 
                 repo_alerts: List[Alert] = []
                 if latest and prev_sha and latest["sha"] != prev_sha:
-                    repo_alerts.append(build_commit_alert(display, full, branch, latest))
+                    repo_alerts.append(build_commit_alert(
+                        display, full, branch, latest, format_mode=format_mode,
+                        redactor=alert_redactor))
                 for num_key in sorted(cur_prs.keys(), key=_id_sort_key):
                     cur = cur_prs[num_key]
                     prev = prev_prs.get(num_key)
@@ -520,7 +573,9 @@ class GitHubWatcherModule(BaseModule):
                     else:
                         label = pr_transition(prev, cur)
                     if label:
-                        repo_alerts.append(build_pr_alert(display, full, label, cur))
+                        repo_alerts.append(build_pr_alert(
+                            display, full, label, cur, format_mode=format_mode,
+                            redactor=alert_redactor))
                 for rid in sorted(cur_runs.keys(), key=_id_sort_key):
                     cur = cur_runs[rid]
                     if cur.get("status") != "completed":
@@ -532,7 +587,9 @@ class GitHubWatcherModule(BaseModule):
                     if (isinstance(prev, dict) and prev.get("status") == "completed"
                             and prev.get("conclusion") == conclusion):
                         continue
-                    repo_alerts.append(build_ci_alert(display, full, cur, kst_now))
+                    repo_alerts.append(build_ci_alert(
+                        display, full, cur, kst_now, format_mode=format_mode,
+                        redactor=alert_redactor))
 
                 for alert in repo_alerts:
                     if alert.key in sent_keys:

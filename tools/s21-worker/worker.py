@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from security import UrllibTransport, make_safe_logger
+from security import SecretRedactor, UrllibTransport, collect_env_secrets, make_safe_logger
 from storage import (
     StorageError, load_config_file, load_json_state, now_utc_iso, parse_env_file, save_state,
 )
@@ -39,11 +39,14 @@ import llm_client
 import telegram_bot
 from modules.base import Alert, ModuleError
 from modules.ddalkak_watcher import DdalkakWatcherModule
+from modules.formatting import (
+    alerts_hash, mask_secrets, prune_cache, stable_state_hash, truncate_utf16,
+)
 from modules.github_watcher import GitHubWatcherModule
 from modules.notion_watcher import NotionWatcherModule
 from modules.site_health import SiteHealthModule, check_single_url
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 KST = timezone(timedelta(hours=9))
 
 EXIT_OK = 0
@@ -57,6 +60,16 @@ LLM_SYSTEM_PROMPT = (
     "당신은 갤럭시 S21 Termux 에서 도는 s21-worker 의 업무 보조입니다. "
     "간결하고 사실만 한국어로 답하세요."
 )
+# PR-T3: 알림 공통 설정 — 기본값은 기존 동작과 동일(opt-in 만 compact/AI 요약).
+DEFAULT_ALERTS_CONFIG: Dict[str, Any] = {
+    "format_mode": "default",          # 모듈에 따로 없을 때 적용하는 전역 format_mode
+    "dedupe_enabled": True,             # worker-level 알림 key 중복 억제(TTL + 상한)
+    "dedupe_ttl_seconds": 86400,
+    "dedupe_max_keys": 2000,
+    "unchanged_suppression": True,      # 상태 해시가 같고 이미 보낸 알림이면 재발송 0
+    "ai_summary": {"enabled": False, "max_chars": 500},  # opt-in 1줄 AI 요약
+}
+UNCHANGED_MAX_MODULES = 64
 DEFAULT_CONFIG: Dict[str, Any] = {
     "version": 1,
     "poll_slice_seconds": 1,
@@ -72,6 +85,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                           "poll_timeout_seconds": DEFAULT_TELEGRAM_POLL_TIMEOUT_SECONDS},
     "auto_update": {"enabled": False},
     "handoff": {"enabled": False},
+    "alerts": {
+        "format_mode": "default",
+        "dedupe_enabled": True,
+        "dedupe_ttl_seconds": 86400,
+        "dedupe_max_keys": 2000,
+        "unchanged_suppression": True,
+        "ai_summary": {"enabled": False, "max_chars": 500},
+    },
 }
 
 
@@ -90,6 +111,9 @@ def default_worker_state() -> Dict[str, Any]:
         "telegram_update_offset": None,
         "auto_update": {"last_check_at": None, "last_status": None},
         "handoff": {"sent_keys": {}, "last_post_at": None},
+        # PR-T3: worker-level 알림 key dedupe 캐시(상한 있음) · 모듈별 unchanged 판별 상태
+        "dedupe": {"keys": {}},
+        "unchanged": {},
     }
 
 
@@ -143,8 +167,11 @@ class Worker:
         self.dry_run = dry_run
         self.redactor_log = make_safe_logger(log, env)
         self.log = self.redactor_log
+        self.redactor = SecretRedactor(collect_env_secrets(self.env))
         self.restart_required = False
         self.emitted: List[str] = []
+        self.dedupe_skipped = 0
+        self.newly_handled: List[Alert] = []
         self.state = load_json_state(self.state_path, default_worker_state)
         self._ensure_state_shape()
 
@@ -188,6 +215,12 @@ class Worker:
             self.state["last_run"] = {}
         if not isinstance(self.state.get("auto_update"), dict):
             self.state["auto_update"] = {"last_check_at": None, "last_status": None}
+        if not isinstance(self.state.get("dedupe"), dict):
+            self.state["dedupe"] = {"keys": {}}
+        if not isinstance(self.state["dedupe"].get("keys"), dict):
+            self.state["dedupe"]["keys"] = {}
+        if not isinstance(self.state.get("unchanged"), dict):
+            self.state["unchanged"] = {}
 
     def _build_modules(self) -> Dict[str, Any]:
         common = dict(transport=self.transport, now_fn=self.now_fn, log=self.log,
@@ -260,7 +293,27 @@ class Worker:
     def module_cfg(self, name: str) -> Dict[str, Any]:
         modules = self.config.get("modules") if isinstance(self.config.get("modules"), dict) else {}
         cfg = modules.get(name)
-        return cfg if isinstance(cfg, dict) else {}
+        merged: Dict[str, Any] = dict(cfg) if isinstance(cfg, dict) else {}
+        # 전역 alerts.format_mode 는 모듈에 따로 지정하지 않았을 때만 쓴다.
+        if "format_mode" not in merged:
+            alerts_cfg = self.config.get("alerts")
+            if isinstance(alerts_cfg, dict) and alerts_cfg.get("format_mode") is not None:
+                merged["format_mode"] = alerts_cfg.get("format_mode")
+        return merged
+
+    def alerts_config(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = dict(DEFAULT_ALERTS_CONFIG)
+        out["ai_summary"] = dict(DEFAULT_ALERTS_CONFIG["ai_summary"])
+        raw = self.config.get("alerts")
+        if isinstance(raw, dict):
+            out.update(raw)
+        if not isinstance(out.get("ai_summary"), dict):
+            out["ai_summary"] = dict(DEFAULT_ALERTS_CONFIG["ai_summary"])
+        else:
+            merged_summary = dict(DEFAULT_ALERTS_CONFIG["ai_summary"])
+            merged_summary.update(out["ai_summary"])
+            out["ai_summary"] = merged_summary
+        return out
 
     def enabled_module_names(self) -> List[str]:
         names: List[str] = []
@@ -300,24 +353,111 @@ class Worker:
         return self.bot.send_message(text)
 
     def deliver_alerts(self, module_name: str, alerts: List[Alert]) -> List[Alert]:
-        delivered: List[Alert] = []
+        """알림을 내보낸다. worker-level dedupe 캐시(TTL + 상한)로 같은 key 재발송을 억제.
+
+        반환값은 모듈이 ``on_alerts_sent`` 로 처리해야 할 알림 목록(실제 발송 + dedupe 로
+        이미 발송된 것으로 확인된 알림). 텔레그램 재발송은 하지 않는다.
+        """
+        handled: List[Alert] = []
+        self.dedupe_skipped = 0
+        self.newly_handled = []
         if not alerts:
-            return delivered
+            return handled
+        a_cfg = self.alerts_config()
+        now = self.now()
+        dedupe_on = bool(a_cfg.get("dedupe_enabled", True))
+        ttl = float(a_cfg.get("dedupe_ttl_seconds", 86400) or 0)
+        try:
+            max_keys = max(0, int(a_cfg.get("dedupe_max_keys", 2000)))
+        except (TypeError, ValueError):
+            max_keys = 2000
+        keys = self._dedupe_keys() if dedupe_on else {}
+        if dedupe_on:
+            prune_cache(keys, now, ttl_seconds=ttl)
         sender_ok = self.bot.configured and not self.dry_run
         for alert in alerts:
+            if dedupe_on and alert.key and alert.key in keys:
+                self.dedupe_skipped += 1
+                self.log(f"[DEDUPE] {module_name}:{alert.key}")
+                handled.append(alert)
+                continue
             self.emitted.append(alert.text)
             if self.dry_run:
                 self.log(f"[DRY-RUN] {module_name}: {alert.text}")
                 continue
             if sender_ok:
                 if self.bot.send_message(alert.text):
-                    delivered.append(alert)
+                    handled.append(alert)
+                    self.newly_handled.append(alert)
+                    if dedupe_on and alert.key:
+                        keys[alert.key] = now
                 else:
                     self.log(f"[WARN] alert not sent: {module_name}:{alert.key}")
             else:
                 self.log(f"[ALERT] {module_name}: {alert.text}")
-                delivered.append(alert)  # 텔레그램 미설정 시 로그만 남기고 재알림 루프 방지
-        return delivered
+                handled.append(alert)  # 텔레그램 미설정 시 로그만 남기고 재알림 루프 방지
+                self.newly_handled.append(alert)
+                if dedupe_on and alert.key:
+                    keys[alert.key] = now
+        if dedupe_on:
+            # 메모리/디스크 비대화 방지 — TTL 만료 + max_keys 상한(오래된 것부터 제거)
+            prune_cache(keys, now, ttl_seconds=ttl, max_entries=max_keys)
+        return handled
+
+    def _dedupe_keys(self) -> Dict[str, Any]:
+        dedupe = self.state.get("dedupe")
+        if not isinstance(dedupe, dict):
+            dedupe = {"keys": {}}
+            self.state["dedupe"] = dedupe
+        keys = dedupe.get("keys")
+        if not isinstance(keys, dict):
+            keys = {}
+            dedupe["keys"] = keys
+        return keys
+
+    def _unchanged_map(self) -> Dict[str, Any]:
+        unchanged = self.state.get("unchanged")
+        if not isinstance(unchanged, dict):
+            unchanged = {}
+            self.state["unchanged"] = unchanged
+        return unchanged
+
+    # ---------------------------------------------------------------- 선택 AI 요약
+
+    def ai_summary_enabled(self) -> bool:
+        """opt-in: `alerts.ai_summary.enabled=true` 이고 LLM_API_KEY 까지 있을 때만."""
+        a_cfg = self.alerts_config()
+        summary_cfg = a_cfg.get("ai_summary") if isinstance(a_cfg.get("ai_summary"), dict) else {}
+        if summary_cfg.get("enabled") is not True:
+            return False
+        return self.llm_enabled()
+
+    def maybe_summarize_alerts(self, module_name: str, delivered: List[Alert]) -> Optional[str]:
+        """변경 알림이 실제로 나갔을 때만 LLM 1줄 요약 — 변경 없음/알림 0건이면 호출 0회."""
+        if not delivered or not self.ai_summary_enabled():
+            return None
+        a_cfg = self.alerts_config()
+        summary_cfg = a_cfg.get("ai_summary") if isinstance(a_cfg.get("ai_summary"), dict) else {}
+        try:
+            max_chars = int(summary_cfg.get("max_chars", 500) or 500)
+        except (TypeError, ValueError):
+            max_chars = 500
+        joined = "\n".join(alert.text for alert in delivered)
+        compact_text = mask_secrets(truncate_utf16(joined, max(120, max_chars * 2)),
+                                    redactor=self.redactor)
+        prompt = ("다음 감시 알림을 한국어 한 줄로 요약해줘. 비밀값은 *** 로 표시:\n"
+                  + compact_text)
+        try:
+            answer = self.llm_client.complete(prompt, system=LLM_SYSTEM_PROMPT)
+        except llm_client.LLMError as exc:
+            self.log(f"[WARN] ai summary failed: {module_name}: {exc}")
+            return None
+        text = mask_secrets(str(answer or "").strip(), redactor=self.redactor)
+        if not text:
+            return None
+        text = truncate_utf16(text, 300)
+        self._emit_out(f"🤖 요약: {text}")
+        return text
 
     # ---------------------------------------------------------------- 모듈 실행
 
@@ -336,13 +476,63 @@ class Worker:
             self.log(f"[ERROR] module {name}: {type(exc).__name__}")
             return {"module": name, "ok": False, "error": type(exc).__name__,
                     "alerts": 0, "delivered": 0}
+
+        a_cfg = self.alerts_config()
+        now = self.now()
+        state_hash = stable_state_hash(new_state)
+        unchanged_map = self._unchanged_map()
+        prev_unch = unchanged_map.get(name) if isinstance(unchanged_map.get(name), dict) else {}
+        same_state = prev_unch.get("state_hash") == state_hash
+        batch_hash = alerts_hash(alerts) if alerts else None
+        suppressed_unchanged = 0
+        if alerts and bool(a_cfg.get("unchanged_suppression", True)):
+            # 직전 상태와 해시가 같고 **이미 보낸** 같은 알림이면 재발송하지 않는다(변경 없음 = 0건).
+            if (same_state and prev_unch.get("alerts_hash") == batch_hash
+                    and prev_unch.get("alerts_delivered") is True):
+                suppressed_unchanged = len(alerts)
+                self.log(f"[UNCHANGED] {name}: suppressed {len(alerts)} duplicate alert(s)")
+                alerts = []
+
         self.state["modules"][name] = new_state
         delivered = self.deliver_alerts(name, alerts)
+        dedupe_skipped = self.dedupe_skipped
+        newly = list(self.newly_handled)
         if delivered and not self.dry_run:
             module.on_alerts_sent(self.state["modules"][name], delivered)
-        self.state.setdefault("last_run", {})[name] = self.now()
+        summary_text = None
+        # 변경 알림이 실제로 새로 나갔을 때만(opt-in) AI 요약 호출 — 변경 없음/dedupe 만이면 0회
+        if newly and not self.dry_run:
+            summary_text = self.maybe_summarize_alerts(name, newly)
+
+        if alerts:
+            alerts_hash_value = batch_hash
+            alerts_delivered = bool(delivered) and len(delivered) > 0
+        elif suppressed_unchanged:
+            alerts_hash_value = batch_hash
+            alerts_delivered = True
+        elif same_state:
+            alerts_hash_value = prev_unch.get("alerts_hash")
+            alerts_delivered = bool(prev_unch.get("alerts_delivered"))
+        else:
+            alerts_hash_value = None
+            alerts_delivered = False
+        streak = int(prev_unch.get("unchanged_streak") or 0) + 1 if (same_state and not alerts) else 0
+        unchanged_map[name] = {
+            "state_hash": state_hash,
+            "alerts_hash": alerts_hash_value,
+            "alerts_delivered": alerts_delivered,
+            "unchanged_streak": streak,
+            "updated_at": now,
+        }
+        if len(unchanged_map) > UNCHANGED_MAX_MODULES:
+            prune_cache(unchanged_map, now, max_entries=UNCHANGED_MAX_MODULES)
+        self.state.setdefault("last_run", {})[name] = now
         self.save()
-        return {"module": name, "ok": True, "alerts": len(alerts), "delivered": len(delivered)}
+        return {"module": name, "ok": True, "alerts": len(alerts), "delivered": len(delivered),
+                "dedupe_skipped": dedupe_skipped,
+                "unchanged_suppressed": suppressed_unchanged,
+                "unchanged": bool(same_state and not alerts),
+                "ai_summary": bool(summary_text)}
 
     def due_modules(self, now: float) -> List[str]:
         due: List[str] = []
