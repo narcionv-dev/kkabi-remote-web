@@ -46,10 +46,28 @@ export const COMMAND_DO_BINDING = "COMMAND_DO" as const;
 /** 기본 기기 id. 초기 1대(공기계) 기준이며 다중 기기는 같은 DO 안 `device_id` 행으로 확장한다. */
 export const DEFAULT_DEVICE_ID = "default" as const;
 
+// ---- relay 1대 선전환 옵트인 게이트 (DO 1단계) --------------------------------
+//
+// 두 릴레이 Worker(`kkabi-remote-web-relay` = relay 1대 · `kkabi-remote-web-relay-kkaba` = kkaba)가
+// 같은 코드를 쓰므로, 어느 릴레이가 DO를 쓸지 환경 변수로 가린다.
+//   - `RELAY_ID`: 이 배포가 어느 릴레이인지(기본 "default")
+//   - `DO_RELAY_ALLOWLIST`: DO를 허용하는 RELAY_ID 목록(쉼표 구분).
+//       * 비어 있으면 게이트 없음(기존 `COMMAND_BACKEND=do|auto` 동작 그대로)
+//       * 값이 있으면 목록에 든 RELAY_ID만 DO로 가고 나머지는 KV로 남는다
+//   - `COMMAND_BACKEND` 기본값은 `kv`다. DO로 가려면 `do` 또는 `auto` + `COMMAND_DO` 바인딩이 필요하다.
+//
+export const DEFAULT_RELAY_ID = "default" as const;
+export const RELAY_ID_ENV_KEY = "RELAY_ID" as const;
+export const DO_RELAY_ALLOWLIST_ENV_KEY = "DO_RELAY_ALLOWLIST" as const;
+
 /** Worker/테스트가 넘기는 환경의 구조적 타입(기존 `store.ts`의 `Env`와 호환). */
 export interface CommandBackendEnv {
   COMMAND_BACKEND?: string;
   COMMAND_DO?: DurableObjectNamespace;
+  /** 이 배포의 릴레이 식별자(기본 "default"). `DO_RELAY_ALLOWLIST`와 함께 쓴다. */
+  RELAY_ID?: string;
+  /** DO를 허용하는 RELAY_ID 목록(쉼표 구분). 없으면 게이트 없음. */
+  DO_RELAY_ALLOWLIST?: string;
   CMDQ?: KVNamespace;
   RESULTS?: KVNamespace;
   RELAY_TOKEN?: string;

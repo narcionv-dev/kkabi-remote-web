@@ -8,6 +8,8 @@
  * 테이블
  *   - `commands`: 명령 1건 = 행 1개. 상태·TTL·lease·시도 횟수·중복 방지 키.
  *   - `device_state`: 기기 1대 = 행 1개. active/paused, pause 사유, 마지막 폴링·명령.
+ *   - `command_meta` (v3, DO 1단계): 명령의 선택 에코 필드(`issuedAt`·`expiresAt`·`attempt`) 보존.
+ *     v0.7.0 `RelayCommand`의 선택 필드를 기존 계약 그대로 돌려주기 위한 append-only 마이그레이션이다.
  *   - `schema_migrations`: 적용한 스키마 버전 기록(부트스트랩 DDL + 버전별 마이그레이션).
  *
  * 이 파일은 Cloudflare 런타임에 의존하지 않는 **순수 모듈**이다.
@@ -18,6 +20,7 @@
 export const SCHEMA_MIGRATIONS_TABLE = "schema_migrations";
 export const COMMANDS_TABLE = "commands";
 export const DEVICE_STATE_TABLE = "device_state";
+export const COMMAND_META_TABLE = "command_meta";
 
 /** `commands` 테이블의 전체 컬럼(순서 고정). */
 export const COMMANDS_COLUMNS = [
@@ -49,6 +52,9 @@ export type DeviceStateColumn = (typeof DEVICE_STATE_COLUMNS)[number];
 
 /** `schema_migrations` 테이블의 전체 컬럼. */
 export const SCHEMA_MIGRATIONS_COLUMNS = ["version", "name", "applied_at"] as const;
+
+/** v3 `command_meta` 테이블의 전체 컬럼 — 명령 1건의 선택 에코 필드(`issuedAt`·`expiresAt`·`attempt`). */
+export const COMMAND_META_COLUMNS = ["command_id", "issued_at", "expires_at", "attempt"] as const;
 
 /** 인덱스 이름 — DDL·코드·테스트에서 같은 상수를 쓴다. */
 export const INDEX_COMMANDS_STATUS_EXPIRES_AT = "idx_commands_status_expires_at";
@@ -128,6 +134,18 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = Object.freeze([
 )`,
     ]),
   }),
+  Object.freeze({
+    version: 3,
+    name: "create_command_meta",
+    statements: Object.freeze([
+      `CREATE TABLE IF NOT EXISTS command_meta (
+  command_id TEXT PRIMARY KEY,
+  issued_at INTEGER,
+  expires_at INTEGER,
+  attempt INTEGER
+)`,
+    ]),
+  }),
 ]);
 
 /** 필수 인덱스 정의 — validateSchemaDefinition이 DDL과 대조한다. */
@@ -169,6 +187,7 @@ export const REQUIRED_TABLES: Readonly<Record<string, readonly string[]>> = Obje
   [SCHEMA_MIGRATIONS_TABLE]: Object.freeze([...SCHEMA_MIGRATIONS_COLUMNS]),
   [COMMANDS_TABLE]: Object.freeze([...COMMANDS_COLUMNS]),
   [DEVICE_STATE_TABLE]: Object.freeze([...DEVICE_STATE_COLUMNS]),
+  [COMMAND_META_TABLE]: Object.freeze([...COMMAND_META_COLUMNS]),
 });
 
 export const LATEST_SCHEMA_VERSION: number = SCHEMA_MIGRATIONS.reduce(

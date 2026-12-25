@@ -24,5 +24,31 @@ id = "REPLACE_WITH_RESULTS_NAMESPACE_ID"
 # RESULT_TTL_SECONDS = "600"
 # v0.8.0 원격 파일 업로드 임시 키 TTL(초, 60~600으로 클램프 — 기본 600)
 
+# ---- v0.9.0 DO 1단계 (relay 1대 선전환 · 기본 비활성) -------------------------
+#
+# 주민균 님 계정의 하루 요청량 기준선을 기록하기 전에는 아래 Durable Object 바인딩·마이그레이션을
+# 켜지 않는다. 이 상태로 배포해도 COMMAND_BACKEND 값이 없으면(기본 kv) 기존 KV 동작 그대로다.
+#
+# relay 1대만 먼저 DO로 전환하는 순서:
+#   1) 실제 nacrionv.workers.dev 하루 요청량 기준선을 기록한다.
+#   2) 이 배포(relay)의 [vars]에 아래를 넣는다:
+#        COMMAND_BACKEND = "auto"
+#        RELAY_ID = "relay"
+#        DO_RELAY_ALLOWLIST = "relay"
+#      (kkaba 배포에는 넣지 않거나, RELAY_ID = "kkaba"로 두면 목록 밖이라 KV로 남는다)
+#   3) 아래 [[durable_objects.bindings]] / [[migrations]] 주석을 해제하고 배포한다.
+#      SQLite Durable Object는 new_sqlite_classes 마이그레이션을 써야 한다(new_classes 금지 — 무료 플랜).
+#   4) GET /health 로 backend="do", backendReason="do_enabled" 인지 확인한다.
+#   5) 즉시 롤백: COMMAND_BACKEND = "kv" 로 바꿔 배포(또는 대시보드 변수 변경).
+#      KV 큐·store.ts·바인딩은 그대로라 기존 KV 경로가 즉시 살아난다(DO 데이터는 보존).
+#
+# [[durable_objects.bindings]]
+# name = "COMMAND_DO"
+# class_name = "CommandQueueDO"
+#
+# [[migrations]]
+# tag = "v1"
+# new_sqlite_classes = ["CommandQueueDO"]
+
 [observability]
 enabled = true

@@ -26,14 +26,14 @@
 
 | 메서드·경로 | 본문 / 쿼리 | 응답 |
 | --- | --- | --- |
-| `POST /cmd` | `{ "cmd": "open", "args": { "url": "https://…" }, "id"?: "…", "commandId"?: "…", "issuedAt"?: ms, "expiresAt"?: ms, "attempt"?: 1~100 }` | `202 { ok, id, cmd, at }` |
+| `POST /cmd` | `{ "cmd": "open", "args": { "url": "https://…" }, "id"?: "…", "commandId"?: "…", "issuedAt"?: ms, "expiresAt"?: ms, "attempt"?: 1~100 }` | `202 { ok, id, cmd, at }` · DO 모드가 `paused`면 `409 { ok:false, error:"queue_paused" }` |
 | `GET /next` | 선택: `?process=&poll=&webview=&screen=&mode=` 또는 `X-Relay-*` 헤더 | `200 { command: { id, cmd, args, at, issuedAt?, expiresAt?, attempt?, pickedUpAt } }` · 대기 없음이면 `204` |
 | `POST /result` | `{ "id": "…", "cmd": "open", "ok": true, "data": {…}, "error": null, "issuedAt"?: ms, "pickedUpAt"?: ms, "executedAt"?: ms, "reportedAt"?: ms, "process"?: "…", "poll"?: "…", "webview"?: "…", "screen"?: "…" }` | `201 { ok, id, at }` |
 | `GET /result/:id` | — | `200 { id, cmd, ok, data, error, at, issuedAt?, pickedUpAt?, executedAt?, reportedAt? }` + `x-result-source: memory\|edge\|kv` · 없으면 `404` + `Retry-After: 1`·`hint` |
 | `POST /upload` (v0.8.0) | `{ "filename": "…", "mime": "image/png", "data": "<base64>" }` | `201 { ok, file_id, filename, mime, size, ttlSeconds, expiresAt }` · 잘못된 MIME·base64는 `400`, 4MB 초과는 `413` |
 | `GET /file/:id` (v0.8.0) | — | `200 { ok, file_id, filename, mime, size, data }` · **읽자마자 삭제(단발)** · 없거나 만료·이미 소비면 `404 { ok:false, error:"not_found", hint }` |
 | `GET /status` | — | `200 { ok, volatile: true, observationSource: "isolate_memory", observed, alive, health, lastPollAt, lastCommandAt, lastCommandFinishedAt, lastErrorAt, mode, queueLen, process, poll, webview, screen, ageMs, time, kvEstimate }` |
-| `GET /health` | — | `200 { ok, service, time }` (앱 설정 확인용) |
+| `GET /health` | — | `200 { ok, service, time, backend, backendReason }` (`backend`: `kv\|do`, 앱은 `ok`·`service`만 봄) |
 
 ### 원격 파일 업로드 (v0.8.0) — `POST /upload` · `GET /file/:id` · `upload_file` 명령
 
@@ -218,6 +218,7 @@ npm run typecheck # tsc --noEmit (src + test)
 ```
 
 v0.8.0 업로드 테스트 포함 — **100개**(기준 87 + 신규 13): 파일명 정제·MIME 화이트리스트·base64 크기/형식, `POST /upload` 201·검증 400/413·토큰 401·저장 실패 503·TTL 60~600 클램프, `GET /file/:id` 단발 소비(두 번째 404·delete 1회·list 0회)·동시 소비 경합(하나만 200)·만료/형식/405, `upload_file`·`set_file_input` 인자 검증과 큐 저장(본문 없이 `file_id`만), `/upload → /cmd → /next → /file → /result` 왕복.
+v0.9.0 DO 1단계 테스트 추가 — **147개**(기존 123 + 신규 24, `test/do-backend.test.ts`): `node:sqlite` 어댑터로 `CommandQueueDO` 내부 op 전수(마이그레이션 v1·v2·v3, enqueue/next 왕복·FIFO·중복 id·dedupe_key·큐 상한 32·만료·lease 회수 3회→failed·upload 95초 lease·apply-result·getCommand·pause/resume·동시 claim 1건), **빈 폴링 행 쓰기 0회**, `DOCommandBackend`(결과 KV 유지·관측 isolate memory·pause/resume), factory 옵트인 게이트(기본 KV·바인딩 없음·허용 목록 밖), Worker 통합(`/cmd`→DO→`/next` 1회→`/result`→`/result/:id`→`/status`→`/health`, 중복·409·404·`/upload`·`/file/:id`)와 **KV 즉시 롤백**.
 
 테스트가 확인하는 것: 토큰 없음/오류/형식 오류 `401`, `RELAY_TOKEN` 미설정 시 전면 차단,
 명령 검증(허용 목록 22종·인자·https·`type`/`scroll`/전원 제어·`batch` 스텝/상한·`light_mode`·토렌트 마그넷 v1/v2 및 HTTPS `.torrent` URL·id·`deleteFiles`·`upload_file`),
@@ -268,11 +269,15 @@ KV에는 원자적 pop/CAS가 없습니다. `/next`는 `queue` 키를 읽어 첫
 (이전 구현은 `cmd:` 개별 키 + `claim:` 키 + `list`였습니다. `list`가 무료 한도에 걸려
 단일 키 큐로 바꿨고, `claim:` 키도 함께 없앴습니다.)
 
-## 명령 백엔드 (v0.9.0 PR 3 — SQLite Durable Objects 전환 준비)
+## 명령 백엔드 (v0.9.0 PR 3 → **DO 1단계: relay 1대 선전환**, 2026-12-25)
 
-- `worker/src/backend/`에 명령 큐·조회·상태·결과·`needs_login` pause/resume을 뽑은 `CommandBackend` 인터페이스(`types.ts`)와 어댑터를 추가했습니다. `KVCommandBackend`(`kv-backend.ts`)는 기존 `worker/src/store.ts`를 그대로 위임하는 호환 어댑터이고, `DOCommandBackend`(`do-backend.ts`)는 PR 4에서 SQLite Durable Object와 연결할 골격(미구현 시 `not_implemented` 신호)입니다.
-- `COMMAND_BACKEND` 환경 변수(`kv`(기본) | `do` | `auto`)는 `factory.ts`의 `resolveBackendMode`·`createCommandBackend`가 해석합니다. 값이 없거나 모르는 값이면 안전하게 `kv`로 폴백합니다. **PR 3에서는 `index.ts`·`store.ts`·`wrangler.toml`을 바꾸지 않으므로 실제 동작·API 계약은 0.8.x와 같습니다.**
-- SQLite 스키마·마이그레이션(`commands`·`device_state`·`schema_migrations`, 인덱스 3개)과 순수 SQL 검증 함수는 `do-schema.ts`에 있습니다. 전체 설계·상태 전이표·무료 한도 분석·rollback 절차는 [`AI/DESIGN-durable-objects.md`](../AI/DESIGN-durable-objects.md)를 보세요.
+- `worker/src/backend/`에 `CommandBackend` 인터페이스(`types.ts`)와 어댑터가 있습니다. `KVCommandBackend`(`kv-backend.ts`)는 기존 `worker/src/store.ts`를 그대로 위임하는 호환 어댑터이고, `DOCommandBackend`(`do-backend.ts`)는 SQLite Durable Object `CommandQueueDO`(`command-queue-do.ts`)를 내부 JSON op로 부릅니다. `index.ts`는 `createCommandBackend(env)`로 고른 백엔드로 `/cmd`·`/next`·`/result`·`/result/:id`·`/status`를 배선합니다. 결과(`RESULTS` KV)·업로드 임시 파일(`/upload`·`/file/:id`)은 양쪽 모두 KV 그대로입니다.
+- **기본값은 KV**입니다. `COMMAND_BACKEND`(없음/모름 = `kv`, `kv`, `do`, `auto`)에 더해, DO로 가려면 **① 바인딩 `COMMAND_DO`**와 **② `DO_RELAY_ALLOWLIST` 게이트**(비어 있으면 게이트 없음, 값이 있으면 이 배포의 `RELAY_ID`(기본 `default`)가 목록에 있어야 함)를 모두 통과해야 합니다. 하나라도 아니면 조용히 KV로 남습니다(`GET /health`의 `backend`·`backendReason`: `kv_default`·`kv_flag`·`do_binding_missing`·`do_relay_not_allowlisted`·`do_enabled`).
+- **relay 1대만 켜는 방법** — `wrangler.toml`의 `DO 1단계` 주석 블록 참고: relay 배포 `[vars]`에 `COMMAND_BACKEND="auto"`, `RELAY_ID="relay"`, `DO_RELAY_ALLOWLIST="relay"`를 넣고 `[[durable_objects.bindings]] name="COMMAND_DO" class_name="CommandQueueDO"` + `[[migrations]] tag="v1" new_sqlite_classes=["CommandQueueDO"]` 주석을 해제해 배포합니다. **실제 계정 기준선 기록 전에는 이 주석을 해제하지 않습니다.**
+- **즉시 롤백** — `COMMAND_BACKEND="kv"`로 바꿔 배포(또는 변수 변경)하면 KV 경로가 즉시 살아납니다. KV 데이터·`store.ts`는 지우지 않으며, DO에 남은 진행 중 명령은 `GET /status`·DO 테이블에서 확인해 `POST /cmd`로 재투입할 수 있습니다(`AI/DESIGN-durable-objects.md` §8.3).
+- **DO 1단계 동작** — 스키마 마이그레이션 v1·v2(`commands`·`device_state`) + v3 `command_meta`(v0.7.0 선택 필드 `issuedAt`·`expiresAt`·`attempt` 보존). `queued → claimed → success|failed`, `expires_at <= now → expired`, `lease_until <= now → queued`(최대 3회 배달, 이후 `failed`/`lease_expired`). lease는 앱 실행 가드와 같은 **일반 45초·`upload_file` 95초**(명령 TTL 상한). 같은 id·같은 `dedupe_key`는 `duplicate:true`로 새 행을 만들지 않습니다. `device_state.state='paused'`면 `/next`는 204, 새 `/cmd`는 409이며 `pauseQueue`/`resumeQueue` 메서드로 바꿉니다(라우트 연결은 후속 PR).
+- **무료 한도 보호** — 빈 `/next` 폴링은 **SQLite 행 쓰기 0회**(대기 없음·lease 유효 모두 SELECT만; 테스트로 고정), `queueLength`도 읽기 전용. alarm을 쓰지 않아 유휴 시 DO 요청 0회이고, 요청당 SQL은 동기 몇 문장(수 ms)으로 끝납니다. **WebSocket Hibernation은 앱이 WebSocket 폴링으로 바꾸는 후속 PR의 전제**이며, 1단계는 기존 HTTP 폴링을 유지합니다(3초 고정 1대 = 28,800 DO 요청/일 < 무료 100,000/일, 단일 DO 객체 1개만 사용).
+- 전체 설계·상태 전이표·무료 한도 분석·rollback 절차·구현 노트는 [`AI/DESIGN-durable-objects.md`](../AI/DESIGN-durable-objects.md)를 보세요.
 
 ## 저장소에 넣지 않는 것
 

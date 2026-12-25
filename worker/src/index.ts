@@ -13,9 +13,15 @@
  * 모든 경로가 `Authorization: Bearer <RELAY_TOKEN>`을 요구한다. 토큰이 틀리면 401.
  * 앱이 동적 폴링(작업 중 0.75초·유휴 7초·대기 30초)으로 /next를 폴링해 명령을 가져가므로
  * 기기 쪽 인바운드 포트를 열 필요가 없다.
+ *
+ * v0.9.0 DO 1단계 — 명령 큐는 `createCommandBackend(env)`가 고른다. 기본은 KV(`store.ts` 그대로)이고,
+ * `COMMAND_BACKEND`·`COMMAND_DO`·`RELAY_ID`·`DO_RELAY_ALLOWLIST`를 옵트인한 배포(relay 1대)만
+ * SQLite Durable Object(`CommandQueueDO`)를 쓴다. 결과·업로드 임시 파일은 양쪽 모두 KV(`RESULTS`)다.
  */
 
 import { isAuthorized } from "./auth.ts";
+import { createCommandBackend, resolveBackendSelection } from "./backend/factory.ts";
+import type { CommandBackendEnv } from "./backend/types.ts";
 import {
   parseCommandInput,
   parseModeHint,
@@ -25,22 +31,17 @@ import {
 } from "./commands.ts";
 import {
   consumeFile,
-  enqueueCommand,
   fileTtlSeconds,
   newFileId,
-  readRelayStatus,
-  readResultWithSource,
-  recordPoll,
-  recordResult,
   saveFile,
-  saveResult,
-  takeNextCommand,
   type Env,
   type StoredFile,
 } from "./store.ts";
 import { FILE_ID_PATTERN, MAX_UPLOAD_BODY_BYTES, parseUploadInput } from "./upload.ts";
 
 export type { Env } from "./store.ts";
+// Wrangler가 `[[durable_objects.bindings]] class_name = "CommandQueueDO"`를 찾으려면 진입점에서 export해야 한다.
+export { CommandQueueDO } from "./backend/command-queue-do.ts";
 
 /** 본문 상한. 스크린샷 base64(약 200KB)를 넉넉히 담고도 남는다. */
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
@@ -115,6 +116,10 @@ export default {
       return fail(401, "unauthorized", { "www-authenticate": 'Bearer realm="kkabi-remote-web"' });
     }
 
+    // v0.9.0 DO 1단계 — 기본은 KV. 옵트인 게이트를 모두 통과한 배포만 DO를 쓴다(factory.ts).
+    const backendEnv = env as unknown as CommandBackendEnv;
+    const backend = createCommandBackend(backendEnv);
+
     // ---- POST /cmd : 명령 넣기 -------------------------------------------
     if (path === "/cmd") {
       if (method !== "POST") return fail(405, "method_not_allowed", { allow: "POST" });
@@ -125,8 +130,13 @@ export default {
       const parsed = parseCommandInput(body.value, Date.now());
       if (!parsed.ok) return fail(parsed.status, parsed.error);
 
-      const enqueued = await enqueueCommand(env, parsed.value);
-      if (!enqueued.ok) return fail(429, "명령 큐가 가득 찼습니다(최대 32건) — 잠시 뒤 다시 시도하세요");
+      const enqueued = await backend.enqueueCommand(parsed.value);
+      if (!enqueued.ok) {
+        if (enqueued.reason === "queue_paused") {
+          return json({ ok: false, error: "queue_paused" }, 409);
+        }
+        return fail(429, "명령 큐가 가득 찼습니다(최대 32건) — 잠시 뒤 다시 시도하세요");
+      }
       return json(
         {
           ok: true,
@@ -144,9 +154,9 @@ export default {
       if (method !== "GET") return fail(405, "method_not_allowed", { allow: "GET" });
 
       const now = Date.now();
-      const command = await takeNextCommand(env);
+      const command = await backend.takeNextCommand(now);
       // v0.7.0 — 생사 확인용 관측(메모리만; KV 쓰기 0회).
-      recordPoll(env, now, {
+      backend.recordPoll(now, {
         returnedCommand: command !== null,
         modeHint: parseModeHint(optionalField(null, request, url, "mode")),
         device: deviceStatusOf(request, url, null),
@@ -167,11 +177,11 @@ export default {
       const parsed = parseResultInput(body.value, now);
       if (!parsed.ok) return fail(parsed.status, parsed.error);
 
-      await saveResult(env, parsed.value);
+      await backend.saveResult(parsed.value);
       const source = typeof body.value === "object" && body.value !== null && !Array.isArray(body.value)
         ? (body.value as Record<string, unknown>)
         : null;
-      recordResult(env, now, { ok: parsed.value.ok, device: deviceStatusOf(request, url, source) });
+      backend.recordResult(now, { ok: parsed.value.ok, device: deviceStatusOf(request, url, source) });
       return json(
         {
           ok: true,
@@ -190,7 +200,7 @@ export default {
       const id = decodeURIComponent(path.slice("/result/".length));
       if (id.length === 0 || id.includes("/")) return fail(400, "id가 올바르지 않습니다");
 
-      const outcome = await readResultWithSource(env, id);
+      const outcome = await backend.readResultWithSource(id);
       if (outcome.result === null) {
         // KV 최종일관성(¬최대 60초)으로 방금 쓴 결과가 잠시 안 보일 수 있다 → 재조회 안내 헤더·힌트.
         return json(
@@ -292,13 +302,21 @@ export default {
     // ---- GET /status : 마지막 관측 상태(v0.7.0) --------------------------
     if (path === "/status") {
       if (method !== "GET") return fail(405, "method_not_allowed", { allow: "GET" });
-      return json(await readRelayStatus(env, Date.now()));
+      return json(await backend.readStatus(Date.now()));
     }
 
     // ---- GET /health : 설정 확인 -----------------------------------------
     if (path === "/health") {
       if (method !== "GET") return fail(405, "method_not_allowed", { allow: "GET" });
-      return json({ ok: true, service: "kkabi-remote-web-relay", time: Date.now() });
+      // v0.9.0 DO 1단계 — `backend`(kv|do)와 선택 이유를 덧붙인다(추가 필드, 기존 소비자 무시 가능).
+      const selection = resolveBackendSelection(backendEnv);
+      return json({
+        ok: true,
+        service: "kkabi-remote-web-relay",
+        time: Date.now(),
+        backend: backend.mode,
+        backendReason: selection.reason,
+      });
     }
 
     if (path === "/") return json({ ok: true, service: "kkabi-remote-web-relay" });

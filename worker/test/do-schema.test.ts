@@ -57,8 +57,8 @@ import {
   type SchemaMigration,
 } from "../src/backend/do-schema.ts";
 import {
-  BackendNotImplementedError,
   DOCommandBackend,
+  DoBindingUnavailableError,
   isDoBindingAvailable,
 } from "../src/backend/do-backend.ts";
 import { KVCommandBackend } from "../src/backend/kv-backend.ts";
@@ -142,19 +142,19 @@ function fakeDoNamespace(): DurableObjectNamespace {
 
 // ---- 1. 스키마 정의·SQL 구조 검증 -------------------------------------------
 
-test("v0.9.0 — DO 스키마 정의(테이블 3개·컬럼·인덱스 3개)가 검증을 통과한다", () => {
+test("v0.9.0 — DO 스키마 정의(테이블 4개·컬럼·인덱스 3개)가 검증을 통과한다", () => {
   const result = validateSchemaDefinition();
   assert.deepEqual(result.problems, []);
   assert.equal(result.ok, true);
   assert.equal(result.latestVersion, LATEST_SCHEMA_VERSION);
-  assert.equal(LATEST_SCHEMA_VERSION, 2);
+  assert.equal(LATEST_SCHEMA_VERSION, 3);
 
-  assert.deepEqual([...result.tables].sort(), ["commands", "device_state", "schema_migrations"]);
+  assert.deepEqual([...result.tables].sort(), ["command_meta", "commands", "device_state", "schema_migrations"]);
   assert.deepEqual(
     result.indexes.map((index) => index.name).sort(),
     [INDEX_COMMANDS_DEVICE_ID_CREATED_AT, INDEX_COMMANDS_DEDUPE_KEY, INDEX_COMMANDS_STATUS_EXPIRES_AT].sort(),
   );
-  assert.equal(latestSchemaVersion(), 2);
+  assert.equal(latestSchemaVersion(), 3);
   assert.equal(latestSchemaVersion([]), 0);
 });
 
@@ -343,16 +343,18 @@ test("v0.9.0 — validateSchemaDefinition: 컬럼·인덱스 누락과 잘못된
 });
 
 test("v0.9.0 — pendingMigrations: 적용된 버전을 건너뛰고 버전 오름차순으로 돌려준다", () => {
-  assert.deepEqual(pendingMigrations([]).map((m) => m.version), [1, 2]);
-  assert.deepEqual(pendingMigrations([1]).map((m) => m.version), [2]);
-  assert.deepEqual(pendingMigrations([2]).map((m) => m.version), [1]);
-  assert.deepEqual(pendingMigrations([1, 2]), []);
-  assert.deepEqual(pendingMigrations(new Set([1, 2, 99])), []);
+  assert.deepEqual(pendingMigrations([]).map((m) => m.version), [1, 2, 3]);
+  assert.deepEqual(pendingMigrations([1]).map((m) => m.version), [2, 3]);
+  assert.deepEqual(pendingMigrations([2]).map((m) => m.version), [1, 3]);
+  assert.deepEqual(pendingMigrations([1, 2]).map((m) => m.version), [3]);
+  assert.deepEqual(pendingMigrations([1, 2, 3]), []);
+  assert.deepEqual(pendingMigrations(new Set([1, 2, 3, 99])), []);
 
   const statements = allSchemaStatements();
   assert.ok(statements[0].includes("schema_migrations"));
   assert.ok(statements.some((statement) => statement.includes("CREATE TABLE IF NOT EXISTS commands")));
   assert.ok(statements.some((statement) => statement.includes("CREATE TABLE IF NOT EXISTS device_state")));
+  assert.ok(statements.some((statement) => statement.includes("CREATE TABLE IF NOT EXISTS command_meta")));
   assert.ok(statements.some((statement) => statement.includes(INDEX_COMMANDS_DEDUPE_KEY)));
 });
 
@@ -451,7 +453,11 @@ test("v0.9.0 — createCommandBackend: 기본·auto(바인딩 없음)·잘못된
   const kvAutoNoBinding = createCommandBackend({ COMMAND_BACKEND: "auto" });
   assert.ok(kvAutoNoBinding instanceof KVCommandBackend);
 
-  const doBackend = createCommandBackend({ COMMAND_BACKEND: "do" });
+  // DO 1단계 안전 폴백: `do`여도 COMMAND_DO 바인딩이 없으면 KV로 남는다.
+  const doNoBinding = createCommandBackend({ COMMAND_BACKEND: "do" });
+  assert.ok(doNoBinding instanceof KVCommandBackend);
+
+  const doBackend = createCommandBackend({ COMMAND_BACKEND: "do", COMMAND_DO: fakeDoNamespace() });
   assert.ok(doBackend instanceof DOCommandBackend);
   assert.equal(doBackend.mode, "do");
 
@@ -461,10 +467,30 @@ test("v0.9.0 — createCommandBackend: 기본·auto(바인딩 없음)·잘못된
   });
   assert.ok(doAuto instanceof DOCommandBackend);
 
+  // 허용 목록 게이트: RELAY_ID가 목록에 없으면 바인딩이 있어도 KV.
+  const doNotAllowed = createCommandBackend({
+    COMMAND_BACKEND: "auto",
+    COMMAND_DO: fakeDoNamespace(),
+    RELAY_ID: "kkaba",
+    DO_RELAY_ALLOWLIST: "relay",
+  });
+  assert.ok(doNotAllowed instanceof KVCommandBackend);
+  const doAllowed = createCommandBackend({
+    COMMAND_BACKEND: "auto",
+    COMMAND_DO: fakeDoNamespace(),
+    RELAY_ID: "relay",
+    DO_RELAY_ALLOWLIST: "relay",
+  });
+  assert.ok(doAllowed instanceof DOCommandBackend);
+
   assert.equal(resolveEffectiveBackend("kv", {}), "kv");
-  assert.equal(resolveEffectiveBackend("do", {}), "do");
+  assert.equal(resolveEffectiveBackend("do", {}), "kv");
   assert.equal(resolveEffectiveBackend("auto", {}), "kv");
   assert.equal(resolveEffectiveBackend("auto", { COMMAND_DO: fakeDoNamespace() }), "do");
+  assert.equal(
+    resolveEffectiveBackend("do", { COMMAND_DO: fakeDoNamespace(), RELAY_ID: "kkaba", DO_RELAY_ALLOWLIST: "relay" }),
+    "kv",
+  );
 
   assert.equal(isDoBindingAvailable(undefined), false);
   assert.equal(isDoBindingAvailable({}), false);
@@ -593,49 +619,44 @@ test("v0.9.0 — KVCommandBackend: 결과 저장·조회·관측·기기 상태�
   assert.equal(cmdq.counts.put + results.counts.put, putBefore);
 });
 
-// ---- 5. DOCommandBackend 골격 -----------------------------------------------
+// ---- 5. DOCommandBackend (DO 1단계 구현 전 · 바인딩 없음 신호) -----------------
 
-test("v0.9.0 — DOCommandBackend: 모든 미구현 메서드가 BackendNotImplementedError(code=not_implemented)를 던진다", async () => {
+test("v0.9.0 — DOCommandBackend: COMMAND_DO 바인딩이 없으면 DO op는 DoBindingUnavailableError(code=do_binding_unavailable)", async () => {
   const backend = new DOCommandBackend({});
   assert.equal(backend.mode, "do");
   assert.equal(backend.schemaVersion, LATEST_SCHEMA_VERSION);
   assert.equal(backend.objectName, "default");
+  assert.equal(backend.hasBinding(), false);
 
-  const asyncCalls: Array<[string, () => Promise<unknown>]> = [
+  const doCalls: Array<[string, () => Promise<unknown>]> = [
     ["enqueueCommand", () => backend.enqueueCommand(makeCommand("x"))],
     ["takeNextCommand", () => backend.takeNextCommand()],
     ["queueLength", () => backend.queueLength()],
     ["getCommand", () => backend.getCommand("x")],
     ["getDeviceState", () => backend.getDeviceState()],
     ["saveResult", () => backend.saveResult(makeResult("x"))],
-    ["readResult", () => backend.readResult("x")],
-    ["readResultWithSource", () => backend.readResultWithSource("x")],
-    ["readStatus", () => backend.readStatus()],
     ["pauseQueue", () => backend.pauseQueue("default", "needs_login")],
     ["resumeQueue", () => backend.resumeQueue("default")],
   ];
 
-  for (const [feature, call] of asyncCalls) {
+  for (const [feature, call] of doCalls) {
     await assert.rejects(
       call,
       (error: unknown) => {
-        assert.ok(error instanceof BackendNotImplementedError, `${feature}: BackendNotImplementedError`);
-        assert.equal(error.code, "not_implemented");
-        assert.equal(error.feature, feature);
+        assert.ok(error instanceof DoBindingUnavailableError, `${feature}: DoBindingUnavailableError`);
+        assert.equal(error.code, "do_binding_unavailable");
         return true;
       },
-      `${feature}는 not_implemented를 던져야 한다`,
+      `${feature}는 바인딩 없음 신호를 내야 한다`,
     );
   }
 
-  const isNotImplemented = (feature: string) => (error: unknown) => {
-    assert.ok(error instanceof BackendNotImplementedError);
-    assert.equal(error.code, "not_implemented");
-    assert.equal(error.feature, feature);
-    return true;
-  };
-  assert.throws(() => backend.recordPoll(1), isNotImplemented("recordPoll"));
-  assert.throws(() => backend.recordResult(1, { ok: true }), isNotImplemented("recordResult"));
+  // 관측은 아이솔레이트 메모리만 쓰므로 바인딩 없이도 동작한다(저장소 호출 0회).
+  assert.doesNotThrow(() => backend.recordPoll(1, { returnedCommand: false }));
+  assert.doesNotThrow(() => backend.recordResult(2, { ok: true }));
+  const status = await backend.readStatus(3);
+  assert.equal(status.lastPollAt, 1);
+  assert.equal(status.lastCommandFinishedAt, 2);
 });
 
 test("v0.9.0 — DOCommandBackend: 단일 DO 객체(기본 이름 default)와 COMMAND_DO 바인딩 감지", () => {
@@ -710,13 +731,13 @@ test("v0.9.0 (sqlite) — 마이그레이션 적용·재적용이 안전하고 �
   }
   const db = new sqlite.DatabaseSync(":memory:");
   try {
-    assert.deepEqual(applyMigrations(db), [1, 2]);
+    assert.deepEqual(applyMigrations(db), [1, 2, 3]);
     assert.deepEqual(applyMigrations(db), [], "이미 적용한 마이그레이션은 다시 실행하지 않는다");
     assert.deepEqual(
       (db.prepare("SELECT version, name FROM schema_migrations ORDER BY version").all() as { version: number; name: string }[]).map(
         (row) => `${row.version}:${row.name}`,
       ),
-      ["1:create_commands", "2:create_device_state"],
+      ["1:create_commands", "2:create_device_state", "3:create_command_meta"],
     );
 
     // 모든 스키마 문장은 IF NOT EXISTS라 두 번째 실행도 오류 없이 지나간다.
@@ -725,7 +746,7 @@ test("v0.9.0 (sqlite) — 마이그레이션 적용·재적용이 안전하고 �
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as { name: string }[]).map(
       (row) => row.name,
     );
-    assert.deepEqual(tables, ["commands", "device_state", "schema_migrations"]);
+    assert.deepEqual(tables, ["command_meta", "commands", "device_state", "schema_migrations"]);
 
     interface ColumnInfo {
       name: string;
