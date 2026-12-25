@@ -58,6 +58,7 @@ python3 worker.py                   # 상시 실행
 | `modules/ddalkak_watcher.py` | 공식 `https://ddalkak.work/events.json` 감시, `requires.*` 5종 필터, `exclude_expired`, retry-safe `seen_ids` (기본 활성) |
 | `modules/notion_watcher.py` | Notion 페이지/댓글 읽기 전용 감시 (**기본 비활성**, `NOTION_TOKEN`+`page_ids` 설정 시 활성) — 1호 `s21-notion-watcher` 자리 |
 | `modules/site_health.py` | 라이브 URL(option-pro·kkabi-office·rx-receipt·contact) HTTPS 상태 코드·지연·연속 실패 알림 (기본 활성, SSRF 가드) |
+| `modules/web_qa.py` | **정적 웹 QA (기본 비활성, 0토큰)** — 페이지 GET · 같은 allow_hosts 의 `href`/`src` HEAD 점검(405/403 시 소량 GET 폴백) · 과대 이미지(`Content-Length` > `max_image_bytes`, 기본 1.5MB) · `forbidden_patterns`(보이는 텍스트 노드만, `<script>`·`<style>`·주석·속성 제외) · 안정 `dedupe_key` · compact 2줄 |
 | `security.py` | `SecretRedactor`, SSRF 가드(HTTPS/allow_hosts/IP·사설망 차단/DNS/리다이렉트 매 홉 검증), 안전 HTTP 전송 |
 | `auto_update.py` | 하드닝 자동 업데이트 (기본 비활성, `ref` 항상 필수, 다운그레이드 차단, 1시간 쿨다운, SHA-256, zip `VERSION` 대조, 스테이징 테스트, 원자적 교체·롤백) |
 | `command_runner.py` | 공유 제어판 허용 명령 실행기 (화이트리스트 + idempotent 처리 기록) |
@@ -299,7 +300,30 @@ https://narcion-spec.github.io/option-pro/ | event=down latency_ms=0.1
 
 ---
 
-## 8. 테스트
+## 8. 정적 웹 QA 모듈 (`modules/web_qa.py` — 기본 비활성 · 0토큰)
+
+고객에게 보여 주는 정적 사이트를 읽기 전용으로 점검합니다. LLM·외부 유료 API 호출 0건,
+Python 표준 라이브러리(`html.parser`·`re`·`urllib`)만 사용합니다.
+기본값은 **`enabled: false`** 이고, `config.example.json` 의 `modules.web_qa` 가 예시입니다.
+
+- **공개 호스트 한정**: `allow_hosts` 기본값은 `narcion-spec.github.io`, `narcionv-dev.github.io` 두 개뿐입니다.
+  모든 요청은 `security.validate_public_url(..., allow_hosts=..., check_dns=True)` / `follow_safe_request` 를 통과해야 하며,
+  HTML 페이지 GET 뿐 아니라 `HEAD`/`GET` 자산 점검과 리다이렉트 매 홉도 같은 SSRF 가드를 거칩니다.
+- **점검 항목** (target = `name`, `url`, 선택 `forbidden_patterns`, `max_image_bytes`, `check_assets`):
+  1. HTML 페이지 GET — 크기 상한 `max_html_bytes`(기본 2MB)·`timeout_seconds`(기본 10초, 상한 60) 제한. HTTP 400+ / 네트워크 오류 / SSRF 차단은 이슈로 보고.
+  2. 페이지 안 `href`/`src` 중 **같은 `allow_hosts`** 의 상대/절대 링크만(중복 제거, `#`·`mailto:`·`javascript:`·외부 호스트·비HTTPS 제외) 최대 `max_links`(기본 20)개를 `HEAD` 로 점검 — 403/405 면 `Range: bytes=0-0` 소량 GET 폴백 → 404/5xx 깨진 링크·이미지 탐지.
+  3. 이미지(`img src`·`srcset`) 크기(`Content-Length` 또는 `Content-Range` 총량)가 `max_image_bytes`(기본 1,500,000B) 초과 → 과대 이미지 경고.
+  4. `forbidden_patterns`(예: 달러 금액 표기 `\$\s*\d`) 는 **실제 보이는 텍스트 노드에서만** 검사 — `<script>`·`<style>` 내부 코드, HTML 주석, 태그 속성은 제외(JS 템플릿 문자열 `$` 오탐 방지). `&#36;` 같은 charref 는 보이는 `$` 로 디코드됨.
+- **알림·중복 억제**: 문제 집합의 결정적 시그니처로 `web_qa:<name>:issues:<sig>:<bucket>` 키를 만듭니다(시간 버킷은 `dedupe_bucket_seconds`, 기본 3600).
+  문제가 그대로면 알림 0건, 발송 성공은 `on_alerts_sent` 로 기록해 미발송 알림은 같은 키로 재시도, 해결되면 `web_qa:<name>:recovered:<issue_since>` 로 복구 알림 1회.
+  상태가 유실돼도 같은 버킷 안에서는 키가 같아 worker-level dedupe(`state.dedupe.keys`)가 중복 발송을 막습니다.
+- **`format_mode: "compact"`** → `[🧪 QA ISSUE] 이름 — 문제 N건 · 핵심 1줄` / `URL | issues=.. broken=.. image=.. pattern=.. page=..` 2줄 고정(복구는 `[✅ QA OK]`).
+  모든 알림 본문은 `SecretRedactor` 로 비밀값을 `***` 로 마스킹한 뒤 내보냅니다.
+- **실행**: `python3 worker.py --status` 의 모듈 목록에 `web_qa` 가 표시되고, 켜면 `--once`/`--dry-run --once` 와 제어판 `run_module {"module":"web_qa"}` 로 실행됩니다.
+
+---
+
+## 9. 테스트
 
 ```bash
 python3 -m py_compile *.py modules/*.py
@@ -311,5 +335,7 @@ python3 -m unittest discover -s tools/s21-worker -v
 github_watcher backoff sleep(주입·상한·기본 time.sleep), 텔레그램 poll timeout 전달·클램프,
 허용 명령 검증, 비인가 `chat_id` 거부, AI 브리지 기본 비활성 및 활성화된 `ask_llm`/`handoff` 호출 경로,
 비밀값 가리기, atomic 상태 저장, PR-T3(2줄 고정 포맷·compact digest 1메시지·`site_health` 안정 dedupe key·코드포인트/emoji 안전 절단·
-비밀값 마스킹·unchanged 0건·worker dedupe 캐시 상한/TTL·opt-in AI 요약·기본 포맷 하위 호환)을 포함합니다.
-현재 테스트 수: 기존 193 + PR-T3 41 = **234**.
+비밀값 마스킹·unchanged 0건·worker dedupe 캐시 상한/TTL·opt-in AI 요약·기본 포맷 하위 호환),
+웹 QA(정상/404·5xx 깨진 링크·이미지, HEAD→GET 폴백, 과대 이미지, `<script>`·`<style>` 내 `$` 무오탐 vs 보이는 `$` 탐지,
+SSRF/리다이렉트 차단, 안정 dedupe_key·상태 유실·재시도·복구, compact 2줄, worker 통합)을 포함합니다.
+현재 테스트 수: 기존 193 + PR-T3 41 + 웹 QA 44 = **278**.

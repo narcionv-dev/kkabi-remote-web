@@ -45,6 +45,7 @@ from modules.formatting import (
 from modules.github_watcher import GitHubWatcherModule
 from modules.notion_watcher import NotionWatcherModule
 from modules.site_health import SiteHealthModule, check_single_url
+from modules.web_qa import WebQaModule
 
 VERSION = "2.1.0"
 KST = timezone(timedelta(hours=9))
@@ -78,6 +79,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "ddalkak_watcher": {"enabled": True, "interval_seconds": 1800},
         "notion_watcher": {"enabled": False, "interval_seconds": 300, "page_ids": []},
         "site_health": {"enabled": True, "interval_seconds": 300},
+        "web_qa": {"enabled": False, "interval_seconds": 3600, "targets": []},
     },
     "security": {"allow_hosts": ["narcion-spec.github.io", "narcionv-dev.github.io", "ddalkak.work"]},
     "commands": {"enabled": True, "commands_file": "commands.json"},
@@ -230,6 +232,7 @@ class Worker:
             "ddalkak_watcher": DdalkakWatcherModule(self.env, **common),
             "notion_watcher": NotionWatcherModule(self.env, **common),
             "site_health": SiteHealthModule(self.env, **common),
+            "web_qa": WebQaModule(self.env, **common),
         }
 
     def _build_llm_client(self) -> Optional[llm_client.LLMClient]:
