@@ -3,7 +3,7 @@
 
 `TELEGRAM_CHAT_ID` 로 설정된 단 하나의 채팅에서 온 명령만 처리한다.
 허용 명령: /status, /digest, /ddalkak, /check <url>, /pause, /resume, /ask <질문>, /handoff <메시지>,
-/toggle <module> on|off
+/toggle <module> on|off, /setkey <provider> <api_key> [model] | off
 - 다른 chat_id 에서 온 업데이트는 조용히 무시한다 (핸들러 호출 없음).
 - 봇 토큰이 포함된 URL 은 로그에 남기지 않는다 (예외는 타입만).
 - getUpdates offset 을 상태에 저장해 같은 업데이트를 다시 처리하지 않는다.
@@ -22,8 +22,8 @@ TELEGRAM_MAX_CHARS = 4096
 MAX_POLL_TIMEOUT_SECONDS = 50
 
 ALLOWED_BOT_COMMANDS = ("status", "digest", "ddalkak", "check", "pause", "resume",
-                        "ask", "handoff", "toggle")
-ARG_BOT_COMMANDS = ("check", "pause", "ask", "handoff", "toggle")
+                        "ask", "handoff", "toggle", "setkey")
+ARG_BOT_COMMANDS = ("check", "pause", "ask", "handoff", "toggle", "setkey")
 
 
 def clamp_poll_timeout(value: Any, *, default: float = 0.0) -> int:
@@ -125,6 +125,22 @@ class TelegramCommandBot:
         })
         return data is not None
 
+    def delete_message(self, message_id: Any) -> bool:
+        """원본 메시지 삭제 (best-effort). 봇 토큰·키를 로그에 남기지 않는다."""
+        if not self.configured or isinstance(message_id, bool):
+            return False
+        try:
+            mid = int(message_id)
+        except (TypeError, ValueError):
+            return False
+        data = self._post("deleteMessage", {"chat_id": self._chat_id, "message_id": mid},
+                          timeout=min(self.timeout, 10))
+        return data is not None
+
+    def is_authorized_chat(self, chat_id: Any) -> bool:
+        """허용된 TELEGRAM_CHAT_ID 인지 (핸들러 내부 재검증용)."""
+        return bool(self._chat_id) and str(chat_id or "").strip() == self._chat_id
+
     def _authorized(self, update: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(update, dict):
             return None
@@ -142,7 +158,8 @@ class TelegramCommandBot:
     def _help_text(self) -> str:
         return (
             "허용 명령: /status · /digest · /ddalkak · /check <url> · /pause · /resume · "
-            "/ask <질문> · /handoff <메시지> · /toggle <module> on|off"
+            "/ask <질문> · /handoff <메시지> · /toggle <module> on|off · "
+            "/setkey <provider> <api_key> [model] | off"
         )
 
     def dispatch(self, message: Dict[str, Any], dispatchers: Dict[str, Callable[..., str]]) -> Tuple[bool, str]:
@@ -157,7 +174,10 @@ class TelegramCommandBot:
         if handler is None:
             return True, "해당 명령을 처리할 수 없어요."
         try:
-            if command in ARG_BOT_COMMANDS:
+            if command == "setkey":
+                # /setkey 는 원본 메시지 삭제를 위해 message 전체(message_id 포함)를 받는다.
+                reply = handler(arg, message)
+            elif command in ARG_BOT_COMMANDS:
                 reply = handler(arg)
             else:
                 reply = handler()

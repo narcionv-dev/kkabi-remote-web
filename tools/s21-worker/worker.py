@@ -3,7 +3,7 @@
 
 - 활성 모듈을 주기(interval_seconds)에 맞춰 실행하고, 알림은 텔레그램으로 보낸다.
 - 공유 제어판 commands.json 의 허용 명령을 처리한다 (command_runner.py).
-- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle).
+- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey).
 - 선택적 안전 자동 업데이트 (기본 비활성, auto_update.py).
 - 선택적 원격 스위치 (기본 비활성, remote_config.py) — 공개 remote-config.json 의 허용 키만 반영.
 - 선택적 AI 브리지 경로: `ask_llm` / `handoff` (기본 비활성 — LLM_API_KEY·HANDOFF_ENABLED 설정 시에만).
@@ -38,6 +38,7 @@ import ai_handoff
 import command_runner
 import llm_client
 import remote_config
+import setkey
 import telegram_bot
 from modules.base import Alert, ModuleError
 from modules.ddalkak_watcher import DdalkakWatcherModule
@@ -150,6 +151,7 @@ class Worker:
     def __init__(self, config: Dict[str, Any], env: Dict[str, Any], base_dir: Path, *,
                  state_path: Optional[Path] = None,
                  commands_path: Optional[Path] = None,
+                 env_path: Optional[Path] = None,
                  modules: Optional[Dict[str, Any]] = None,
                  transport: Any = None,
                  now_fn: Optional[Callable[[], float]] = None,
@@ -161,6 +163,7 @@ class Worker:
         self.env = env
         self.base_dir = Path(base_dir)
         self.state_path = Path(state_path) if state_path else self.base_dir / "state.json"
+        self.env_path = Path(env_path) if env_path else self.base_dir / ".env"
         cmd_cfg = config.get("commands") if isinstance(config.get("commands"), dict) else {}
         self.commands_enabled = cmd_cfg.get("enabled", True) is not False
         if commands_path is not None:
@@ -173,6 +176,7 @@ class Worker:
         self.sleep_fn = sleep_fn or time.sleep
         self.resolver = resolver
         self.dry_run = dry_run
+        self._log_sink = log
         self.redactor_log = make_safe_logger(log, env)
         self.log = self.redactor_log
         self.redactor = SecretRedactor(collect_env_secrets(self.env))
@@ -300,6 +304,69 @@ class Worker:
             self.save()
         ok = result.status in ("sent", "partial")
         return ok, f"handoff: {result.status} — {result.message}"
+
+    def _reload_after_setkey(self) -> None:
+        """env 가 바뀐 직후 메모리 redactor · log · LLMClient 를 새 설정으로 교체한다(재시작 불필요)."""
+        self.redactor = SecretRedactor(collect_env_secrets(self.env))
+        self.redactor_log = make_safe_logger(self._log_sink, self.env)
+        self.log = self.redactor_log
+        bot = getattr(self, "bot", None)
+        if bot is not None:
+            bot.log = self.log
+        self.llm_client = self._build_llm_client()
+
+    def apply_setkey(self, arg: str) -> Tuple[bool, str, Optional[str]]:
+        """텔레그램 /setkey 처리 — (.env 원자적 갱신 + 메모리 즉시 반영).
+
+        (ok, reply, detail) 를 돌려준다. detail 은 괄호 안에 붙일 짧은 설명(키 길이 등)이며
+        API 키 원문·앞자리는 응답·로그·상태 어디에도 넣지 않는다.
+        """
+        try:
+            request = setkey.parse_setkey_args(arg)
+        except setkey.SetKeyError as exc:
+            return False, f"❌ {exc}", None
+        if request.action == "usage":
+            return True, setkey.USAGE_TEXT, None
+        if request.action == "off":
+            try:
+                setkey.disable_llm_key(self.env_path)
+            except setkey.SetKeyError as exc:
+                return False, f"❌ {exc}", None
+            self.env["LLM_API_KEY"] = ""
+            self._reload_after_setkey()
+            return True, "✅ LLM 키 비활성화 완료 — /ask 비활성", None
+        provider = request.provider
+        model = setkey.resolve_model(provider, request.model, self.env)
+        try:
+            setkey.save_llm_config(self.env_path, provider, request.api_key, model)
+        except setkey.SetKeyError as exc:
+            return False, f"❌ {exc}", None
+        self.env["LLM_PROVIDER"] = provider
+        self.env["LLM_MODEL"] = model
+        self.env["LLM_API_KEY"] = request.api_key
+        self._reload_after_setkey()
+        detail = f"키 길이 {len(request.api_key)}자"
+        if not self.llm_enabled():
+            detail += " · LLM 초기화 확인 필요"
+        return True, f"✅ LLM 설정 완료: {provider} / {model}", detail
+
+    def handle_setkey_message(self, arg: str, message: Dict[str, Any]) -> str:
+        """텔레그램 /setkey 디스패처 — 원본 메시지 삭제 · 채팅 재검증 · 키 비노출."""
+        msg = message if isinstance(message, dict) else {}
+        chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+        if not self.bot.is_authorized_chat(chat.get("id")):
+            return "⛔ 허용되지 않은 채팅입니다."
+        has_payload = bool(str(arg or "").strip())
+        deleted = False
+        if has_payload:
+            # 키가 섞여 있을 수 있는 메시지는 처리 즉시 best-effort 삭제한다.
+            deleted = self.bot.delete_message(msg.get("message_id"))
+        _ok, reply, detail = self.apply_setkey(arg)
+        if has_payload:
+            deletion = "원본 메시지 삭제 완료" if deleted else "메시지 삭제 실패 — 직접 삭제 권장"
+            inside = f"{detail} · {deletion}" if detail else deletion
+            reply = f"{reply} ({inside})"
+        return self.redactor.redact(reply)
 
     def now(self) -> float:
         return float(self.now_fn())
@@ -757,9 +824,13 @@ class Worker:
             _ok, message = self.toggle_module(parts[0], parts[1].lower() == "on")
             return message
 
+        def setkey_cmd(arg: str, message: Dict[str, Any]) -> str:
+            return self.handle_setkey_message(arg, message)
+
         return {"status": status, "digest": digest, "ddalkak": ddalkak,
                 "check": check, "pause": pause, "resume": resume,
-                "ask": ask, "handoff": handoff, "toggle": toggle}
+                "ask": ask, "handoff": handoff, "toggle": toggle,
+                "setkey": setkey_cmd}
 
     def telegram_enabled(self) -> bool:
         cfg = self.config.get("telegram_commands")
@@ -1056,7 +1127,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     worker = Worker(
         config, env, base_dir, state_path=state_path, commands_path=commands_path,
-        log=log, dry_run=args.dry_run,
+        env_path=env_path, log=log, dry_run=args.dry_run,
     )
 
     if args.status:

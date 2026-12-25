@@ -67,6 +67,7 @@ python3 worker.py                   # 상시 실행
 | `llm_client.py` | 선택 AI 브리지 — OpenAI 호환 / Gemini REST (키 없으면 비활성). `worker.py` 의 `ask_llm` 경로(텔레그램 `/ask`, commands.json `ask_llm`)로만 호출 |
 | `ai_handoff.py` | 선택 `[S21일꾼]` 핸드오프 포스터 — Notion 댓글 / GitHub 이슈·PR 댓글 (기본 비활성). `worker.py` 의 `post_handoff` 경로(텔레그램 `/handoff`, commands.json `handoff`)로만 호출 |
 | `storage.py` | `.env` 파싱, 원자적 JSON 상태 저장(`tmp` → `fsync` → `os.replace`) |
+| `setkey.py` | 텔레그램 `/setkey` 용 `.env` 원자적 갱신(임시 파일 `O_EXCL`·`0o600` → `os.replace`, `LLM_PROVIDER`·`LLM_MODEL`·`LLM_API_KEY` 만 수정, 나머지 줄 원문 보존) |
 | `config.example.json` / `.env.example` / `manifest.example.json` / `commands.example.json` / `remote-config.example.json` | 예시 설정 |
 | `test_*.py` | 오프라인 `unittest` 모음 |
 
@@ -175,6 +176,9 @@ python3 worker.py                   # 상시 실행
 | `/ask <질문>` | (선택 AI 브리지) `LLM_API_KEY` 가 있을 때만 LLM 호출. 없으면 비활성 안내 |
 | `/handoff <메시지>` | (선택 핸드오프) `HANDOFF_ENABLED=true` + 대상·토큰이 있을 때만 게시. 없으면 비활성 안내 |
 | `/toggle <module> on|off` | 허용된 모듈의 `enabled` 즉시 켜기/끄기 (`state.json → module_toggles`, 재시작에도 유지) |
+| `/setkey <provider> <api_key> [model]` · `/setkey off` | (허용된 `TELEGRAM_CHAT_ID` 전용) LLM 키를 `.env` 에 원자적 저장(0o600)하고 재시작 없이 즉시 반영 · 원본 메시지 자동 삭제 |
+
+- ⚠️ `/setkey` 의 키는 텔레그램 대화방에 **평문으로 전송**되므로 원본 메시지 삭제 실패·기기/계정 노출에 주의하고, 노출이 의심되면 발급처에서 키를 바로 폐기·재발급하세요.
 
 - `telegram_commands.poll_timeout_seconds`(기본 25초)는 `getUpdates` long-polling `timeout` 으로 전달되며 **0~50초**로 클램프됩니다. HTTP 타임아웃은 `max(봇 타임아웃 25초, poll timeout + 5초)`입니다.
 - `/ask`·`/handoff` 는 허용된 `TELEGRAM_CHAT_ID` 채팅에서 온 메시지에만 반응하며, 기본 비활성 상태에서는 네트워크 호출 없이 “비활성” 안내만 답합니다.
@@ -350,7 +354,8 @@ ISSUE→RECOVERED→재발 cycle 키·부분 상태 유실·worker dedupe, `<scr
 SSRF/리다이렉트 차단, 안정 dedupe_key·재시도·복구, compact 2줄, worker 통합)을 포함합니다.
 원격 스위치(허용 키 화이트리스트·금지 키 문서 전체 거부·HTTPS/allow_hosts/SSRF 가드·상태 저장·재시작 이어받기·
 /toggle 허용 목록·`--status` 원격 설정 줄·`web_qa` 공존)을 포함합니다.
-현재 테스트 수: 기존 193 + PR-T3 41 + 웹 QA 44 + 웹 QA 리뷰 반영 25 + 웹 QA 차단결함 회귀 4 + 웹 QA 2차 리뷰 반영 4 + 웹 QA 3차 리뷰 반영 2 + 웹 QA 최종 리뷰 반영 2 + 원격 스위치 25 = **340**.
+현재 테스트 수: 기존 193 + PR-T3 41 + 웹 QA 44 + 웹 QA 리뷰 반영 25 + 웹 QA 차단결함 회귀 4 + 웹 QA 2차 리뷰 반영 4 + 웹 QA 3차 리뷰 반영 2 + 웹 QA 최종 리뷰 반영 2 + 원격 스위치 25 + `/setkey` 19 = **359**.
+`/setkey`(기본 모델·커스텀 모델·`openai-compatible` 기존 모델 유지·`off` 해제·2줄 사용법·주입 거부·미지원 provider·비인가 chat_id·`deleteMessage` 실패 시에도 저장/비노출·쓰기 실패 비노출·0o600 원자 저장·CRLF/주석 보존·즉시 반영)을 포함합니다.
 
 ---
 

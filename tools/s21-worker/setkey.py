@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""setkey.py — 텔레그램 `/setkey` 명령용 LLM 키 설정 (표준 라이브러리만).
+
+- 허용 provider: `gemini` · `openai` · `openai-compatible` (소문자 정규화)
+- 기본 모델: `gemini` → `gemini-2.5-flash`, `openai` → `gpt-4o-mini`
+  (`openai-compatible` 은 지정 모델 > 기존 `LLM_MODEL` > `gpt-4o-mini`)
+- `.env` 는 같은 디렉터리의 임시 파일(`os.O_CREAT | os.O_EXCL | os.O_WRONLY`, mode `0o600`)에
+  쓰고 `os.replace()` 로 원자적 교체한다.
+- `LLM_PROVIDER` · `LLM_MODEL` · `LLM_API_KEY` 줄만 갱신하고 다른 모든 줄(주석·토큰·chat_id 등)은
+  원문 그대로 보존한다.
+- 반환값·예외 메시지·로그에 API 키 원문을 담지 않는다.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+ALLOWED_PROVIDERS = ("gemini", "openai", "openai-compatible")
+DEFAULT_MODELS = {"gemini": "gemini-2.5-flash", "openai": "gpt-4o-mini"}
+FALLBACK_MODEL = DEFAULT_MODELS["openai"]
+ENV_KEYS = ("LLM_PROVIDER", "LLM_MODEL", "LLM_API_KEY")
+MAX_KEY_LENGTH = 512
+MAX_MODEL_LENGTH = 128
+# API 키·모델 이름은 공백/개행/제어문자/따옴표 없이 이 문자들만 허용한다.
+API_KEY_PATTERN = re.compile(r"^[A-Za-z0-9._+\-=/]+$")
+MODEL_PATTERN = re.compile(r"^[A-Za-z0-9._:/\-]+$")
+
+USAGE_TEXT = (
+    "사용법: /setkey <provider> <api_key> [model]\n"
+    "/setkey off — LLM 키 비활성화 (provider: gemini, openai, openai-compatible)"
+)
+
+
+class SetKeyError(Exception):
+    """`/setkey` 입력/저장 오류. 메시지에 API 키 원문을 담지 않는다."""
+
+
+@dataclass
+class SetKeyRequest:
+    action: str  # "usage" | "off" | "set"
+    provider: str = ""
+    api_key: str = ""
+    model: Optional[str] = None
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _has_whitespace(value: str) -> bool:
+    return any(ch.isspace() for ch in value)
+
+
+def parse_setkey_args(arg: Any) -> SetKeyRequest:
+    """`/setkey` 뒤 인자 문자열을 검증한다. 잘못된 입력은 SetKeyError(비밀값 미포함)."""
+    raw = arg if isinstance(arg, str) else ""
+    if _has_control_chars(raw):
+        raise SetKeyError("개행·제어문자는 사용할 수 없습니다.")
+    stripped = raw.strip()
+    if not stripped:
+        return SetKeyRequest(action="usage")
+    parts = stripped.split(" ")
+    first = parts[0].lower()
+    if first == "off":
+        if len(parts) != 1:
+            raise SetKeyError("사용법이 올바르지 않습니다.\n" + USAGE_TEXT)
+        return SetKeyRequest(action="off")
+    if len(parts) == 1:
+        if first in ALLOWED_PROVIDERS:
+            raise SetKeyError("API 키가 비어 있습니다.")
+        raise SetKeyError("지원하지 않는 provider 입니다. 허용: gemini, openai, openai-compatible")
+    if len(parts) > 3:
+        raise SetKeyError("인자가 너무 많습니다.\n" + USAGE_TEXT)
+    provider = first
+    if provider not in ALLOWED_PROVIDERS:
+        raise SetKeyError("지원하지 않는 provider 입니다. 허용: gemini, openai, openai-compatible")
+    api_key = parts[1]
+    if (not api_key or _has_whitespace(api_key) or _has_control_chars(api_key)
+            or not API_KEY_PATTERN.match(api_key) or len(api_key) > MAX_KEY_LENGTH):
+        raise SetKeyError("API 키 형식이 올바르지 않습니다 (공백·개행·제어문자 불가).")
+    model = parts[2] if len(parts) == 3 else None
+    if model is not None:
+        if (not model or _has_whitespace(model) or _has_control_chars(model)
+                or not MODEL_PATTERN.match(model) or len(model) > MAX_MODEL_LENGTH):
+            raise SetKeyError("모델 이름 형식이 올바르지 않습니다.")
+    return SetKeyRequest(action="set", provider=provider, api_key=api_key, model=model)
+
+
+def resolve_model(provider: str, model: Optional[str],
+                  existing_env: Optional[Dict[str, Any]] = None) -> str:
+    """지정 모델 > provider 기본 모델 > (openai-compatible) 기존 LLM_MODEL > gpt-4o-mini."""
+    if model:
+        return model
+    if provider in DEFAULT_MODELS:
+        return DEFAULT_MODELS[provider]
+    existing = str((existing_env or {}).get("LLM_MODEL") or "").strip()
+    if (existing and not _has_whitespace(existing) and not _has_control_chars(existing)
+            and MODEL_PATTERN.match(existing) and len(existing) <= MAX_MODEL_LENGTH):
+        return existing
+    return FALLBACK_MODEL
+
+
+def env_line_key(line: str) -> Optional[str]:
+    """KEY=VALUE 줄에서 KEY 를 뽑는다. 주석·빈 줄·형식 밖 줄은 None."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    if stripped.startswith("export "):
+        stripped = stripped[len("export "):].lstrip()
+    if "=" not in stripped:
+        return None
+    key = stripped.split("=", 1)[0].strip()
+    return key or None
+
+
+def update_env_text(text: str, updates: Dict[str, str], *, append_missing: bool = True) -> str:
+    """updates 에 있는 KEY 줄만 바꾸고 나머지 줄은 원문 그대로 둔다(중복 KEY 줄은 하나로)."""
+    if not text:
+        if not append_missing:
+            return ""
+        return "".join(f"{key}={value}\n" for key, value in updates.items())
+    default_eol = "\n"
+    for line in text.splitlines(keepends=True):
+        if line.endswith("\r\n"):
+            default_eol = "\r\n"
+        break
+    out = []
+    seen = set()
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        ending = line[len(body):]
+        key = env_line_key(body)
+        if key is not None and key in updates:
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(f"{key}={updates[key]}{ending or default_eol}")
+        else:
+            out.append(line)
+    missing = [key for key in updates if key not in seen]
+    if append_missing and missing:
+        if out and not out[-1].endswith(("\n", "\r")):
+            out[-1] = out[-1] + default_eol
+        for key in missing:
+            out.append(f"{key}={updates[key]}{default_eol}")
+    return "".join(out)
+
+
+def read_env_text(path: Any) -> str:
+    target = Path(path)
+    try:
+        if not target.exists():
+            return ""
+        return target.read_text(encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        raise SetKeyError(f".env 읽기 실패: {type(exc).__name__}") from None
+
+
+def atomic_write_env(path: Any, content: str) -> None:
+    """같은 디렉터리 임시 파일(O_EXCL, 0o600)에 쓰고 os.replace 로 교체한다."""
+    target = Path(path)
+    parent = target.parent if str(target.parent) not in ("", ".") else Path(".")
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise SetKeyError(f".env 디렉터리 생성 실패: {type(exc).__name__}") from None
+    tmp: Optional[Path] = None
+    fd = -1
+    for _ in range(8):
+        candidate = parent / f".{target.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+        try:
+            fd = os.open(str(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            tmp = candidate
+            break
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise SetKeyError(f".env 임시 파일 생성 실패: {type(exc).__name__}") from None
+    if tmp is None or fd < 0:
+        raise SetKeyError(".env 임시 파일 생성 실패")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, target)
+    except OSError as exc:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise SetKeyError(f".env 저장 실패: {type(exc).__name__}") from None
+
+
+def save_llm_config(env_path: Any, provider: str, api_key: str, model: str) -> None:
+    """LLM_PROVIDER · LLM_MODEL · LLM_API_KEY 만 갱신한다(다른 줄 원문 보존)."""
+    if provider not in ALLOWED_PROVIDERS:
+        raise SetKeyError("지원하지 않는 provider 입니다. 허용: gemini, openai, openai-compatible")
+    text = read_env_text(env_path)
+    updates = {"LLM_PROVIDER": provider, "LLM_MODEL": model, "LLM_API_KEY": api_key}
+    atomic_write_env(env_path, update_env_text(text, updates))
+
+
+def disable_llm_key(env_path: Any) -> bool:
+    """LLM_API_KEY 줄만 비운다. 줄이 없으면 파일을 건드리지 않는다."""
+    text = read_env_text(env_path)
+    if not text:
+        return False
+    new_text = update_env_text(text, {"LLM_API_KEY": ""}, append_missing=False)
+    if new_text == text:
+        return False
+    atomic_write_env(env_path, new_text)
+    return True
