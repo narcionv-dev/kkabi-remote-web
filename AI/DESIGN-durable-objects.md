@@ -3,7 +3,7 @@
 - 대상 저장소: `narcionv-dev/kkabi-remote-web`
 - 기준 커밋: `9cff71b` (`main`, PR #14 `v0.8.0` 병합 상태, 2026-12-23 확인)
 - 작성일: 2026-12-23
-- 상태: **PR 3 설계 문서 + 스키마·인터페이스 골격** — PR 4~8에서 순차 구현
+- 상태: **PR 3 스키마·인터페이스 골격(병합) → DO 1단계 구현(2026-12-25, §11)** — relay 1대 선전환 준비, 실배포 전(기본 KV)
 - 관련 파일: `worker/src/backend/types.ts`, `worker/src/backend/do-schema.ts`, `worker/src/backend/kv-backend.ts`, `worker/src/backend/do-backend.ts`, `worker/src/backend/factory.ts`, `worker/test/do-schema.test.ts`
 
 ---
@@ -421,3 +421,51 @@ new_classes = ["CommandQueueDO"]
 - **Duration 128MB 가정**: 24시간 활성 시 단일 DO 1개가 85%를 쓰는 계산이다. 실제 청구는 활성 시간과 eviction에 따르지만, 무료 한도 안에 머물려면 **객체를 늘리지 않는다**.
 - **KV 어댑터의 비대칭**: `getCommand`·`getDeviceState`·`pauseQueue`/`resumeQueue`는 KV 모드에서 제한적이다(`unsupported`·근사치). DO 전환 전 기능은 이 예외를 전제로 설계한다.
 - **타입·테스트 환경**: `node:sqlite`는 Node 22.5+ 실험 기능으로 실행 시 `ExperimentalWarning`을 stderr에 내지만 테스트 결과에 영향이 없다. 내장 SQLite가 없거나 차단된 런타임에서는 SQLite 실행 테스트 3건이 skip된다.
+
+---
+
+## 11. DO 1단계 구현 노트 (2026-12-25, `feat/worker-do-relay-stage1`)
+
+PR 3 골격 위에 **relay 1대 선전환 준비**를 구현했다. `app/`·`tools/`·`.github/`·`contracts/` 0줄 변경. 실배포·Cloudflare 계정 변경은 하지 않았다.
+
+### 11.1 파일과 배선
+
+| 파일 | 내용 |
+| --- | --- |
+| `worker/src/backend/command-queue-do.ts` (신규) | `CommandQueueSql`(`SqlStorage`만 의존하는 SQL 로직) + `CommandQueueDO`(`DurableObject`, 내부 JSON op `POST /op`) |
+| `worker/src/backend/do-backend.ts` | `DOCommandBackend` 구현 — DO stub 내부 op 호출, 결과·관측은 KV/아이솔레이트 메모리 그대로. 바인딩이 없으면 `DoBindingUnavailableError`(code `do_binding_unavailable`) |
+| `worker/src/backend/factory.ts` | 옵트인 게이트 `resolveBackendSelection` — 기본 KV, 바인딩 없음·허용 목록 밖은 KV 폴백(`do_binding_missing`·`do_relay_not_allowlisted`·`do_enabled`) |
+| `worker/src/backend/do-schema.ts` | v3 `command_meta` append-only 마이그레이션(v0.7.0 선택 필드 `issuedAt`·`expiresAt`·`attempt` 보존 — §5.3 "`attempt` 필드 보존 — 계약 무변경"). v1·v2는 그대로 |
+| `worker/src/index.ts` | `createCommandBackend(env)` 배선(`/cmd`·`/next`·`/result`·`/result/:id`·`/status`), `CommandQueueDO` export, `GET /health`에 `backend`·`backendReason` 추가 필드, paused 중 `POST /cmd` → `409 queue_paused` |
+| `worker/src/store.ts` | `Env`에 옵션 필드 추가 + `runtimeFor`가 `CMDQ` 없는 테스트 env에서 `env` 자체를 키로 쓰는 1줄 폴백. KV 로직·기본 동작 0줄 변경 |
+| `worker/wrangler.toml` | DO 바인딩·`new_sqlite_classes` 마이그레이션·relay 1대 전환 순서·즉시 롤백을 **주석 블록**으로만 문서화(기본 배포는 바인딩 없음) |
+| `worker/test/do-backend.test.ts` (신규) | DO 내부 op·빈 폴링 0쓰기·lease/TTL·중복·pause·factory 게이트·Worker 통합·KV 롤백 24개 |
+
+### 11.2 설정 플래그 (안전한 옵트인)
+
+- `COMMAND_BACKEND`: 없음/모름 = `kv`, `kv`, `do`, `auto`.
+- `RELAY_ID`: 이 배포의 릴레이 식별자(기본 `default`).
+- `DO_RELAY_ALLOWLIST`: DO를 허용하는 `RELAY_ID` 목록(쉼표 구분, 공백·대소문자 정규화). 비어 있으면 게이트 없음.
+- DO로 가려면 `COMMAND_BACKEND∈{do,auto}` + `COMMAND_DO` 바인딩 + (허용 목록 통과) 모두 참. 하나라도 아니면 KV.
+- **relay 1대 선전환**: relay 배포에 `COMMAND_BACKEND=auto`, `RELAY_ID=relay`, `DO_RELAY_ALLOWLIST=relay` + `wrangler.toml` DO 주석 해제. kkaba 배포는 아무것도 넣지 않거나 `RELAY_ID=kkaba`(목록 밖) → KV 유지. `GET /health`로 확인.
+- **즉시 롤백**: `COMMAND_BACKEND=kv`. KV 경로·데이터·바인딩은 전환 전과 같다. DO에 남은 데이터는 보존.
+
+### 11.3 무료 한도·Hibernation·최소 실행시간
+
+- **빈 폴링 0쓰기**: `takeNext`는 ① `device_state` paused SELECT ② 만료/lease 만료 후보 SELECT(있을 때만 정리 UPDATE) ③ `status='queued' AND expires_at > now` SELECT 후보 0건이면 그대로 반환. UPDATE·INSERT·DELETE 없음(테스트가 `rowsWritten === 0` 확인). 관측은 isolate 메모리(`volatile: true` 유지), `device_state.last_poll_at`은 claim 전이 때만 기록.
+- **alarm 미사용**: 유휴 시 DO 요청 0회. 만료·lease 회수는 다음 `/next` 폴링(또는 `getCommand`)에서 지연 정리.
+- **요청당 최소 실행시간**: 한 요청의 SQL은 동기 `exec` 몇 문장(수 ms)이고 `await` 없음(DO 입력 게이트로 직렬화). 테스트도 DO 인스턴스에 동시 `/op next` 두 건을 넣어 한 건만 claim됨을 확인.
+- **WebSocket Hibernation 준비**: 1단계는 앱 변경 0줄 원칙 때문에 기존 HTTP 폴링을 유지한다. Hibernation은 앱이 `/next`를 WebSocket으로 바꿀 때(`acceptWebSocket` + `serializeAttachment`, 요청 대신 메시지) 켠다 — 그때까지 DO는 요청 사이에 evict되고, 3초 고정 1대 28,800 요청/일·수 ms duration으로 무료 한도 안이다(단일 DO 객체 1개, `setAlarm` 없음 → duration 최소).
+
+### 11.4 lease·재시도·중복
+
+- lease: `NORMAL_LEASE_MS=45_000`(앱 `CommandGuardPolicy` 일반 45초), `UPLOAD_LEASE_MS=95_000`(업로드 95초), `lease_until = min(now + lease, expires_at)`.
+- `claimed/running` + `lease_until <= now`: `attempt_count < 3` → `queued`(같은 행 재큐잉, 다음 poll에서 재claim·`attempt_count` 증가), `>= 3` → `failed`(`last_error='lease_expired'`). TTL(120초)은 3회 재시도보다 먼저 만료될 수 있고, 그때는 `expired`가 우선한다(TTL 180초 등에서는 3회 뒤 `failed` 확인).
+- 중복: 같은 `id`·같은 `dedupe_key`(기본 `id`) → `duplicate:true`, 쓰기 0회. terminal 행의 중복 결과(`POST /result`)는 상태 전이·쓰기 0회. `queued → success/failed` 건너뛰기 금지.
+- terminal 행 정리(유예 10분 삭제)·alarm 기반 정리는 PR 5 범위로 남긴다(현재는 행이 누적만 되며 수백/일 규모로 무료 5GB와는 거리가 멀다).
+
+### 11.5 검증
+
+- `npm run typecheck` 통과, `npm test` **147/147**(기존 123 + 신규 24). 기존 123개 중 PR 3 골격 시절 기대(“`do`는 모드만 보고 DO”·“DOCommandBackend 미구현”) 5건은 DO 1단계 동작에 맞춰 갱신했다.
+- 아직 남은 실배포 확인: 실제 `narcionv.workers.dev` 하루 요청량 기준선 → relay 1대만 전환 → `/health` `backend:do`·DO 메트릭(요청·rows written·duration) 관찰 → Hibernation/eviction 실측 → kkaba 적용. 실기기 14항목은 전부 `미확인` 유지.
+

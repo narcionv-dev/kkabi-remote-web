@@ -41,6 +41,13 @@ export interface Env {
   RESULT_TTL_SECONDS?: string;
   /** v0.8.0 — 원격 파일 업로드 임시 키 TTL(초, 60~600으로 클램프). */
   FILE_TTL_SECONDS?: string;
+  /** v0.9.0 DO 1단계 — 명령 백엔드 선택(`kv` 기본 · `do` · `auto`). */
+  COMMAND_BACKEND?: string;
+  /** v0.9.0 DO 1단계 — `CommandQueueDO` Durable Object 바인딩(옵트인, wrangler.toml 주석 참고). */
+  COMMAND_DO?: DurableObjectNamespace;
+  /** v0.9.0 DO 1단계 — 이 배포의 릴레이 식별자(기본 `default`)와 DO 허용 목록(쉼표 구분). */
+  RELAY_ID?: string;
+  DO_RELAY_ALLOWLIST?: string;
 }
 
 export const DEFAULT_COMMAND_TTL_SECONDS = 120;
@@ -191,7 +198,8 @@ export interface RelayRuntime {
 const runtimes = new WeakMap<object, RelayRuntime>();
 
 export function runtimeFor(env: Env): RelayRuntime {
-  const key = env.CMDQ as unknown as object;
+  // 보통은 KV 네임스페이스(CMDQ)별로 분리한다. DO 모드처럼 CMDQ가 없는 테스트 env는 env 자체를 키로 쓴다.
+  const key = (env.CMDQ ?? env) as unknown as object;
   let runtime = runtimes.get(key);
   if (!runtime) {
     runtime = {
