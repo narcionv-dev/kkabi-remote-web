@@ -61,12 +61,13 @@ python3 worker.py                   # 상시 실행
 | `modules/web_qa.py` | **정적 웹 QA (기본 비활성, 0토큰)** — 페이지 GET · 같은 allow_hosts 의 `href`/`src` HEAD 점검(405/403 시 소량 GET 폴백) · 과대 이미지(`Content-Length` > `max_image_bytes`, 기본 1.5MB) · `forbidden_patterns`(보이는 텍스트 노드만, `<script>`·`<style>`·주석·속성 제외) · 안정 `dedupe_key` · compact 2줄 |
 | `security.py` | `SecretRedactor`, SSRF 가드(HTTPS/allow_hosts/IP·사설망 차단/DNS/리다이렉트 매 홉 검증), 안전 HTTP 전송 |
 | `auto_update.py` | 하드닝 자동 업데이트 (기본 비활성, `ref` 항상 필수, 다운그레이드 차단, 1시간 쿨다운, SHA-256, zip `VERSION` 대조, 스테이징 테스트, 원자적 교체·롤백) |
+| `remote_config.py` | 원격 스위치 — 공개 HTTPS `remote-config.json` 에서 **허용 키 화이트리스트만** 검증·적용 (기본 비활성, `allow_hosts` + SSRF 가드, 금지 키는 문서 전체 거부) |
 | `command_runner.py` | 공유 제어판 허용 명령 실행기 (화이트리스트 + idempotent 처리 기록) |
-| `telegram_bot.py` | 선택적 텔레그램 long-polling 2-way 명령 (`/status` `/digest` `/ddalkak` `/check` `/pause` `/resume` `/ask` `/handoff`). `poll_timeout_seconds` 를 getUpdates 에 전달(0~50초 클램프) |
+| `telegram_bot.py` | 선택적 텔레그램 long-polling 2-way 명령 (`/status` `/digest` `/ddalkak` `/check` `/pause` `/resume` `/ask` `/handoff` `/toggle`). `poll_timeout_seconds` 를 getUpdates 에 전달(0~50초 클램프) |
 | `llm_client.py` | 선택 AI 브리지 — OpenAI 호환 / Gemini REST (키 없으면 비활성). `worker.py` 의 `ask_llm` 경로(텔레그램 `/ask`, commands.json `ask_llm`)로만 호출 |
 | `ai_handoff.py` | 선택 `[S21일꾼]` 핸드오프 포스터 — Notion 댓글 / GitHub 이슈·PR 댓글 (기본 비활성). `worker.py` 의 `post_handoff` 경로(텔레그램 `/handoff`, commands.json `handoff`)로만 호출 |
 | `storage.py` | `.env` 파싱, 원자적 JSON 상태 저장(`tmp` → `fsync` → `os.replace`) |
-| `config.example.json` / `.env.example` / `manifest.example.json` / `commands.example.json` | 예시 설정 |
+| `config.example.json` / `.env.example` / `manifest.example.json` / `commands.example.json` / `remote-config.example.json` | 예시 설정 |
 | `test_*.py` | 오프라인 `unittest` 모음 |
 
 ### 모듈 활성화 규칙
@@ -173,6 +174,7 @@ python3 worker.py                   # 상시 실행
 | `/resume` | 일시정지 해제 |
 | `/ask <질문>` | (선택 AI 브리지) `LLM_API_KEY` 가 있을 때만 LLM 호출. 없으면 비활성 안내 |
 | `/handoff <메시지>` | (선택 핸드오프) `HANDOFF_ENABLED=true` + 대상·토큰이 있을 때만 게시. 없으면 비활성 안내 |
+| `/toggle <module> on|off` | 허용된 모듈의 `enabled` 즉시 켜기/끄기 (`state.json → module_toggles`, 재시작에도 유지) |
 
 - `telegram_commands.poll_timeout_seconds`(기본 25초)는 `getUpdates` long-polling `timeout` 으로 전달되며 **0~50초**로 클램프됩니다. HTTP 타임아웃은 `max(봇 타임아웃 25초, poll timeout + 5초)`입니다.
 - `/ask`·`/handoff` 는 허용된 `TELEGRAM_CHAT_ID` 채팅에서 온 메시지에만 반응하며, 기본 비활성 상태에서는 네트워크 호출 없이 “비활성” 안내만 답합니다.
@@ -346,4 +348,36 @@ github_watcher backoff sleep(주입·상한·기본 time.sleep), 텔레그램 po
 정규식 ReDoS 위험 패턴 거부·안전 패턴 허용·500KB visible text, URL 민감 query `[REDACTED]`·원본 요청 URL 유지·fragment 제거,
 ISSUE→RECOVERED→재발 cycle 키·부분 상태 유실·worker dedupe, `<script>`·`<style>`·주석·속성·`title`/`textarea`/`template`/`noscript` 무오탐 vs 보이는 `$` 탐지,
 SSRF/리다이렉트 차단, 안정 dedupe_key·재시도·복구, compact 2줄, worker 통합)을 포함합니다.
-현재 테스트 수: 기존 193 + PR-T3 41 + 웹 QA 44 + 웹 QA 리뷰 반영 25 + 웹 QA 차단결함 회귀 4 + 웹 QA 2차 리뷰 반영 4 + 웹 QA 3차 리뷰 반영 2 + 웹 QA 최종 리뷰 반영 2 = **315**.
+원격 스위치(허용 키 화이트리스트·금지 키 문서 전체 거부·HTTPS/allow_hosts/SSRF 가드·상태 저장·재시작 이어받기·
+/toggle 허용 목록·`--status` 원격 설정 줄·`web_qa` 공존)을 포함합니다.
+현재 테스트 수: 기존 193 + PR-T3 41 + 웹 QA 44 + 웹 QA 리뷰 반영 25 + 웹 QA 차단결함 회귀 4 + 웹 QA 2차 리뷰 반영 4 + 웹 QA 3차 리뷰 반영 2 + 웹 QA 최종 리뷰 반영 2 + 원격 스위치 25 = **340**.
+
+---
+
+## 10. 원격 스위치 — `remote-config.json` (기본 비활성)
+
+Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-config.json` 에서 **허용 키만** 읽어 반영합니다.
+`config.json → remote_config.enabled` 가 `false`(기본)이면 네트워크 요청은 0건입니다.
+
+```json
+"remote_config": {
+  "enabled": false,
+  "url": "https://raw.githubusercontent.com/narcionv-dev/kkabi-remote-web/main/tools/s21-worker/remote-config.json",
+  "allow_hosts": ["raw.githubusercontent.com", "github.com", "objects.githubusercontent.com"],
+  "check_interval_seconds": 300,
+  "request_timeout_seconds": 15,
+  "max_redirects": 3,
+  "max_bytes": 32768
+}
+```
+
+허용 키 (ONLY — 그 밖의 키가 하나라도 있으면 문서 전체 거부): `modules.<name>.enabled`,
+`modules.<name>.interval_seconds`(10..86400), `modules.<name>.format_mode`, `alerts.format_mode`,
+`alerts.dedupe_enabled`, `alerts.unchanged_suppression` (그리고 메타데이터 `version`·`notes`·`updated_at`).
+`.env`·토큰·`security.allow_hosts`·`auto_update.*`·`commands`·`telegram_commands`·`handoff`·임의 셸은 **절대 바꿀 수 없습니다**.
+
+- HTTPS + `allow_hosts` + SSRF 가드(DNS·리다이렉트 매 홉 검증, `security.follow_safe_request`) 통과 필수
+- 마지막으로 검증된 적용값은 `state.json → remote_config.overrides` 에 저장되어 재시작에도 이어집니다.
+  원격 문서에서 키를 빼면 로컬 `config.json` 값으로 돌아갑니다.
+- 우선순위: 원격 문서 > `/toggle` 상태 > 로컬 `config.json` (`state.interval_overrides` 는 기존처럼 최우선)
+- `--status` 의 `원격 설정:` 줄이 활성/비활성 상태를 보여 줍니다. 예시: `remote-config.example.json`
