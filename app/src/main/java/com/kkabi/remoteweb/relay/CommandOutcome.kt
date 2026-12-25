@@ -18,6 +18,12 @@ sealed class CommandOutcome {
          * 있으면 `POST /result` 본문 최상위 선택 필드 `batch`로 실린다. 기존 `data`(스텝 배열)는 그대로다.
          */
         val summary: Map<String, Any?>? = null,
+        /**
+         * PR-T2 (opt-in `summary`/`compact`) — 원본 스텝 배열 대신 `data`로 실을 압축 요약
+         * (`{ ok, stepCount, passedCount, failedCount, failedStepIndex, summary, steps }`).
+         * null(기본)이면 기존처럼 [steps] 원본 배열을 `data`로 싣는다.
+         */
+        val compactData: Map<String, Any?>? = null,
     ) : CommandOutcome()
 }
 
@@ -62,7 +68,7 @@ object ResultPayload {
             }
             is CommandOutcome.Batch -> {
                 ok = outcome.ok
-                data = outcome.steps
+                data = outcome.compactData ?: outcome.steps
                 error = outcome.error
             }
         }

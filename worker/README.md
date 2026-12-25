@@ -141,6 +141,8 @@ screenshot base64)가 매번 컨텍스트로 들어가 토큰을 낭비하는 �
   마스킹은 절단보다 먼저 해서 잘린 토큰 조각도 남기지 않으며, 원본 저장 값과 기본 응답은 바뀌지 않습니다.
 - **`eval` 결과 제외**: `cmd: "eval"` 또는 `data` 배열에 `type: "eval"` 스텝이 있는 결과는 ETag 미발급·`If-None-Match` 무시(304 미응답)·
   `sinceHash` 무시(unchanged 미반환). `compact=1` 축소는 허용합니다.
+  PR-T2 — 앱이 `summary`/`compact` 로 압축한 batch 결과(`data = { …, steps: [{ index, op, ok, … }] }`)도 `steps[].op == "eval"` 을
+  `resultContainsEval` 이 보므로 eval 스텝이 든 결과는 ETag/304/sinceHash 에서 제외됩니다.
 - **크기 참고(실측, 합성 fixture)**: screenshot raw 80,000 B/base64 106,668 chars → 106,819 B → **351 B(304배)**, `state`+`ringLog` 200건 52,562 B → **877 B(60배)**, batch 5스텝(ringLog 포함) 53,021 B → 1,282 B(41배), batch 5스텝(screenshot 포함) 107,282 B → 817 B(131배), HTML+stack 30 KB → 5.6 KB, `/status` 898 B → 520 B(57.9%), 304 본문 0 B, unchanged 102 B. `ringLog` 0건처럼 원래 작은 결과는 `textSnippet`·`fullBytes` 메타데이터 때문에 원본보다 조금 클 수 있습니다(실측 +82~+164 B).
 - **롤백**: 이 기능은 `worker/src/compact.ts` 추가 + `worker/src/index.ts`의 `withTokenSaver` 배선뿐이라 `git revert <PR-T1 merge commit>` 또는 `index.ts`에서
   `withTokenSaver` 호출을 `json(...)`로 되돌리면 즉시 사라집니다(저장 데이터·KV 구조 변경 없음).
@@ -167,6 +169,31 @@ curl -sH "Authorization: Bearer $TOKEN" -H 'If-None-Match: "sha256:<hex>"' "$REL
 curl -sH "Authorization: Bearer $TOKEN" "$RELAY/result/<id>?compact=1&sinceHash=<hex>"
 ```
 
+### batch 토큰 절약 옵트인 (PR-T2, 2026-12-25) — `screenshotOnErrorOnly` · `summary` · `compact`
+
+`batch` 실제 실행은 Worker 가 아니라 Android `WebCommandRunner.batch()` 에서 합니다. Worker `validateBatchArgs` 는
+새 선택 불리언 3종을 **타입 검증만** 하고(`true`/`false`/미지정 통과, `"yes"`·`1`·`{}`·`[]`·`null` 은 400
+`batch의 <이름>는 true/false여야 합니다`), 실행·압축은 앱이 합니다. **전부 opt-in**이라 옵션 없는 기존 batch 요청·
+기본 결과 `data` 배열(`[{ index, type, ok, durationMs, value, error }]`)은 **100% 그대로**입니다.
+
+| 인자 | 기본 | 동작 |
+| --- | --- | --- |
+| `screenshotOnErrorOnly` | `false` | `true` 면 batch 안 `screenshot` 스텝을 **앞선 스텝이 하나라도 실패했을 때만** 실제 캡처·인코딩합니다. 아직 실패가 없으면 촬영/base64 없이 `value = { skipped: true, reason: "screenshotOnErrorOnly" }` 메타만 남기고(스킵으로 셈) 다음 스텝으로 갑니다. 5/5 성공 batch → screenshot 촬영 0회·base64 0 chars, 4/5 실패 batch → 실패 뒤 `screenshot` 스텝 1회만 촬영. `false`/미지정 → 기존처럼 항상 촬영. |
+| `summary` / `compact` | `false` | 어느 쪽이든 켜면 batch 결과 `data` 를 스텝별 원본 `value`(특히 `ringLog`·긴 HTML/텍스트·`base64`) 대신 짧은 요약으로 압축: `{ ok, stepCount, passedCount, failedCount, failedStepIndex, summary, steps[] }`. `steps[]` 항목은 `{ index, op, ok, durationMs }` + 성공 스텝의 짧은 스칼라 `detail`(≤120자, `eval` 결과 등)·skipIf 스킵은 `skipped: true`·실패 스텝은 비밀값을 가린 짧은 `error`(≤160자). `summary` 는 전부 성공 시 `"5/5 done"`, 실패 시 `"4/5 done · 1 failed (step 4 click): <error>"`. `failedStepIndex` 는 첫 실패 스텝의 0부터 시작하는 `index`(없으면 `null`). |
+
+- **Before/After 실측(합성 fixture, Android `ResultPayload.encode` JSON 기준)**:
+  - 5/5 성공 [`open`,`wait`,`click`,`eval`,`state`(ringLog 200건)]: 기본 **41,895 chars / 102,337 B** → `summary:true` **457 chars / 485 B**(91배 절감).
+  - 5/5 성공 [`open`,`wait`,`click`,`eval`,`screenshot`(raw 118,502 B → base64 158,004 chars)]: 기본 촬영 1회·**158,612 chars / 158,640 B** → `screenshotOnErrorOnly:true`+`summary:true` 촬영 **0회**·base64 **0 chars**·**477 chars / 505 B**. (`summary` 없이 `screenshotOnErrorOnly:true` 만 → 589 chars / 617 B)
+  - 4/5 실패(3번째 `click` 실패, `stopOnError:false`): 기본 촬영 1회 158,659 chars → `screenshotOnErrorOnly:true`+`summary:true` 촬영 1회·base64 생략 **574 chars / 675 B**. (`screenshot` 스텝이 실패보다 앞이면 촬영 0회)
+  - 긴 HTML+ringLog 200건+screenshot base64 혼합 5스텝: **279,966 chars / 348,400 B** → **527 chars / 568 B**.
+  - 실사용 평균은 기기 측 실측 로그가 없어 **추정 불가**(위 수치는 합성 fixture 실측).
+- **보안**: 요약의 `error`·`summary`·`detail` 은 `RingLog.sanitize` 로 `Bearer`·`Basic`·`token`·`api_key`·`password`·`cookie`·`session` 같은
+  비밀값 패턴을 먼저 `***` 로 가린 뒤 자릅니다. 원본 `error`·기본 응답·저장 값은 바뀌지 않고, 새 디버그 출력·로그·저장소는 없습니다.
+- **호환**: compact batch 결과 `data` 는 객체(`steps[]` 에 `op`)라 PR-T1 `compactResult` 가 그대로 다루고(스칼라 요약은 `textSnippet`),
+  `resultContainsEval` 이 `data.steps[].op == "eval"` 도 판별해 eval 스텝이 든 결과는 ETag/304/sinceHash 에서 제외합니다.
+- **롤백**: `git revert <PR-T2 merge commit>` — Worker 는 `worker/src/commands.ts` 검증 3줄·`worker/src/compact.ts` eval 판별 보강뿐이고,
+  Android 는 옵션 미지정 시 기존 코드 경로 그대로라 되돌리면 저장 데이터·프로토콜 변경 없이 즉시 사라집니다.
+
 ### 명령 22종 (v0.4.0 11종 + v0.5.0 토렌트 5종 + v0.6.0 `batch`·`light_mode` + v0.7.0 `tap_selector`·`oled` + v0.8.0 `upload_file`·`set_file_input`)
 
 | 명령 | 인자 | 앱이 하는 일 |
@@ -182,7 +209,7 @@ curl -sH "Authorization: Bearer $TOKEN" "$RELAY/result/<id>?compact=1&sinceHash=
 | `wake` | — | 화면 꺼짐 방지 ON + 활성(동적 0.75~7초) 폴링 복귀 |
 | `standby` | — | 화면 설정 유지, 30초 폴링 |
 | `resume` | — | 화면 설정 유지, 활성(동적 0.75~7초) 폴링 |
-| `batch` | `steps[]`(1~30), `stopOnError?`(기본 `true`), `timeoutMs?`(≤30,000) | 여러 스텝을 폰 안에서 순차 실행(스텝 `type`: `open`·`wait`·`click`·`type`·`scroll`·`eval`·`state`·`screenshot`·`sleep`·`wake`·`standby`·`resume`·`light_mode`). 스텝은 평평한 인자 또는 `args` 객체. 결과 `data`는 단일 JSON 배열 `[{ index, type, ok, durationMs, value, error }]` |
+| `batch` | `steps[]`(1~30), `stopOnError?`(기본 `true`), `timeoutMs?`(≤30,000), 선택(PR-T2): `screenshotOnErrorOnly?`·`summary?`·`compact?`(불리언, 기본 `false`) | 여러 스텝을 폰 안에서 순차 실행(스텝 `type`: `open`·`wait`·`click`·`type`·`scroll`·`eval`·`state`·`screenshot`·`sleep`·`wake`·`standby`·`resume`·`light_mode`). 스텝은 평평한 인자 또는 `args` 객체. 기본 결과 `data`는 단일 JSON 배열 `[{ index, type, ok, durationMs, value, error }]`. PR-T2 opt-in 시 `summary`/`compact` → `data`가 `{ ok, stepCount, passedCount, failedCount, failedStepIndex, summary, steps[] }` 요약, `screenshotOnErrorOnly:true` → 앞선 스텝 실패 전에는 `screenshot` 스텝을 촬영 없이 `{ skipped: true, reason: "screenshotOnErrorOnly" }`로 기록 |
 | `light_mode` | `enabled`(true/false) | 경량 모드 — `blockNetworkImage` 토글·저장. 결과 `{ lightMode, blockNetworkImage }` |
 | `torrent_add` | `uri`(마그넷 또는 `https://….torrent`), `name?` | **(PR A: 계약만 — 실행은 PR B `v0.5.0`)** 마그넷 v1/v2·HTTPS `.torrent` URL 검증 후 큐에 저장 |
 | `torrent_status` | `id?` | **(PR A: 계약만)** 요약 + `tasks[]` 조회(파일 이름·마그넷·트래커·passkey 없음) |
@@ -273,6 +300,7 @@ npm run typecheck # tsc --noEmit (src + test)
 v0.8.0 업로드 테스트 포함 — **100개**(기준 87 + 신규 13): 파일명 정제·MIME 화이트리스트·base64 크기/형식, `POST /upload` 201·검증 400/413·토큰 401·저장 실패 503·TTL 60~600 클램프, `GET /file/:id` 단발 소비(두 번째 404·delete 1회·list 0회)·동시 소비 경합(하나만 200)·만료/형식/405, `upload_file`·`set_file_input` 인자 검증과 큐 저장(본문 없이 `file_id`만), `/upload → /cmd → /next → /file → /result` 왕복.
 v0.9.0 DO 1단계 테스트 추가 — **147개**(기존 123 + 신규 24, `test/do-backend.test.ts`): `node:sqlite` 어댑터로 `CommandQueueDO` 내부 op 전수(마이그레이션 v1·v2·v3, enqueue/next 왕복·FIFO·중복 id·dedupe_key·큐 상한 32·만료·lease 회수 3회→failed·upload 95초 lease·apply-result·getCommand·pause/resume·동시 claim 1건), **빈 폴링 행 쓰기 0회**, `DOCommandBackend`(결과 KV 유지·관측 isolate memory·pause/resume), factory 옵트인 게이트(기본 KV·바인딩 없음·허용 목록 밖), Worker 통합(`/cmd`→DO→`/next` 1회→`/result`→`/result/:id`→`/status`→`/health`, 중복·409·404·`/upload`·`/file/:id`)와 **KV 즉시 롤백**.
 PR-T1 토큰 절약 테스트 추가 — **179개**(기존 147 + 신규 32, `test/token-saver.test.ts`): 기본 호출 하위 호환(필드·헤더 그대로, ETag 없음), `compact=1` 축소·Before/After 바이트 실측(screenshot base64 160,000 B → 342 B = 1/10 이상 절감, `state`+`ringLog` 200건 43 KB → 407 B, HTML+stack 30 KB → 5.6 KB), `maxChars=100`(ASCII·한글·日本語·中文·emoji 서로게이트 페어 경계·긴 문자열·빈 문자열·null·클램프), `ETag` 결정론(`time`·`ageMs`·`lastPollAt`·`kvEstimate` 제외 — `/next` 폴링 후에도 같은 ETag)·`If-None-Match`→`304`(본문 0바이트)·`sinceHash` unchanged/changed, **eval 결과(및 eval 스텝이 든 batch) 304/캐싱 금지**, synthetic secret masking(API key·Bearer·Cookie·Authorization·Worker secret·PAT·JWT), compact/304/unchanged 의 KV 호출 추가 0.
+PR-T2 batch 토큰 절약 테스트 추가 — **191개**(기존 179 + 신규 12, `test/batch-token-saver.test.ts`): `validateBatchArgs` 의 `screenshotOnErrorOnly`·`summary`·`compact` true/false/미지정 통과·비-불리언("yes"·1·0·{}·[]·null) 400 거부, `POST /cmd` 202·`/next` 전달·기존 batch 요청 그대로, 압축 batch 결과(`data.steps[]`)의 `compactResult`·`resultContainsEval`(eval 스텝 제외 — ETag 없음·304 미응답·sinceHash 무시, eval 없으면 ETag·304 정상), 압축 결과 secret masking, Before/After 크기(1/50 이하) 실측.
 
 테스트가 확인하는 것: 토큰 없음/오류/형식 오류 `401`, `RELAY_TOKEN` 미설정 시 전면 차단,
 명령 검증(허용 목록 22종·인자·https·`type`/`scroll`/전원 제어·`batch` 스텝/상한·`light_mode`·토렌트 마그넷 v1/v2 및 HTTPS `.torrent` URL·id·`deleteFiles`·`upload_file`),
