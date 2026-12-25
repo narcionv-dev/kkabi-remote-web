@@ -1035,6 +1035,16 @@ class WebQaPageSizeCapTests(WebQaBase):
         self.assertEqual(state["targets"]["sv"]["last_issue_count"], 1)
         self.assertEqual(stream.pos, 1025)  # max_html_bytes+1 에서 수신 중단
 
+    def test_error_status_with_truncated_body_reports_http_error_not_page_too_large(self):
+        world = make_world()
+        world.files[PAGE_URL] = lambda m, u, h: wq._BoundedHttpResponse(
+            404, {"Content-Type": "text/html"}, b"", bytes_received=0, body_truncated=True)
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, _ = module.check(self.cfg(max_html_bytes=1024), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("HTTP 404", alerts[0].text)
+        self.assertNotIn("HTML 크기 상한 초과", alerts[0].text)
+
 
 class WebQaRegexSafetyTests(WebQaBase):
     def _cfg_pattern(self, pattern):
@@ -1089,6 +1099,28 @@ class WebQaRegexSafetyTests(WebQaBase):
         alerts, _ = module.check(self._cfg_pattern("\\d+\\.\\d+"), {})
         self.assertEqual(len(alerts), 1)
         self.assertIn("1.74", alerts[0].text)
+
+    def test_group_and_lookaround_wrapped_unbounded_patterns_rejected(self):
+        for pattern in ["(?:.*)(?:.*)x", "(.*)(.*)x", "(?:a+)(?:a+)x", ".*(?=.*)x",
+                        ".*(?!.*)x", ".*(?<=.*)x", ".*(?<!.*)x", "(?:ab)+(?:ab)+x"]:
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(ModuleConfigError):
+                    self.module.check(self._cfg_pattern(pattern), {})
+        self.assertEqual(self.world.requests, [])
+
+    def test_variable_finite_repeat_quantifier_patterns_rejected(self):
+        for pattern in ["a{0,100}a{0,100}a{0,100}a{0,100}x", "a{1,2}a{2,3}x", "\\d{1,5}\\d{1,5}x"]:
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(ModuleConfigError):
+                    self.module.check(self._cfg_pattern(pattern), {})
+        self.assertEqual(self.world.requests, [])
+
+    def test_group_and_finite_repeat_safe_patterns_still_allowed(self):
+        for pattern in ["\\d{2,3}", "(?:\\d+\\.\\d+)|(?:\\d+\\.\\d+)",
+                        "a{2}b", "\\d{4}년\\s*\\d{1,2}월"]:
+            with self.subTest(pattern=pattern):
+                cfg = wq.load_module_config(self._cfg_pattern(pattern))
+                self.assertEqual(cfg["targets"][0]["forbidden_patterns"], [pattern])
 
     def test_500kb_visible_text_processed_quickly(self):
         html = page_html("<p>" + ("a" * 480_000) + " $ 100" + ("b" * 10_000) + "</p>")

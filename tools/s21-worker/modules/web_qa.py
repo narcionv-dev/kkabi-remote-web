@@ -164,12 +164,22 @@ def _normalize_patterns(raw: Any, target_name: str) -> List[str]:
 
 
 def _is_unbounded_quantifier(quant: str) -> bool:
-    """`*`·`+`·`{m,}` 처럼 상한이 없는 quantifier 인지."""
+    """상한이 없거나(`*`·`+`·`{m,}`) 길이가 변하는(`{m,n}`, m != n, n > 1) quantifier 인지."""
     if quant in ("*", "+"):
         return True
     if quant == "?":
         return False
-    return re.fullmatch(r"\{\d+,\}", quant) is not None
+    m = re.fullmatch(r"\{(\d+)(?:,(\d*))?\}", quant)
+    if m is None:
+        return False
+    low = int(m.group(1))
+    upper = m.group(2)
+    if upper is None:
+        return False  # {m} 고정 반복
+    if upper == "":
+        return True  # {m,}
+    high = int(upper)
+    return high > low and high > 1
 
 
 def _literal_matches_atom(ch: str, atom: str) -> bool:
@@ -213,12 +223,15 @@ def _pattern_risk_reason(pattern: str) -> Optional[str]:
     표준 라이브러리 `re` 만으로는 실행 timeout 을 걸 수 없어, 설정 단계에서 안전한 subset 만 허용한다.
     같은 frame 안의 변폭 atom quantifier 는 인접(`.*.*`, `\\w+\\w+`)하거나
     `MAX_PATTERN_UNBOUNDED_QUANTIFIERS` 개를 초과하면 거부한다(`.*.*.*.*.*x`, `.*a.*a.*a.*x` 우회 차단).
+    내부에 변폭 quantifier 가 있는 그룹(`(?:.*)`, `(?=.*)`)은 부모 frame 에서 변폭 atom 처럼 취급해
+    인접(`.*(?:.*)x`, `(?:a+)(?:a+)x`, `.*(?=.*)x`)을 거부하고, 가변 유한 반복(`a{0,100}`)도 변폭으로 센다.
     `\\$\\s*\\d` 같은 일반 패턴은 그대로 통과한다.
     """
     n = len(pattern)
     i = 0
     depth = 0
-    frames: List[Dict[str, int]] = [{"quantifiers": 0, "alternation": 0, "unbounded": 0}]
+    frames: List[Dict[str, Any]] = [
+        {"quantifiers": 0, "alternation": 0, "unbounded": 0, "open_prev": None}]
     quantifiers = 0
     alternations = 0
     prev_kind = "start"  # start | atom | quant | group
@@ -271,7 +284,8 @@ def _pattern_risk_reason(pattern: str) -> Optional[str]:
             depth += 1
             if depth > MAX_PATTERN_GROUP_DEPTH:
                 return "group nesting is too deep"
-            frames.append({"quantifiers": 0, "alternation": 0, "unbounded": 0})
+            frames.append({"quantifiers": 0, "alternation": 0, "unbounded": 0,
+                           "open_prev": last_unbounded_sig})
             last_unbounded_sig = None
             atom_after_unbounded = False
             i += 1
@@ -318,8 +332,23 @@ def _pattern_risk_reason(pattern: str) -> Optional[str]:
                 prev_kind = "group"
                 prev_group_quantified = frame["quantifiers"] > 0
                 prev_group_alternation = frame["alternation"] > 0
-            last_unbounded_sig = None
-            atom_after_unbounded = False
+                prev_atom_sig = "group"
+                open_prev = frame["open_prev"]
+                if frame["unbounded"] > 0:
+                    # 내부에 변폭 quantifier 가 있는 그룹은 부모 frame 입장에서 변폭 atom(그룹 요약)이다.
+                    # 직전 변폭 atom 과 인접하면(`(?:.*)(?:.*)x`, `.*(?=.*)x`) 거부하고 이후 판정에도 참여한다.
+                    if open_prev is not None and _unbounded_atoms_may_overlap(open_prev, "group"):
+                        return "adjacent unbounded quantifiers"
+                    last_unbounded_sig = "group"
+                    atom_after_unbounded = False
+                else:
+                    last_unbounded_sig = None
+                    # 그룹 자체에 변폭 quantifier(`(?:ab)+`)가 붙을 때 직전 변폭 atom 과의 인접을 보도록 남긴다.
+                    atom_after_unbounded = open_prev is not None
+                    prev_unbounded_sig = open_prev
+            else:
+                last_unbounded_sig = None
+                atom_after_unbounded = False
             i += 1
             continue
         if ch == "|":
@@ -330,6 +359,7 @@ def _pattern_risk_reason(pattern: str) -> Optional[str]:
                 return "too many alternations"
             prev_kind = "start"
             last_unbounded_sig = None
+            prev_unbounded_sig = None
             atom_after_unbounded = False
             i += 1
             continue
@@ -357,7 +387,7 @@ def _pattern_risk_reason(pattern: str) -> Optional[str]:
                 return "nested quantifier"
             if prev_kind == "group" and prev_group_alternation:
                 return "quantified alternation"
-            unbounded = prev_kind == "atom" and _is_unbounded_quantifier(quant)
+            unbounded = prev_kind in ("atom", "group") and _is_unbounded_quantifier(quant)
             if unbounded:
                 if atom_after_unbounded and _unbounded_atoms_may_overlap(
                         prev_unbounded_sig, prev_atom_sig):
@@ -997,15 +1027,16 @@ class WebQaModule(BaseModule):
             self.log(f"[WARN] web_qa {target['name']}: network_error")
             return {"issues": issues, "status": None, "assets_checked": 0}
 
+        if not (200 <= status < 300):
+            issues.append({"kind": "http_error", "status": status})
+            return {"issues": issues, "status": status, "assets_checked": 0}
+
         if getattr(resp, "body_truncated", False) or len(resp.body or b"") > int(cfg["max_html_bytes"]):
             # Content-Length 헤더만으로 상한 초과를 판정한 경우 body 는 0B·body_truncated=True 로
             # 돌아와 follow_safe_request 의 본문 길이 검사를 통과한다 → 여기서 반드시 이슈로 기록한다.
+            # (2xx 응답에만 적용 — 404 등 오류 응답은 HTTP 오류로 보고한다.)
             issues.append({"kind": "page_too_large", "limit": int(cfg["max_html_bytes"])})
             self.log(f"[WARN] web_qa {target['name']}: page_too_large")
-            return {"issues": issues, "status": status, "assets_checked": 0}
-
-        if not (200 <= status < 300):
-            issues.append({"kind": "http_error", "status": status})
             return {"issues": issues, "status": status, "assets_checked": 0}
 
         try:
