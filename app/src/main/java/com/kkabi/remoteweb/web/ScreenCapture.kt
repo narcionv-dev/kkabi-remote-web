@@ -3,7 +3,6 @@ package com.kkabi.remoteweb.web
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
-import android.os.Build
 import android.os.Handler
 import android.util.Base64
 import android.view.PixelCopy
@@ -41,7 +40,7 @@ object ScreenCapture {
         }
 
         // PixelCopy는 View가 아니라 Window/Surface 단위로만 동작한다. 화면에 붙어 있을 때만 시도한다.
-        if (window != null && view.isAttachedToWindow && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (window != null && view.isAttachedToWindow) {
             val bitmap = runCatching { Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) }.getOrNull()
             if (bitmap != null) {
                 val location = IntArray(2)
