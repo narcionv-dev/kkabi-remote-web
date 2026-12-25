@@ -1002,6 +1002,40 @@ class WebQaBoundedAssetTests(WebQaBase):
         self.assertIn("too many redirects", alerts[0].text)
 
 
+class WebQaPageSizeCapTests(WebQaBase):
+    """max_html_bytes 초과 페이지가 _BoundedUrllibTransport 실제 경로에서 page_too_large 로 잡히는지."""
+
+    def _real_bounded_module(self, max_html_bytes, status, headers, stream):
+        bounded = wq._BoundedUrllibTransport(max_html_bytes + 1)
+        opener = _FakeOpener(status, headers, stream)
+        bounded._opener = opener
+        module = WebQaModule({}, transport=None, now_fn=lambda: self.clock["t"],
+                             log=self.logs.append, resolver=fakes.public_resolver)
+        module._bounded_transport_for = lambda default_max_body_bytes=None: bounded
+        return module, opener, stream
+
+    def test_content_length_over_max_html_bytes_reports_page_too_large(self):
+        stream = _FakeStream(3_000_000)
+        module, opener, stream = self._real_bounded_module(
+            1024, 200, {"Content-Length": "3000000", "Content-Type": "text/html"}, stream)
+        alerts, state = module.check(self.cfg(max_html_bytes=1024), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("HTML 크기 상한 초과", alerts[0].text)
+        self.assertEqual(state["targets"]["sv"]["last_issue_count"], 1)
+        self.assertEqual(opener.calls, 1)
+        self.assertEqual(stream.pos, 0)  # 헤더로 초과 판정 → 본문 0B
+
+    def test_stream_over_max_html_bytes_reports_page_too_large(self):
+        stream = _FakeStream(3_000_000)
+        module, opener, stream = self._real_bounded_module(
+            1024, 200, {"Content-Type": "text/html"}, stream)
+        alerts, state = module.check(self.cfg(max_html_bytes=1024), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("HTML 크기 상한 초과", alerts[0].text)
+        self.assertEqual(state["targets"]["sv"]["last_issue_count"], 1)
+        self.assertEqual(stream.pos, 1025)  # max_html_bytes+1 에서 수신 중단
+
+
 class WebQaRegexSafetyTests(WebQaBase):
     def _cfg_pattern(self, pattern):
         return self.cfg(targets=[{"name": "sv", "url": PAGE_URL, "forbidden_patterns": [pattern]}])
@@ -1036,6 +1070,25 @@ class WebQaRegexSafetyTests(WebQaBase):
         alerts, _ = module.check(self._cfg_pattern("\\$\\s*\\d"), {})
         self.assertEqual(len(alerts), 1)
         self.assertIn("$ 45", alerts[0].text)
+
+    def test_adjacent_or_many_unbounded_quantifier_patterns_rejected(self):
+        for pattern in [".*.*.*.*.*x", "\\w+\\w+\\w+\\w+\\w+x",
+                        "[a-z]+[a-z]+[a-z]+[a-z]+x", ".*a.*a.*a.*a.*a.*x"]:
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(ModuleConfigError):
+                    self.module.check(self._cfg_pattern(pattern), {})
+        self.assertEqual(self.world.requests, [])
+
+    def test_two_unbounded_quantifiers_and_normal_patterns_allowed(self):
+        for pattern in ["\\$\\s*\\d", "\\d+\\.\\d+", "\\bUSD\\b", "\\d+\\s*원"]:
+            with self.subTest(pattern=pattern):
+                cfg = wq.load_module_config(self._cfg_pattern(pattern))
+                self.assertEqual(cfg["targets"][0]["forbidden_patterns"], [pattern])
+        world = make_world(page_html("<p>굴절률 1.74 · 가격 $ 45</p>"))
+        module = self.build(fakes.FakeTransport(world.handler))
+        alerts, _ = module.check(self._cfg_pattern("\\d+\\.\\d+"), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("1.74", alerts[0].text)
 
     def test_500kb_visible_text_processed_quickly(self):
         html = page_html("<p>" + ("a" * 480_000) + " $ 100" + ("b" * 10_000) + "</p>")
