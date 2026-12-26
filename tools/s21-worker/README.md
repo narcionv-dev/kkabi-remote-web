@@ -180,6 +180,7 @@ python3 worker.py                   # 상시 실행
 | `/toggle <module> on|off` | 허용된 모듈의 `enabled` 즉시 켜기/끄기 (`state.json → module_toggles`, 재시작에도 유지) |
 | `/setkey <provider> <api_key> [model]` · `/setkey off` · `/setkey status` | (허용된 `TELEGRAM_CHAT_ID` 전용) LLM 키를 `.env` 에 원자적 저장(0o600+백업)하고 재시작 없이 즉시 반영 · 원본 메시지 자동 삭제 · `status` 는 `****ABCD` 마스킹된 키 상태만 표시 |
 | `/task <repo_alias> <지시문>` · `/task status` | (미니 코더 — 기본 비활성) 허용 저장소의 작은 수정 1건 → 테스트 통과 시 새 브랜치 + Draft PR 만 (§11) |
+| `/update` · `/update check` · `/update apply` | (자기 업데이트 — 기본 비활성) `git fetch` → 새 커밋 확인 · `apply` 는 `ff-only pull` → `unittest` → 통과 시 `os.execv` 로 스스로 재시작 (§13) |
 
 - ⚠️ `/setkey` 의 키는 텔레그램 대화방에 **평문으로 전송**되므로 원본 메시지 삭제 실패·기기/계정 노출에 주의하고, 노출이 의심되면 발급처에서 키를 바로 폐기·재발급하세요.
 
@@ -440,3 +441,34 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
 - **Secret redaction**: Bearer·Authorization(Basic 포함)·Telegram·GitHub·cookie·password·private key → `***`/`[REDACTED]`, 예외 traceback 마스킹
 - **Remote config 서명 검증** (§10), **Web QA v2** (`required_text`·`required_selectors`·`forbidden_script_patterns`·`max_response_time_ms`·content-type·timeout·title/empty page·redirect 기록), **LLM Token Saver** (`llm.budgets`·`llm.cache`), **Watchdog** (`run_watchdog.py`), **`/status` v2** (Uptime·Last cycle·Memory·Modules·Last Web QA·Errors 24h — 기존 줄도 유지)
 - 기존 `config.json`·`.env`·`state.json` 구조와 395개 테스트 100% 호환 (새 설정 키는 전부 기본값 폴백)
+
+---
+
+## 13. 자기 업데이트 — `/update` + `update.sh` (`modules/self_update.py`, 기본 비활성)
+
+`self_update.enabled` 는 기본 `false` 이고 **원격 스위치(remote-config)로는 켤 수 없습니다**(로컬 `config.json` 에서만).
+`/update` 는 허용된 `TELEGRAM_CHAT_ID` 의 메시지만 처리하며, 불일치하면 조용히 무시합니다.
+
+```json
+"self_update": {
+  "enabled": false,
+  "repo_dir": "",
+  "remote": "origin",
+  "branch": "main",
+  "git_timeout_seconds": 60,
+  "test_timeout_seconds": 120
+}
+```
+
+- **`repo_dir`** 가 비면 `base_dir` 이 속한 git 저장소 → 없으면 `~/repos/kkabi-remote-web`(Termux 기본 클론) 순으로 찾습니다.
+- `/update` · `/update check`: `git fetch <remote> <branch>` 후 `HEAD` 와 `<remote>/<branch>` 를 비교해 새 커밋 수·최신 커밋 1줄 요약 (읽기 전용).
+- `/update apply`:
+  1. dirty worktree · 다른 브랜치 · 로컬 ahead → 거부.
+  2. `git pull --ff-only <remote> <branch>`.
+  3. 워커 폴더(`~/s21-worker`)가 저장소 `tools/s21-worker` 와 다르면 추적 코드 파일만 복사 — `.env`·`config.json`·`state.json`·`commands.json`·`remote-config.json`·`*.log` 는 절대 쓰거나 지우지 않음(심볼릭 링크 대상 거부).
+  4. `python3 -m unittest discover -s <base_dir>` (argv 리스트, `shell=False`, 기본 120s). ✓ 통과 시 `restart_required` → 다음 루프에서 `os.execv(sys.executable, [*sys.argv])` 로 같은 인자·환경에서 스스로 재시작. ✗ 실패 시 `git reset --hard <prev_head>` + 복사 파일 원복 롤백 후 보고하고 재시작하지 않음.
+- `state.json → self_update.restart_requested` 를 저장해 두므로 재시작 직전에 죽어도 다음 기동에서 이어서 `os.execv` 합니다. `execv` 실패 시 안내 로그 + 텔레그램 + exit 75.
+- 모든 출력은 `SecretRedactor` 를 거치고 텔레그램 메시지는 최대 4줄입니다.
+- **`update.sh`** (Termux 1회 실행으로 첫 `git` 클론과 `~/s21-worker` 를 연결):
+  `bash tools/s21-worker/update.sh [--repo-dir DIR] [--worker-dir DIR] [--no-restart]` — fetch → ff-only pull → 코드 복사(보호 파일 제외) → unittest(실패 시 reset --hard + 원복, 재시작 안 함) → 기존 worker PID(SIGTERM→최대 30s→SIGKILL) 확인 후 `nohup python3 worker.py` 1개 기동. `run_watchdog.py` 가 보이면 watchdog 재기동을 기다립니다.
+- 테스트: `test_self_update.py` 41개 추가 → 전체 **625**개.
