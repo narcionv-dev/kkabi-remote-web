@@ -5,17 +5,17 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import fakes
 from modules.base import ModuleConfigError
 from modules.junior_news import (
-    AnswerKeyError, DirectMainPushError, FeedFormatError, HISTORY_SAMPLES, IMAGE_MODE, KST,
-    JuniorNewsModule, SvgSizeError, XmlSafetyError, build_draft_issue, build_pr_payload,
+    AnswerKeyError, DAILY_JOKES, DirectMainPushError, FeedFormatError, HISTORY_SAMPLES, IMAGE_MODE, KST,
+    JuniorNewsError, JuniorNewsModule, SvgSizeError, XmlSafetyError, build_draft_issue, build_pr_payload,
     collect_feeds, find_history_sample, get_answer_key, grade_answer, load_module_config,
-    parse_rss, render_svg_card, schedule_decision, split_public_issue, validate_issue,
+    parse_rss, pick_daily_joke, render_svg_card, schedule_decision, split_public_issue, validate_issue,
 )
 from worker import Worker
 
@@ -326,6 +326,70 @@ class JuniorNewsTests(unittest.TestCase):
         issue = build_draft_issue("2026-06-15", [], sources=[], history_samples=[])
         self.assertEqual(issue["sections"][3]["articles"], [])
         self.assertEqual(validate_issue(issue), [])
+
+    # ------------------------------------------------------------- 매일 아재개그
+
+    def test_daily_joke_pool_is_clean_and_unique(self):
+        self.assertGreaterEqual(len(DAILY_JOKES), 31)
+        questions, answers = set(), set()
+        for joke in DAILY_JOKES:
+            self.assertEqual(set(joke), {"question", "answer"})
+            q, a = joke["question"].strip(), joke["answer"].strip()
+            self.assertTrue(q and a)
+            self.assertNotIn(q, questions)
+            self.assertNotIn(a, answers)
+            questions.add(q)
+            answers.add(a)
+
+    def test_pick_daily_joke_deterministic_and_rotates(self):
+        first = pick_daily_joke(DATE)
+        self.assertEqual(pick_daily_joke(DATE), first)
+        self.assertIn(first, DAILY_JOKES)
+        # 반환값은 사본 — 호출자가 바꿔도 풀은 그대로
+        first["question"] = "바뀐 질문"
+        self.assertNotIn("바뀐 질문", [j["question"] for j in DAILY_JOKES])
+        expected_idx = (datetime(2026, 12, 26).timetuple().tm_yday - 1) % len(DAILY_JOKES)
+        self.assertEqual(pick_daily_joke(DATE), DAILY_JOKES[expected_idx])
+        # 연속한 날(연말·연초 포함)은 다른 개그, 한 바퀴 돌면 풀 전체가 나온다
+        day = datetime(2026, 1, 1)
+        prev = pick_daily_joke(day.strftime("%Y-%m-%d"))
+        seen = {prev["question"]}
+        for _ in range(400):
+            day += timedelta(days=1)
+            cur = pick_daily_joke(day.strftime("%Y-%m-%d"))
+            self.assertNotEqual(cur["question"], prev["question"])
+            seen.add(cur["question"])
+            prev = cur
+        self.assertEqual(seen, {j["question"] for j in DAILY_JOKES})
+        with self.assertRaises((JuniorNewsError, ValueError)):
+            pick_daily_joke("2026-13-01")
+        with self.assertRaises(JuniorNewsError):
+            pick_daily_joke("20261226")
+
+    def test_issue_carries_daily_joke_to_public_split_svg_and_pr_body(self):
+        issue = build_draft_issue(DATE, [], sources=[], generated_at=kst_ts())
+        self.assertEqual(issue["daily_joke"], pick_daily_joke(DATE))
+        self.assertEqual(set(issue["daily_joke"]), {"question", "answer"})
+        self.assertEqual(validate_issue(issue), [])
+        public = split_public_issue(issue)
+        self.assertEqual(public["daily_joke"], issue["daily_joke"])  # 질문·답 모두 공개 유지
+        self.assertNotIn("answer_key", public)
+        q = issue["daily_joke"]["question"]
+        svg = render_svg_card(issue)
+        texts = "".join(ET.fromstring(svg).itertext())
+        self.assertIn(q, texts)
+        self.assertIn("아재개그", texts)
+        self.assertLessEqual(len(svg.encode("utf-8")), 200_000)
+        payload = build_pr_payload(issue, repo="narcionv-dev/junior-news-web")
+        self.assertIn(f"Q. {q}", payload["body"])
+        self.assertLessEqual(len(payload["body"].encode("utf-8")), 1500)
+        # daily_joke 누락·공백은 스키마 검증이 잡는다
+        missing = json.loads(json.dumps(issue))
+        del missing["daily_joke"]
+        self.assertTrue(any("daily_joke" in p for p in validate_issue(missing)))
+        blank = json.loads(json.dumps(issue))
+        blank["daily_joke"]["answer"] = "  "
+        self.assertTrue(any("daily_joke.answer" in p for p in validate_issue(blank)))
 
     # ------------------------------------------------------------- SVG·XSS
 

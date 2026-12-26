@@ -100,6 +100,56 @@ HISTORY_SAMPLES: List[Dict[str, Any]] = [
      "description": "1991년 12월 26일, 소련 최고회의가 해체를 선언하면서 큰 나라 하나가 여러 나라로 나뉘었어요."},
 ]
 
+# 내장 아재개그 풀 — 가족·주니어 눈높이의 건전한 한국어 말장난 문답(매일 1개 순환).
+# 날짜(day-of-year) 기준 결정적 선택이라 같은 날은 같은 개그, 이틀 연속은 다른 개그다.
+DAILY_JOKES: List[Dict[str, str]] = [
+    {"question": "세상에서 가장 뜨거운 과일은?", "answer": "천도복숭아! (천 도=1000도라서)"},
+    {"question": "세상에서 가장 추운 바다는?", "answer": "썰렁해!"},
+    {"question": "소가 웃으면?", "answer": "우하하하!"},
+    {"question": "고래가 크게 소리치면?", "answer": "고래고래!"},
+    {"question": "원숭이가 웃으면?", "answer": "우끼끼!"},
+    {"question": "닭이 추우면?", "answer": "닭살이 돋아요!"},
+    {"question": "눈사람이 웃으면?", "answer": "눈웃음!"},
+    {"question": "곤충 중에 가장 졸린 곤충은?", "answer": "잠자리!"},
+    {"question": "학이 공부하러 가는 곳은?", "answer": "학교!"},
+    {"question": "세상에서 가장 큰 나무는?", "answer": "대나무!"},
+    {"question": "세상에서 가장 작은 나무는?", "answer": "소나무!"},
+    {"question": "사자가 가장 좋아하는 말은?", "answer": "사자성어!"},
+    {"question": "세상에서 가장 친절한 바다는?", "answer": "친절해!"},
+    {"question": "세상에서 가장 궁금한 바다는?", "answer": "궁금해!"},
+    {"question": "세상에서 가장 사랑하는 바다는?", "answer": "사랑해!"},
+    {"question": "세상에서 가장 시원한 바다는?", "answer": "시원해!"},
+    {"question": "세상에서 가장 행복한 바다는?", "answer": "행복해!"},
+    {"question": "왕이 넘어지면?", "answer": "킹콩!"},
+    {"question": "아몬드가 죽으면?", "answer": "다이아몬드!"},
+    {"question": "사과가 웃으면?", "answer": "풋사과!"},
+    {"question": "물고기의 반대말은?", "answer": "불고기!"},
+    {"question": "곰이 뜨거운 물에 목욕하면?", "answer": "곰탕!"},
+    {"question": "아기가 쿨쿨 잠을 자면?", "answer": "아기자기!"},
+    {"question": "왕이 비를 흠뻑 맞으면?", "answer": "왕비!"},
+    {"question": "미국에 비가 내리면?", "answer": "USB! (US+비)"},
+    {"question": "가장 빨리 도망치는 닭은?", "answer": "후다닭!"},
+    {"question": "머리보다 높은 곳에 있는 과일은?", "answer": "키위! (키 위)"},
+    {"question": "숫자 5와 2가 만나면 되는 채소는?", "answer": "오이! (오+이)"},
+    {"question": "4와 2가 만나서 '다!' 하고 외치면 되는 음료는?", "answer": "사이다! (사+이+다)"},
+    {"question": "숫자 1000과 4가 만나면 날개가 생기는 것은?", "answer": "천사! (천+사)"},
+    {"question": "물 위에 둥둥 뜨는 과일은?", "answer": "배!"},
+    {"question": "잠꾸러기가 좋아하는 과일은?", "answer": "자두! (자도 자도)"},
+    {"question": "배가 춥다고 말하는 채소는?", "answer": "배추! (배 추워)"},
+    {"question": "떠나는 친구를 붙잡는 채소는?", "answer": "가지! (가지 마)"},
+    {"question": "세상에서 가장 쉬운 숫자는?", "answer": "190000! (십구만)"},
+    {"question": "세상에서 가장 지루한 중학교는?", "answer": "로딩 중!"},
+    {"question": "목수가 가장 좋아하는 요일은?", "answer": "목요일!"},
+    {"question": "칠면조는 얼굴이 몇 개일까?", "answer": "일곱 개! (七面鳥)"},
+    {"question": "마당에 장독이 딱 하나 있는 나라는?", "answer": "독일! (독 하나)"},
+    {"question": "산이 엉엉 우는 도시는?", "answer": "울산!"},
+    {"question": "빵이 배꼽 잡고 웃으면?", "answer": "빵 터진다!"},
+    {"question": "바나나가 킥킥 웃으면?", "answer": "바나나킥!"},
+    {"question": "밭에서 '감자 캐냐?' 하고 묻는 나라는?", "answer": "케냐!"},
+    {"question": "임금님의 딸과 이름이 같은 도시는?", "answer": "공주!"},
+    {"question": "시장에서 파를 덤으로 주는 도시는?", "answer": "파주!"},
+]
+
 DEFAULTS: Dict[str, Any] = {
     "enabled": False,
     "interval_seconds": 600,
@@ -437,6 +487,17 @@ def find_history_sample(date_str: str, samples: Optional[Sequence[Dict[str, Any]
     return pool[day_of_year % len(pool)]
 
 
+def pick_daily_joke(issue_date: str) -> Dict[str, str]:
+    """날짜(YYYY-MM-DD)로 매일 결정적으로 아재개그 1개를 고른다.
+
+    day-of-year 순환(1월 1일=0번)이라 연속한 날에는 절대 같은 개그가 나오지 않는다.
+    반환값은 사본이라 호출자가 변형해도 DAILY_JOKES 는 그대로다.
+    """
+    _validate_date(issue_date)
+    day_of_year = datetime.strptime(issue_date, "%Y-%m-%d").timetuple().tm_yday
+    return dict(DAILY_JOKES[(day_of_year - 1) % len(DAILY_JOKES)])
+
+
 def _ordered_choices(correct: str, distractors: Sequence[str], date_str: str) -> Tuple[List[str], int]:
     options = [str(d) for d in distractors[:3] if str(d) != correct]
     options.append(correct)
@@ -545,6 +606,7 @@ def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources
     ]
 
     quiz, answer_key = build_draft_quiz(date_str, history_sample)
+    daily_joke = pick_daily_joke(date_str)
 
     date_obj = datetime.strptime(date_str, "%Y-%m-%d")
     weekday = KOREAN_WEEKDAYS[date_obj.weekday()]
@@ -569,6 +631,7 @@ def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources
         "sections": sections,
         "game_news": {"title": "게임 정보", "items": game_items},
         "quiz": quiz,
+        "daily_joke": daily_joke,
         "answer_key": answer_key,
         "sources": [dict(s) for s in sources],
         "image_mode": IMAGE_MODE,
@@ -581,7 +644,7 @@ def validate_issue(issue: Any) -> List[str]:
     problems: List[str] = []
     if not isinstance(issue, dict):
         return ["issue must be an object"]
-    for key in ("date", "sections", "game_news", "quiz", "answer_key", "sources", "image_mode"):
+    for key in ("date", "sections", "game_news", "quiz", "daily_joke", "answer_key", "sources", "image_mode"):
         if key not in issue:
             problems.append(f"missing key: {key}")
     if problems:
@@ -648,6 +711,15 @@ def validate_issue(issue: Any) -> List[str]:
     if isinstance(quiz, dict) and not isinstance(quiz.get("thought"), dict):
         problems.append("quiz.thought must be an object")
 
+    joke = issue.get("daily_joke")
+    if not isinstance(joke, dict):
+        problems.append("daily_joke must be an object with question and answer")
+    else:
+        for field in ("question", "answer"):
+            value = joke.get(field)
+            if not isinstance(value, str) or not value.strip():
+                problems.append(f"daily_joke.{field} must be a non-empty string")
+
     answer_key = issue.get("answer_key")
     if not isinstance(answer_key, dict):
         problems.append("answer_key must be an object")
@@ -669,7 +741,10 @@ def validate_issue(issue: Any) -> List[str]:
 
 
 def split_public_issue(issue: Dict[str, Any]) -> Dict[str, Any]:
-    """정답지를 뺀 공개용 이슈 사본(화면 렌더링용)."""
+    """정답지를 뺀 공개용 이슈 사본(화면 렌더링용).
+
+    daily_joke 는 퀴즈 정답이 아니라 웃음 코너이므로 question·answer 를 그대로 둔다.
+    """
     public = {k: copy.deepcopy(v) for k, v in issue.items() if k != "answer_key"}
     return public
 
@@ -764,9 +839,19 @@ def render_svg_card(issue: Dict[str, Any], *, max_bytes: int = SVG_MAX_BYTES) ->
         y += 10
         if y > 560:
             break
-    parts.append('<rect x="60" y="572" width="1080" height="2" fill="#d8c28e"/>')
-    parts.append('<text x="60" y="608" font-family="sans-serif" font-size="22" fill="#666">'
-                 f'{xml_escape("▶ " + PUBLIC_PAGE_URL, max_length=80)}</text>')
+    joke = issue.get("daily_joke") if isinstance(issue.get("daily_joke"), dict) else {}
+    joke_q = clean_text(joke.get("question") or "", max_length=80)
+    joke_line = ("😄 오늘의 아재개그: Q. " + joke_q) if joke_q else ""
+    if not joke_line:
+        parts.append('<rect x="60" y="572" width="1080" height="2" fill="#d8c28e"/>')
+        parts.append('<text x="60" y="608" font-family="sans-serif" font-size="22" fill="#666">'
+                     f'{xml_escape("▶ " + PUBLIC_PAGE_URL, max_length=80)}</text>')
+    else:
+        parts.append('<rect x="60" y="556" width="1080" height="2" fill="#d8c28e"/>')
+        parts.append('<text x="60" y="592" font-family="sans-serif" font-size="24" fill="#8a5a00">'
+                     f'{xml_escape(_wrap_text(joke_line, 44, 1)[0], max_length=80)}</text>')
+        parts.append('<text x="60" y="622" font-family="sans-serif" font-size="20" fill="#666">'
+                     f'{xml_escape("▶ " + PUBLIC_PAGE_URL, max_length=80)}</text>')
     parts.append("</svg>")
     svg = "\n".join(parts) + "\n"
     size = len(svg.encode("utf-8"))
@@ -825,11 +910,16 @@ def _build_pr_body(issue: Dict[str, Any], *, max_bytes: int = PR_BODY_MAX_BYTES)
     date_str = issue["date"]
     source_names = ", ".join(str(s.get("name")) for s in issue.get("sources", [])[:6]) or "내장 역사 샘플"
     quiz_count = len(issue.get("quiz", {}).get("questions", []))
+    joke = issue.get("daily_joke") if isinstance(issue.get("daily_joke"), dict) else {}
+    joke_q = clean_text(joke.get("question") or "", max_length=80)
+    joke_a = clean_text(joke.get("answer") or "", max_length=80)
+    joke_line = f"- 오늘의 아재개그: Q. {joke_q} / A. {joke_a}" if joke_q else "- 오늘의 아재개그: (없음)"
     body = "\n".join([
         f"📰 주니어 오늘 신문 {date_str} 초안 (s21-worker `junior_news` 자동 생성 · Draft)",
         "",
         f"- 날짜: {date_str} ({issue.get('weekday', '')})",
         f"- 구성: 6개 분야 + 게임 코너 + 퀴즈 {quiz_count}문제 + 서술형 1문항",
+        joke_line,
         f"- 수집 출처: {source_names}",
         f"- image_mode: `{issue.get('image_mode')}` (자체 경량 SVG 카드 ≤200KB, 외부 이미지 URL 없음)",
         f"- 정답지: `issues/{date_str}.json` 의 `answer_key` (날짜별 조회·재채점용, 문제와 분리)",
