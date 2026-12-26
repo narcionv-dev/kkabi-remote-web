@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""modules/rate_watch.py — 환율 기준선 알림 모듈 (open.er-api.com, API 키 불필요).
+"""modules/rate_watch.py — 환율 기준선 알림 모듈 (open.er-api.com, API 키 불필요, 기본 비활성).
 
 - `https://open.er-api.com/v6/latest/KRW` (무료 공개 API)를 GET 해서 KRW 기준 `rates`
   (1 KRW = x 외화)를 받아 역수로 환산한다: `1 USD = N KRW`, `100 JPY = N KRW`.
