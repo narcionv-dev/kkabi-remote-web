@@ -70,6 +70,25 @@ class ResponseTimeTests(unittest.TestCase):
         self.assertIn("응답 시간 초과(timeout)", alerts[0].text)
         self.assertEqual(state["targets"]["sv"]["last_issue_count"], 1)
 
+    def test_urlerror_wrapping_timeout_is_classified_as_timeout_issue(self):
+        # 실제 urllib 경로는 socket timeout 을 URLError(reason=TimeoutError) 로 감싼다.
+        from urllib import error as urlerror
+        import modules.web_qa as wq
+
+        class _TimeoutOpener:
+            def open(self, req, timeout=None):
+                raise urlerror.URLError(TimeoutError("timed out"))
+
+        bounded = wq._BoundedUrllibTransport(1024 + 1)
+        bounded._opener = _TimeoutOpener()
+        module = WebQaModule({}, transport=None, now_fn=lambda: 1_800_000_000.0,
+                             log=lambda m: None, resolver=fakes.public_resolver)
+        module._bounded_transport_for = lambda default_max_body_bytes=None: bounded
+        alerts, state = module.check(self.cfg(), {})
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("응답 시간 초과(timeout)", alerts[0].text)
+        self.assertEqual(state["targets"]["sv"]["last_issue_count"], 1)
+
     def test_content_type_mismatch_flagged(self):
         module = self.build(self.page_handler(headers={"Content-Type": "application/json"}))
         alerts, _ = module.check(self.cfg(), {})

@@ -78,6 +78,20 @@ class ExternalUrlTests(DiffSecurityTestBase):
         out = coder.handle_command("demo 링크")
         self.assertIn("✅ 미니 코더 완료", out)
 
+    def test_uppercase_scheme_external_url_blocks(self):
+        self.llm.response = self.plan_url("HTTPS://evil.example.com/x")
+        coder = self.build()
+        out = coder.handle_command("demo 링크 추가")
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "SECURITY BLOCK")
+        self.assertIn("Unknown external URL detected", lines[1])
+        self.assertIn("evil.example.com", lines[1])
+        self.assertEqual(lines[2], "PR creation cancelled.")
+        self.assertEqual(self.github.calls, [])
+        self.assertNotIn("commit", self.runner.subcommands())
+        self.assertNotIn("push", self.runner.subcommands())
+        self.assertEqual((self.work / "app.py").read_text(encoding="utf-8"), "print('hello')\n")
+
     def test_scan_helpers(self):
         blocked = scan_added_lines_for_urls(
             ["x = 'https://evil.example.com/a'", "y = 'https://github.com/ok'"],
@@ -87,6 +101,11 @@ class ExternalUrlTests(DiffSecurityTestBase):
         self.assertTrue(host_is_allowed("sub.narcion-spec.github.io", ["narcion-spec.github.io"]))
         self.assertFalse(host_is_allowed("notgithub.com", ["github.com"]))
         self.assertTrue(host_is_allowed("x.y.com", ["*.y.com"]))
+        # URL 패턴은 대소문자 구분 없이 스킴을 잡는다(HTTPS:// 우회 차단)
+        self.assertEqual(scan_added_lines_for_urls(
+            ["x = 'HTTPS://evil.example.com/x'", "y = 'HtTp://mixed.example.org/y'",
+             "z = 'HTTPS://github.com/ok'"],
+            list(DEFAULT_ALLOWED_URL_HOSTS)), ["evil.example.com", "mixed.example.org"])
 
 
 if __name__ == "__main__":

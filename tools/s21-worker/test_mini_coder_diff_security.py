@@ -13,7 +13,7 @@ import fakes
 import worker as worker_mod
 from modules.mini_coder import (
     CommandResult, DEFAULT_MINI_CODER_CONFIG, DraftPRResult, MiniCoder, MiniCoderError,
-    SubprocessRunner, validate_edit_path,
+    SubprocessRunner, build_added_lines_map, diff_added_lines, validate_edit_path,
 )
 
 FAKE_GITHUB = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
@@ -183,6 +183,40 @@ class FinalDiffScanTests(DiffSecurityTestBase):
                 out = coder.handle_command("demo 수정")
                 self.assert_blocked(out, "Unsafe code change detected")
                 self.assertIn(label, out)
+
+    def test_plus_plus_added_lines_are_scanned_as_content(self):
+        # 추가 라인 내용이 `+`로 시작하면 diff 에서 `+++...` 로 보인다 — 헤더가 아니라 내용으로 스캔해야 한다.
+        cases = [
+            ("++eval(input())", "Unsafe code change detected", "eval(", None),
+            ('++api_key = "TEST_FAKE_API_KEY_1234567890"', "Potential secret detected.", None,
+             "TEST_FAKE_API_KEY_1234567890"),
+        ]
+        for replace, detail, label, secret in cases:
+            with self.subTest(replace=replace):
+                self.reset_world()
+                (self.work / "note.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+                self.llm = FakeLLM(response=json.dumps({"summary": "수정", "edits": [
+                    {"path": "note.txt", "search": "alpha",
+                     "replace": f"alpha\n{replace}"}]}, ensure_ascii=False))
+                coder = self.build()
+                out = coder.handle_command("demo 수정")
+                self.assert_blocked(out, detail, secret=secret)
+                if label:
+                    self.assertIn(label, out)
+
+    def test_diff_headers_excluded_but_plus_plus_content_kept(self):
+        git_diff = ("--- a/app.py\n"
+                    "+++ b/app.py\n"
+                    "@@ -1 +1,2 @@\n"
+                    "-old\n"
+                    "+new\n"
+                    "+++eval(input())\n")
+        self.assertEqual(diff_added_lines(git_diff), ["new", "++eval(input())"])
+        self.assertEqual(diff_added_lines("+++ /dev/null\n+++ ok\n"), ["++ ok"])
+        added_map, added_total, removed_total = build_added_lines_map(
+            {"app.py": "old\n"}, {"app.py": "new\n++eval(input())\n"})
+        self.assertEqual(added_map["app.py"], ["new", "++eval(input())"])
+        self.assertEqual((added_total, removed_total), (2, 1))
 
     def test_safe_edit_still_creates_draft_pr(self):
         self.llm.response = self.code("hi")

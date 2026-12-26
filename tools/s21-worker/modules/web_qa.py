@@ -1012,6 +1012,10 @@ class _BoundedUrllibTransport(UrllibTransport):
             return _BoundedHttpResponse(exc.code, resp_headers, payload,
                                         bytes_received=received, body_truncated=truncated)
         except (urlerror.URLError, TimeoutError, OSError) as exc:
+            # urllib 은 socket timeout 을 URLError(reason=TimeoutError) 로 감싸 올린다.
+            # 이때 type 이름은 URLError 라서 timeout 분류("timeout" 문자열 검사)에 빠지므로 TimeoutError 로 남긴다.
+            if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+                raise NetworkError("network error: TimeoutError") from None
             raise NetworkError(f"network error: {type(exc).__name__}") from None
 
 

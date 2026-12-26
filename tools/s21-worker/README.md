@@ -357,7 +357,7 @@ ISSUE→RECOVERED→재발 cycle 키·부분 상태 유실·worker dedupe, `<scr
 SSRF/리다이렉트 차단, 안정 dedupe_key·재시도·복구, compact 2줄, worker 통합)을 포함합니다.
 원격 스위치(허용 키 화이트리스트·금지 키 문서 전체 거부·HTTPS/allow_hosts/SSRF 가드·상태 저장·재시작 이어받기·
 /toggle 허용 목록·`--status` 원격 설정 줄·`web_qa` 공존)을 포함합니다.
-현재 테스트 수: 기존 193 + PR-T3 41 + 웹 QA 44 + 웹 QA 리뷰 반영 25 + 웹 QA 차단결함 회귀 4 + 웹 QA 2차 리뷰 반영 4 + 웹 QA 3차 리뷰 반영 2 + 웹 QA 최종 리뷰 반영 2 + 원격 스위치 25 + `/setkey` 19 + 미니 코더 36 = **395** + v2.1.1 신규 97(`test_setkey_security`·`test_env_permissions`·`test_secret_redaction`·`test_mini_coder_diff_security`·`test_mini_coder_large_diff`·`test_mini_coder_external_url`·`test_remote_config_signature`·`test_web_qa_required_selector`·`test_web_qa_response_time`·`test_llm_token_budget`·`test_llm_cache`·`test_watchdog`) = **492**.
+현재 테스트 수: 기존 193 + PR-T3 41 + 웹 QA 44 + 웹 QA 리뷰 반영 25 + 웹 QA 차단결함 회귀 4 + 웹 QA 2차 리뷰 반영 4 + 웹 QA 3차 리뷰 반영 2 + 웹 QA 최종 리뷰 반영 2 + 원격 스위치 25 + `/setkey` 19 + 미니 코더 36 = **395** + v2.1.1 신규 97(`test_setkey_security`·`test_env_permissions`·`test_secret_redaction`·`test_mini_coder_diff_security`·`test_mini_coder_large_diff`·`test_mini_coder_external_url`·`test_remote_config_signature`·`test_web_qa_required_selector`·`test_web_qa_response_time`·`test_llm_token_budget`·`test_llm_cache`·`test_watchdog`) = **497** (PR #35 차단결함 회귀 4건 포함).
 `/setkey`(기본 모델·커스텀 모델·`openai-compatible` 기존 모델 유지·`off` 해제·2줄 사용법·주입 거부·미지원 provider·비인가 chat_id·`deleteMessage` 실패 시에도 저장/비노출·쓰기 실패 비노출·0o600 원자 저장·CRLF/주석 보존·즉시 반영)을 포함합니다.
 미니 코더(비활성 기본·LLM_API_KEY 미설정 안내·미등록 alias 거부·정상 흐름 Draft PR/브랜치 prefix/main 보호·테스트 실패 시 커밋/푸시/PR 0회·원복·차단 경로 7종 포함 29개 경로·prefix 경계·max_files/max_patch_bytes/max_tasks_per_day 초과·날짜별 리셋·search 불일치/다중 일치·심링크·LLM 셸 명령 필드 거부·Draft 강제·본문 1,500 B·비밀값 비노출·worker/telegram `/task` 연결)을 포함합니다.
 

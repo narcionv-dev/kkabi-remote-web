@@ -102,7 +102,7 @@ DANGEROUS_CODE_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("base64 decode", re.compile(r"base64\.(?:b64decode|decodebytes|urlsafe_b64decode)\s*\(|base64\s+(?:-d|--decode)\b")),
     ("dynamic import", re.compile(r"\b__import__\s*\(|\bimportlib\b|\bimport_module\s*\(")),
 )
-URL_PATTERN = re.compile(r"https?://[^\s'\"<>)\]}`]+")
+URL_PATTERN = re.compile(r"(?i)https?://[^\s'\"<>)\]}`]+")
 
 SECURITY_BLOCK_TITLE = "SECURITY BLOCK"
 SECURITY_BLOCK_FOOTER = "PR creation cancelled."
@@ -754,11 +754,21 @@ def scan_added_lines_for_urls(lines: Sequence[str],
     return blocked
 
 
+def _is_diff_file_header(line: str) -> bool:
+    """unified diff 파일 헤더(`+++ b/` · `+++ /dev/null` · `--- a/`)만 헤더로 본다.
+
+    추가 라인 내용이 `+`로 시작하면 diff 에서 `+++...` 가 된다(예: `++eval(input())`
+    → `+++eval(input())`). `+++` 전체를 헤더로 제외하면 이런 라인이 스캔에서 빠진다.
+    """
+    return (line.startswith("+++ b/") or line.startswith("+++ /dev/null")
+            or line.startswith("--- a/"))
+
+
 def diff_added_lines(diff_text: Any) -> List[str]:
-    """unified diff 문자열에서 추가(`+`) 라인만 뽑는다(헤더 `+++` 제외)."""
+    """unified diff 문자열에서 추가(`+`) 라인만 뽑는다(파일 헤더만 제외)."""
     lines: List[str] = []
     for line in str(diff_text or "").splitlines():
-        if line.startswith("+++") or line.startswith("---"):
+        if _is_diff_file_header(line):
             continue
         if line.startswith("+"):
             lines.append(line[1:])
@@ -778,7 +788,7 @@ def build_added_lines_map(originals: Dict[str, str],
                                          lineterm="", n=0))
         file_added: List[str] = []
         for line in diff:
-            if line.startswith("+++") or line.startswith("---"):
+            if _is_diff_file_header(line):
                 continue
             if line.startswith("+"):
                 file_added.append(line[1:])
