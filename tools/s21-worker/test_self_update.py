@@ -617,16 +617,19 @@ class WorkerRestartTests(unittest.TestCase):
         state_path.write_text(json.dumps({"version": 2, "modules": {},
                                           "self_update": {"restart_requested": True}}),
                              encoding="utf-8")
+        from unittest import mock
+        tmp_lock = self.tmp_path / "worker.lock"
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = worker_mod.main(["--config", str(cfg_path), "--env", str(env_path),
-                                  "--state", str(state_path), "--once"])
-        self.assertEqual(rc, EXIT_RESTART_REQUIRED, buf.getvalue())
-        # restart_requested 가 없으면 --once 는 정상 종료(0)
-        state_path.write_text(json.dumps({"version": 2, "modules": {}}), encoding="utf-8")
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(worker_mod.main(["--config", str(cfg_path), "--env", str(env_path),
-                                              "--state", str(state_path), "--once"]), EXIT_OK)
+        with mock.patch.object(worker_mod, "lock_path_for", return_value=tmp_lock):
+            with contextlib.redirect_stdout(buf):
+                rc = worker_mod.main(["--config", str(cfg_path), "--env", str(env_path),
+                                      "--state", str(state_path), "--once"])
+            self.assertEqual(rc, EXIT_RESTART_REQUIRED, buf.getvalue())
+            # restart_requested 가 없으면 --once 는 정상 종료(0)
+            state_path.write_text(json.dumps({"version": 2, "modules": {}}), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(worker_mod.main(["--config", str(cfg_path), "--env", str(env_path),
+                                                  "--state", str(state_path), "--once"]), EXIT_OK)
 
     def test_status_text_shows_self_update_state(self):
         w = self.build()
