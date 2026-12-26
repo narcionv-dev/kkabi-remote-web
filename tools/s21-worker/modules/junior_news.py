@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 from xml.sax import saxutils
 
-from security import SecurityError, follow_safe_request, validate_public_url
+from security import SecretRedactor, SecurityError, collect_env_secrets, follow_safe_request, validate_public_url
 
 try:
     from .base import Alert, BaseModule, ModuleConfigError, ModuleMetadata
@@ -59,6 +59,10 @@ SCHOOL_TERM_PATTERN = re.compile(r"(?:초등학교|중학교|고등학교|유치
 
 DEFAULT_START = (7, 0)      # 07:00 KST
 DEFAULT_DEADLINE = (7, 25)  # 07:25 KST
+DEFAULT_DISPATCH_TIME = "07:30"          # 가족방 텔레그램 발송 시각(KST)
+DEFAULT_DISPATCH_CHAT_ID_ENV = "JUNIOR_NEWS_CHAT_ID"
+FALLBACK_CHAT_ID_ENV = "TELEGRAM_CHAT_ID"
+DISPATCH_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 DEFAULT_BACKOFF_SECONDS = (600, 1200)  # 10분, 20분
 DEFAULT_MAX_ATTEMPTS = 3               # 최초 1 + 재시도 2
 
@@ -180,6 +184,10 @@ DEFAULTS: Dict[str, Any] = {
     "auto_merge": False,
     "blocked_terms": [],  # 설정 기반 금칙어(아이 이름·학교명 등) — 예시는 빈 목록
     "history_samples": None,  # None 이면 내장 HISTORY_SAMPLES
+    "dispatch_enabled": False,  # 07:30 KST 가족방 텔레그램 발송(기본 비활성)
+    "dispatch_time": DEFAULT_DISPATCH_TIME,
+    "dispatch_chat_id_env": DEFAULT_DISPATCH_CHAT_ID_ENV,
+    "public_site_url": PUBLIC_PAGE_URL,
 }
 
 
@@ -226,6 +234,19 @@ def _int_pair(value: Any, name: str, max_first: int = 23, max_second: int = 59) 
     hour, minute = int(value[0]), int(value[1])
     if not (0 <= hour <= max_first and 0 <= minute <= max_second):
         raise ModuleConfigError(f"config value {name} is out of range")
+    return hour, minute
+
+
+def parse_dispatch_time(value: Any) -> Tuple[int, int]:
+    """`HH:MM`(KST) 발송 시각을 검증·변환한다."""
+    if not isinstance(value, str):
+        raise ModuleConfigError("config value dispatch_time must be a HH:MM string")
+    match = DISPATCH_TIME_RE.match(value.strip())
+    if not match:
+        raise ModuleConfigError("config value dispatch_time must be HH:MM")
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ModuleConfigError("config value dispatch_time out of range (00:00..23:59)")
     return hour, minute
 
 
@@ -298,6 +319,21 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not isinstance(blocked, list) or any(not isinstance(t, str) or not t.strip() for t in blocked):
         raise ModuleConfigError("config value blocked_terms must be a list of non-empty strings")
     cfg["blocked_terms"] = [t.strip() for t in blocked]
+
+    if not isinstance(cfg.get("dispatch_enabled"), bool):
+        raise ModuleConfigError("config value dispatch_enabled must be a boolean")
+    hour, minute = parse_dispatch_time(cfg.get("dispatch_time"))
+    cfg["dispatch_time"] = f"{hour:02d}:{minute:02d}"
+    chat_env = cfg.get("dispatch_chat_id_env")
+    if not isinstance(chat_env, str) or not chat_env.strip():
+        raise ModuleConfigError("config value dispatch_chat_id_env must be a non-empty string")
+    cfg["dispatch_chat_id_env"] = chat_env.strip()
+    site_url = cfg.get("public_site_url")
+    if (not isinstance(site_url, str) or not site_url.strip().lower().startswith("https://")
+            or not is_valid_public_url(site_url)):
+        raise ModuleConfigError("config value public_site_url must be an https public URL")
+    site_url = site_url.strip()
+    cfg["public_site_url"] = site_url if site_url.endswith("/") else site_url + "/"
     return cfg
 
 
@@ -374,15 +410,31 @@ def _iter_text_values(value: Any):
             yield from _iter_text_values(v)
 
 
+_NON_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
+
+
+def _normalize_blocked_text(value: Any) -> str:
+    """공백·구두점·기호 제거 + 소문자 정규화 — '하 늘.이' 같은 금칙어 우회를 막는다."""
+    return _NON_WORD_RE.sub("", str(value).casefold())
+
+
 def find_blocked_content(value: Any, blocked_terms: Sequence[str] = ()) -> List[str]:
-    """값(문자열·딕셔너리·목록) 안의 금칙어와 학교명 패턴을 찾는다(중복 제거)."""
-    terms = [t.strip() for t in (blocked_terms or ()) if isinstance(t, str) and t.strip()]
+    """값(문자열·딕셔너리·목록) 안의 금칙어와 학교명 패턴을 찾는다(중복 제거).
+
+    금칙어는 공백·구두점·대소문자를 무시한 정규화 형태로 비교한다(우회 차단).
+    """
+    terms: List[Tuple[str, str]] = []
+    for raw_term in (blocked_terms or ()):
+        if isinstance(raw_term, str) and raw_term.strip():
+            norm = _normalize_blocked_text(raw_term)
+            if norm:
+                terms.append((raw_term.strip(), norm))
     hits: List[str] = []
     seen = set()
     for text in _iter_text_values(value):
-        folded = text.casefold()
-        for term in terms:
-            if term.casefold() in folded and f"term:{term}" not in seen:
+        folded = _normalize_blocked_text(text)
+        for term, norm_term in terms:
+            if norm_term in folded and f"term:{term}" not in seen:
                 seen.add(f"term:{term}")
                 hits.append(f"blocked term: {term}")
         for match in SCHOOL_TERM_PATTERN.finditer(text):
@@ -411,6 +463,79 @@ def format_dispatch_status(published: bool, url: Any = None, *, date_str: Option
             return f"📰 {label} — 발행 완료! {str(url).strip()}"
         return f"📰 {label} — 발행 완료(검수 확인됨)"
     return f"📰 {label} — 아직 발행 전이에요. {DISPATCH_PENDING_TEXT} 중이에요."
+
+
+def resolve_dispatch_chat_id(env: Optional[Dict[str, Any]], cfg: Dict[str, Any]) -> str:
+    """발송 chat_id — dispatch_chat_id_env(기본 JUNIOR_NEWS_CHAT_ID) 우선, 없으면 TELEGRAM_CHAT_ID 폴백."""
+    env = env if isinstance(env, dict) else {}
+    env_name = str(cfg.get("dispatch_chat_id_env") or DEFAULT_DISPATCH_CHAT_ID_ENV).strip()
+    chat_id = str(env.get(env_name or DEFAULT_DISPATCH_CHAT_ID_ENV) or "").strip()
+    if chat_id:
+        return chat_id
+    return str(env.get(FALLBACK_CHAT_ID_ENV) or "").strip()
+
+
+def dispatch_decision(cfg: Dict[str, Any], state: Dict[str, Any], now: float) -> Dict[str, Any]:
+    """지금(기본 07:30 KST) 텔레그램 발송을 해야 하는지 판단한다(상태를 바꾸지 않는다)."""
+    now_dt = datetime.fromtimestamp(float(now), KST)
+    today = now_dt.strftime("%Y-%m-%d")
+    hour, minute = parse_dispatch_time(cfg.get("dispatch_time", DEFAULT_DISPATCH_TIME))
+    due_dt = now_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    base: Dict[str, Any] = {"date": today, "run": False}
+    if state.get("last_dispatched_date") == today:
+        return {**base, "reason": "already_dispatched"}
+    if now < due_dt.timestamp():
+        return {**base, "reason": "before_dispatch_time"}
+    return {**base, "run": True, "reason": "dispatch_window"}
+
+
+def issue_public_url(public_site_url: Any, date_str: str) -> str:
+    """오늘 호의 공개 URL — public_site_url 이 '/' 로 끝나지 않으면 붙여 준다."""
+    base = str(public_site_url or PUBLIC_PAGE_URL).strip()
+    if not base.endswith("/"):
+        base += "/"
+    return f"{base}?issue={date_str}"
+
+
+def format_dispatch_message(date_str: str, *, published: bool, url: Any = None,
+                            summary: Any = "", daily_joke: Optional[Dict[str, Any]] = None,
+                            source_urls: Sequence[Any] = (), title: str = "주니어 오늘 신문") -> str:
+    """07:30 텔레그램 발송 본문(3~5줄).
+
+    published=False(공개 URL 200 미확인)면 기존 '검수 대기' 1줄 문구만 돌려준다(링크 없음).
+    published=True 면 상태 1줄 + 1줄 요약 + 오늘의 아재개그 + 출처 URL(있을 때).
+    정답지(answer_key)는 어떤 경우에도 넣지 않는다.
+    """
+    if not published:
+        return format_dispatch_status(False, None, date_str=date_str, title=title)
+    lines = [format_dispatch_status(True, url, date_str=date_str, title=title)]
+    lines.append(f"📝 {clean_text(summary, max_length=120) or '오늘의 기사와 퀴즈를 확인해 보세요!'}")
+    if not isinstance(daily_joke, dict):
+        daily_joke = pick_daily_joke(date_str)
+    question = clean_text(daily_joke.get("question"), max_length=80)
+    answer = clean_text(daily_joke.get("answer"), max_length=80)
+    if question and answer:
+        lines.append(f"😄 오늘의 아재개그: Q. {question} / A. {answer}")
+    elif question:
+        lines.append(f"😄 오늘의 아재개그: Q. {question}")
+    source_url = next((str(u).strip() for u in (source_urls or ()) if is_valid_public_url(u)), "")
+    if source_url:
+        lines.append(f"📎 출처: {source_url}")
+    return "\n".join(lines[:5])
+
+
+def _first_source_url(issue: Dict[str, Any]) -> Optional[str]:
+    """발송 메시지의 '출처 URL' — 피드 출처 우선, 없으면 첫 기사 출처 URL."""
+    for src in issue.get("sources") or []:
+        url = src.get("url") if isinstance(src, dict) else None
+        if is_valid_public_url(url):
+            return str(url).strip()
+    for sec in issue.get("sections") or []:
+        for art in (sec.get("articles") if isinstance(sec, dict) else None) or []:
+            for url in (art.get("source_urls") if isinstance(art, dict) else None) or []:
+                if is_valid_public_url(url):
+                    return str(url).strip()
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -451,6 +576,8 @@ def _reject_unsafe_xml(data: bytes) -> None:
     doctype = _prolog_doctype(data)
     if doctype and (b"[" in doctype or b"<!ENTITY" in doctype):
         raise XmlSafetyError("내부 ENTITY 선언이 있는 XML 은 받지 않습니다 (XXE 방지)")
+    if doctype and (b"SYSTEM" in doctype or b"PUBLIC" in doctype):
+        raise XmlSafetyError("외부 DTD(SYSTEM/PUBLIC)를 참조하는 XML 은 받지 않습니다")
 
 
 def parse_rss(xml_bytes: bytes, *, allow_hosts: Sequence[str], max_items: int = MAX_ITEMS_PER_FEED,
@@ -1193,10 +1320,13 @@ class JuniorNewsModule(BaseModule):
                  log: Optional[Callable[[str], None]] = None,
                  resolver: Optional[Callable[[str, int], List[str]]] = None,
                  pr_adapter: Any = None,
-                 index_provider: Optional[Callable[[], List[Dict[str, Any]]]] = None) -> None:
+                 index_provider: Optional[Callable[[], List[Dict[str, Any]]]] = None,
+                 sender: Optional[Callable[[str, str], Any]] = None) -> None:
         super().__init__(env, transport=transport, now_fn=now_fn, log=log, resolver=resolver)
         self.pr_adapter = pr_adapter
         self.index_provider = index_provider or (lambda: [])
+        self.sender = sender
+        self.redactor = SecretRedactor(collect_env_secrets(self.env))
 
     # -- 제출 어댑터 --------------------------------------------------------
 
@@ -1226,6 +1356,7 @@ class JuniorNewsModule(BaseModule):
         today = decision["date"]
 
         if not decision["run"]:
+            alerts: List[Alert] = []
             if decision.get("stop_now"):
                 state["gave_up_date"] = today
                 state["next_attempt_at"] = None
@@ -1234,10 +1365,10 @@ class JuniorNewsModule(BaseModule):
                                       "attempts": int(state.get("attempts") or 0)})
                 text = (f"📰 주니어 오늘 신문 {today} — 07:25 발행 시간이 지나 오늘은 멈췄어요. "
                         "기존 최신호를 그대로 유지해요.")
-                alert = Alert(key=f"junior_news:stopped:{today}", module=self.name, text=text,
-                              meta={"date": today, "reason": reason})
-                return [alert], state
-            return [], state
+                alerts = [Alert(key=f"junior_news:stopped:{today}", module=self.name, text=text,
+                                meta={"date": today, "reason": reason})]
+            self._maybe_dispatch(cfg, state, now, today)
+            return alerts, state
 
         stage = "collect"
         try:
@@ -1271,7 +1402,9 @@ class JuniorNewsModule(BaseModule):
             stage = "submit"
             result = self._submit_draft(payload, cfg)
         except Exception as exc:  # noqa: BLE001 — 어떤 실패든 당일 재시도 상태로 기록
-            return self._record_failure(cfg, state, now, today, stage, exc)
+            alerts, state = self._record_failure(cfg, state, now, today, stage, exc)
+            self._maybe_dispatch(cfg, state, now, today)
+            return alerts, state
 
         attempts_today = (int(state.get("attempts") or 0) + 1) if state.get("attempt_date") == today else 1
         dry_run = bool(result.get("dry_run"))
@@ -1290,6 +1423,9 @@ class JuniorNewsModule(BaseModule):
             "url": result.get("url") or result.get("pr_url"),
             "generated_at": issue["generated_at"],
             "answer_key_kv": True,
+            "summary": (issue.get("summary_lines") or [""])[0],
+            "daily_joke": copy.deepcopy(issue.get("daily_joke")),
+            "source_url": _first_source_url(issue),
         }
         _push_history(state, {"date": today, "status": "published", "attempts": attempts_today,
                               "dry_run": dry_run, "files": len(payload["files"])})
@@ -1303,11 +1439,91 @@ class JuniorNewsModule(BaseModule):
                       text="\n".join(lines),
                       meta={"date": today, "dry_run": dry_run, "head": payload["head"],
                             "files": sorted(payload["files"])})
+        self._maybe_dispatch(cfg, state, now, today)
         return [alert], state
+
+    # -- 07:30 KST 가족방 텔레그램 발송 ---------------------------------------
+
+    def _check_published(self, url: str, cfg: Dict[str, Any]) -> bool:
+        """공개 사이트의 오늘 호 URL 이 실제 HTTP 200 인지 확인한다(SSRF 가드 경유)."""
+        if not is_valid_public_url(url) or not url.lower().startswith("https://"):
+            return False
+        host = urlsplit(url).hostname or ""
+        try:
+            _final_url, resp = follow_safe_request(
+                url, allow_hosts=[host], transport=self.transport,
+                timeout=cfg["timeout_seconds"], max_bytes=256 * 1024, resolver=self.resolver)
+        except Exception as exc:  # SecurityError·네트워크 오류 — 미발행으로 간주
+            self.log(f"[WARN] junior_news published check failed: {type(exc).__name__}")
+            return False
+        return int(resp.status) == 200
+
+    def _maybe_dispatch(self, cfg: Dict[str, Any], state: Dict[str, Any], now: float, today: str,
+                        *, force: bool = False) -> None:
+        """07:30 KST 발송 — 시각·중복·공개 여부를 확인하고 sender(chat_id, text)를 1회 호출한다."""
+        if not cfg.get("dispatch_enabled"):
+            return
+        if not force and not dispatch_decision(cfg, state, now)["run"]:
+            return
+        chat_id = resolve_dispatch_chat_id(self.env, cfg)
+        if not chat_id:
+            self.log(f"[WARN] junior_news dispatch skipped: no chat id ({cfg['dispatch_chat_id_env']})")
+            return
+        if self.sender is None:
+            self.log("[WARN] junior_news dispatch skipped: sender not configured")
+            return
+        url = issue_public_url(cfg["public_site_url"], today)
+        published = self._check_published(url, cfg)
+        info = state.get("last_issue") if isinstance(state.get("last_issue"), dict) else {}
+        if info.get("date") == today:
+            summary = info.get("summary") or ""
+            daily_joke = info.get("daily_joke") if isinstance(info.get("daily_joke"), dict) else None
+            source_url = info.get("source_url")
+        else:
+            summary, daily_joke, source_url = "", None, None
+        if daily_joke is None:
+            daily_joke = pick_daily_joke(today)
+        text = format_dispatch_message(today, published=published, url=url, summary=summary,
+                                       daily_joke=daily_joke,
+                                       source_urls=[source_url] if source_url else ())
+        try:
+            sent = bool(self.sender(chat_id, text))
+        except Exception as exc:  # 발신 실패 — 상태만 남기고 다음 체크에 재시도
+            sent = False
+            self.log(f"[WARN] junior_news dispatch sender error: {type(exc).__name__}")
+        if sent:
+            state["last_dispatched_date"] = today
+            state["last_dispatch_error"] = None
+            state["last_dispatch"] = {"date": today, "published": bool(published),
+                                      "url": url if published else None, "at": int(now)}
+            _push_history(state, {"date": today, "status": "dispatched", "published": bool(published)})
+        else:
+            state["last_dispatch_error"] = {"date": today, "error": "send_failed", "at": int(now)}
+            _push_history(state, {"date": today, "status": "dispatch_failed"})
+            self.log(f"[WARN] junior_news dispatch failed: {today}")
+
+    def dispatch_now(self, config: Optional[Dict[str, Any]] = None,
+                     state: Optional[Dict[str, Any]] = None, *, force: bool = True) -> Tuple[bool, Dict[str, Any]]:
+        """수동 테스트용 즉시 발송 — dispatch_enabled 와 무관하게 지금 1회 발송을 시도한다.
+
+        force=True 면 07:30 발송 시각·당일 중복 게이트를 건너뛴다. 반환: (발송 성공 여부, 새 상태).
+        """
+        cfg = load_module_config(self.module_config(config))
+        cfg["dispatch_enabled"] = True
+        new_state = self.copy_state(state)
+        new_state.setdefault("version", 1)
+        now = self.now()
+        today = datetime.fromtimestamp(now, KST).strftime("%Y-%m-%d")
+        if force:
+            new_state.pop("last_dispatched_date", None)
+        self._maybe_dispatch(cfg, new_state, now, today, force=force)
+        ok = new_state.get("last_dispatched_date") == today and not new_state.get("last_dispatch_error")
+        return ok, new_state
 
     def _record_failure(self, cfg: Dict[str, Any], state: Dict[str, Any], now: float,
                         today: str, stage: str, exc: BaseException) -> Tuple[List[Alert], Dict[str, Any]]:
-        message = f"{type(exc).__name__}: {exc}"[:200]
+        raw_message = f"{type(exc).__name__}: {exc}"
+        message = self.redactor.redact(raw_message)[:200]  # 토큰·API 키 유출 원천 차단
         attempts = (int(state.get("attempts") or 0) + 1) if state.get("attempt_date") == today else 1
         state["attempt_date"] = today
         state["attempts"] = attempts

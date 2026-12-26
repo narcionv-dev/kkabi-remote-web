@@ -15,15 +15,20 @@ from modules.junior_news import (
     AnswerKeyError, DAILY_JOKES, DirectMainPushError, DISPATCH_PENDING_TEXT, FeedFormatError,
     HISTORY_SAMPLES, HISTORY_SOURCE_URL, IMAGE_MODE, KST, JuniorNewsError, JuniorNewsModule,
     SvgSizeError, XmlSafetyError, build_draft_issue, build_pr_payload, collect_feeds,
-    find_blocked_content, find_history_sample, format_dispatch_status, get_answer_key, grade_answer,
-    is_valid_public_url, load_module_config, parse_rss, pick_daily_joke, render_svg_card,
+    dispatch_decision, find_blocked_content, find_history_sample, format_dispatch_message,
+    format_dispatch_status, get_answer_key, grade_answer, is_valid_public_url, issue_public_url,
+    load_module_config, parse_rss, pick_daily_joke, render_svg_card, resolve_dispatch_chat_id,
     schedule_decision, split_public_issue, validate_issue,
 )
+from security import SecurityError
 from worker import Worker
 
 DATE = "2026-12-26"
 TODAY = "2026-12-26"
 FEED_URL = "https://www.nasa.gov/feed/"
+SITE_URL = "https://narcionv-dev.github.io/junior-news-web/"
+PUBLIC_URL = SITE_URL + "?issue=" + TODAY
+TOKEN = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
 ALLOW = ["www.nasa.gov"]
 FEEDS = [{"id": "nasa", "name": "NASA", "category": "science", "url": FEED_URL}]
 
@@ -633,6 +638,11 @@ class JuniorNewsTests(unittest.TestCase):
         for feed in block["feeds"]:
             self.assertIn(feed["url"].split("/")[2], block["allow_hosts"])
         self.assertEqual(block["blocked_terms"], [])  # 예시는 빈 목록(실제 이름/학교 금지)
+        # 07:30 텔레그램 발송 설정 키 — 기본 비활성
+        self.assertIs(block["dispatch_enabled"], False)
+        self.assertEqual(block["dispatch_time"], "07:30")
+        self.assertEqual(block["dispatch_chat_id_env"], "JUNIOR_NEWS_CHAT_ID")
+        self.assertEqual(block["public_site_url"], SITE_URL)
         self.assertTrue(raw["modules"]["github_watcher"]["enabled"])  # 기존 키 무변경
         load_module_config(block)  # 예시 설정이 그대로 로드 가능
 
@@ -650,6 +660,293 @@ class JuniorNewsTests(unittest.TestCase):
                             log=lambda m: None)
             self.assertIn("junior_news", worker.modules)
             self.assertNotIn("junior_news", worker.enabled_module_names())
+
+    # ------------------------------------------------------------- 07:30 발송 연동
+
+    def _dispatch_module(self, world, now_box, env=None, sender=None):
+        calls = []
+
+        def record(chat_id, text):
+            calls.append((chat_id, text))
+            return True
+
+        transport = fakes.FakeTransport(world.handler)
+        module = JuniorNewsModule(env or {}, transport=transport, now_fn=lambda: now_box[0],
+                                  log=lambda m: None, resolver=fakes.public_resolver,
+                                  sender=sender or record)
+        return module, transport, calls
+
+    def test_dispatch_time_decision_and_config_validation(self):
+        self.assertFalse(load_module_config({})["dispatch_enabled"])
+        cfg = load_module_config({"dispatch_enabled": True})
+        self.assertEqual(cfg["dispatch_time"], "07:30")
+        self.assertEqual(cfg["dispatch_chat_id_env"], "JUNIOR_NEWS_CHAT_ID")
+        self.assertEqual(cfg["public_site_url"], SITE_URL)
+        before = dispatch_decision(cfg, {}, kst_ts(hour=7, minute=29, second=59))
+        self.assertFalse(before["run"])
+        self.assertEqual(before["reason"], "before_dispatch_time")
+        same_day = dispatch_decision(cfg, {}, kst_ts(hour=7, minute=30))
+        self.assertTrue(same_day["run"])
+        self.assertEqual(same_day["date"], TODAY)
+        done = dispatch_decision(cfg, {"last_dispatched_date": TODAY}, kst_ts(hour=7, minute=30))
+        self.assertFalse(done["run"])
+        self.assertEqual(done["reason"], "already_dispatched")
+        # 어제 발송 기록은 오늘을 막지 않는다 / 07:30 이후 늦게 깨어나도 오늘 1회는 보낸다
+        self.assertTrue(dispatch_decision(cfg, {"last_dispatched_date": "2026-12-25"},
+                                          kst_ts(hour=9, minute=0))["run"])
+        self.assertEqual(load_module_config({"dispatch_time": "7:05"})["dispatch_time"], "07:05")
+        for bad in ("0730", "24:00", "07:60", "aa:bb", 730):
+            with self.assertRaises(ModuleConfigError):
+                load_module_config({"dispatch_time": bad})
+        with self.assertRaises(ModuleConfigError):
+            load_module_config({"dispatch_enabled": "yes"})
+        with self.assertRaises(ModuleConfigError):
+            load_module_config({"dispatch_chat_id_env": "  "})
+        with self.assertRaises(ModuleConfigError):
+            load_module_config({"public_site_url": "http://example.com/x"})
+        self.assertEqual(load_module_config({"public_site_url": SITE_URL.rstrip("/")})["public_site_url"],
+                         SITE_URL)
+        self.assertEqual(issue_public_url(SITE_URL.rstrip("/"), TODAY), PUBLIC_URL)
+
+    def test_dispatch_published_sends_link_joke_summary_source_and_blocks_duplicate(self):
+        world = FeedWorld({FEED_URL: rss_xml(NASA_ITEMS), PUBLIC_URL: (200, b"<html>ok</html>")})
+        now = [kst_ts(hour=7, minute=5)]
+        module, transport, calls = self._dispatch_module(
+            world, now, env={"JUNIOR_NEWS_CHAT_ID": "-100777", "TELEGRAM_CHAT_ID": "555"})
+        cfg = {"enabled": True, "feeds": FEEDS, "allow_hosts": ALLOW, "dispatch_enabled": True}
+        # 07:05 초안 생성 — dry-run(공개 안 됨), 발송 시각 전이라 발송 없음
+        alerts, state = module.check(cfg, {})
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(calls, [])
+        self.assertEqual(state["last_issue"]["summary"], NASA_ITEMS[0]["title"])
+        self.assertEqual(state["last_issue"]["source_url"], FEED_URL)
+
+        # 07:30 — 공개 URL 200 OK 확인 후 링크·아재개그·요약·출처 포함 발송(1회)
+        now[0] = kst_ts(hour=7, minute=30)
+        alerts, state = module.check(cfg, state)
+        self.assertEqual(alerts, [])
+        self.assertEqual(len(calls), 1)
+        chat_id, text = calls[0]
+        self.assertEqual(chat_id, "-100777")
+        lines = text.splitlines()
+        self.assertTrue(3 <= len(lines) <= 5, text)
+        self.assertIn("발행 완료", text)
+        self.assertIn(PUBLIC_URL, text)
+        joke = pick_daily_joke(TODAY)
+        self.assertIn(joke["question"], text)
+        self.assertIn(joke["answer"], text)
+        self.assertIn(NASA_ITEMS[0]["title"], text)
+        self.assertIn("📎 출처: " + FEED_URL, text)
+        self.assertNotIn("검수 대기", text)
+        self.assertNotIn("answer_key", text)
+        self.assertNotIn("목성은 태양계에서 가장 큰 행성이에요", text)
+        self.assertEqual(state["last_dispatched_date"], TODAY)
+        self.assertTrue(state["last_dispatch"]["published"])
+        self.assertEqual(state["last_dispatch"]["url"], PUBLIC_URL)
+        self.assertEqual([r["url"] for r in transport.requests].count(PUBLIC_URL), 1)
+
+        # 같은 날 다시 체크해도 중복 발송하지 않는다(공개 URL 재확인도 없음)
+        now[0] = kst_ts(hour=7, minute=40)
+        alerts, state = module.check(cfg, state)
+        self.assertEqual(alerts, [])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([r["url"] for r in transport.requests].count(PUBLIC_URL), 1)
+
+    def test_dispatch_not_published_sends_only_review_pending_one_liner(self):
+        world = FeedWorld({FEED_URL: rss_xml(NASA_ITEMS), PUBLIC_URL: (404, b"not found")})
+        now = [kst_ts(hour=7, minute=5)]
+        module, transport, calls = self._dispatch_module(world, now, env={"JUNIOR_NEWS_CHAT_ID": "-100777"})
+        cfg = {"enabled": True, "feeds": FEEDS, "allow_hosts": ALLOW, "dispatch_enabled": True}
+        _alerts, state = module.check(cfg, {})
+        now[0] = kst_ts(hour=7, minute=30)
+        alerts, state = module.check(cfg, state)
+        self.assertEqual(alerts, [])
+        self.assertEqual(len(calls), 1)
+        chat_id, text = calls[0]
+        self.assertEqual(chat_id, "-100777")
+        self.assertEqual(text, format_dispatch_status(False, None, date_str=TODAY))
+        self.assertIn(DISPATCH_PENDING_TEXT, text)
+        self.assertNotIn("\n", text)  # 1줄만
+        self.assertNotIn("http", text)  # 링크 없음
+        self.assertNotIn(pick_daily_joke(TODAY)["question"], text)
+        self.assertEqual(state["last_dispatched_date"], TODAY)
+        self.assertFalse(state["last_dispatch"]["published"])
+        self.assertIsNone(state["last_dispatch"]["url"])
+
+        # published=False 는 URL 을 넘겨도 링크 없는 1줄만 돌려준다
+        direct = format_dispatch_message(TODAY, published=False, url=PUBLIC_URL,
+                                         summary=NASA_ITEMS[0]["title"], daily_joke=pick_daily_joke(TODAY),
+                                         source_urls=[FEED_URL])
+        self.assertEqual(direct, format_dispatch_status(False, None, date_str=TODAY))
+        self.assertNotIn("http", direct)
+
+    def test_dispatch_chat_id_priority_and_telegram_chat_id_fallback(self):
+        cfg = load_module_config({})
+        self.assertEqual(resolve_dispatch_chat_id({"JUNIOR_NEWS_CHAT_ID": "-1001",
+                                                   "TELEGRAM_CHAT_ID": "555"}, cfg), "-1001")
+        self.assertEqual(resolve_dispatch_chat_id({"TELEGRAM_CHAT_ID": "555"}, cfg), "555")
+        self.assertEqual(resolve_dispatch_chat_id({}, cfg), "")
+        custom = load_module_config({"dispatch_chat_id_env": "FAMILY_CHAT"})
+        self.assertEqual(resolve_dispatch_chat_id({"FAMILY_CHAT": "-2002", "JUNIOR_NEWS_CHAT_ID": "-1001",
+                                                   "TELEGRAM_CHAT_ID": "555"}, custom), "-2002")
+        self.assertEqual(resolve_dispatch_chat_id({"FAMILY_CHAT": "", "TELEGRAM_CHAT_ID": "555"}, custom), "555")
+
+        # JUNIOR_NEWS_CHAT_ID 미설정 → TELEGRAM_CHAT_ID 로 폴백 발송
+        world = FeedWorld({FEED_URL: rss_xml(NASA_ITEMS), PUBLIC_URL: (200, b"ok")})
+        now = [kst_ts(hour=7, minute=30)]
+        module, _transport, calls = self._dispatch_module(world, now, env={"TELEGRAM_CHAT_ID": "555"})
+        module.check({"enabled": True, "feeds": FEEDS, "allow_hosts": ALLOW, "dispatch_enabled": True}, {})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "555")
+
+        # chat_id 가 전혀 없으면 발송하지 않고 상태도 남기지 않는다(공개 URL 확인도 안 함)
+        world2 = FeedWorld({FEED_URL: rss_xml(NASA_ITEMS), PUBLIC_URL: (200, b"ok")})
+        module2, transport2, calls2 = self._dispatch_module(world2, [kst_ts(hour=7, minute=30)], env={})
+        _alerts, state2 = module2.check(
+            {"enabled": True, "feeds": FEEDS, "allow_hosts": ALLOW, "dispatch_enabled": True}, {})
+        self.assertEqual(calls2, [])
+        self.assertNotIn("last_dispatched_date", state2)
+        self.assertNotIn(PUBLIC_URL, [r["url"] for r in transport2.requests])
+
+    def test_dispatch_disabled_by_default_never_sends(self):
+        world = FeedWorld({FEED_URL: rss_xml(NASA_ITEMS), PUBLIC_URL: (200, b"ok")})
+        now = [kst_ts(hour=7, minute=30)]
+        module, transport, calls = self._dispatch_module(world, now, env={"JUNIOR_NEWS_CHAT_ID": "-100777"})
+        _alerts, state = module.check({"enabled": True, "feeds": FEEDS, "allow_hosts": ALLOW}, {})
+        self.assertEqual(calls, [])
+        self.assertNotIn("last_dispatched_date", state)
+        self.assertNotIn(PUBLIC_URL, [r["url"] for r in transport.requests])
+
+    def test_dispatch_message_never_contains_answer_key(self):
+        items = [{"feed_id": "nasa", "category": "science", "source_name": "NASA",
+                  "title": NASA_ITEMS[0]["title"], "link": NASA_ITEMS[0]["link"], "summary": NASA_ITEMS[0]["summary"]}]
+        sources = [{"id": "nasa", "name": "NASA", "category": "science", "url": FEED_URL, "item_count": 1}]
+        issue = build_draft_issue(DATE, items, sources=sources, generated_at=kst_ts())
+        text = format_dispatch_message(DATE, published=True, url=PUBLIC_URL,
+                                       summary=issue["summary_lines"][0], daily_joke=issue["daily_joke"],
+                                       source_urls=[FEED_URL])
+        lines = text.splitlines()
+        self.assertTrue(3 <= len(lines) <= 5, text)
+        self.assertIn(issue["daily_joke"]["question"], text)
+        self.assertIn(issue["daily_joke"]["answer"], text)
+        self.assertIn(issue["summary_lines"][0], text)
+        self.assertIn(PUBLIC_URL, text)
+        self.assertIn(FEED_URL, text)
+        self.assertNotIn("answer_key", text)
+        for answer in issue["answer_key"]["answers"].values():
+            explanation = str(answer.get("explanation") or "")
+            if len(explanation) > 10:
+                self.assertNotIn(explanation, text)
+        # 출처·요약이 없어도 3줄 이상 유지
+        bare = format_dispatch_message(DATE, published=True, url=PUBLIC_URL)
+        self.assertTrue(3 <= len(bare.splitlines()) <= 5, bare)
+        self.assertIn(pick_daily_joke(DATE)["question"], bare)
+
+    def test_dispatch_now_manual_trigger(self):
+        world = FeedWorld({PUBLIC_URL: (200, b"ok")})
+        module, _transport, calls = self._dispatch_module(
+            world, [kst_ts(hour=6, minute=0)], env={"JUNIOR_NEWS_CHAT_ID": "-100777"})
+        # 발송 시각 전이고 dispatch_enabled 도 꺼져 있어도 수동 실행은 지금 1회 보낸다
+        ok, state = module.dispatch_now({"enabled": True, "feeds": FEEDS, "allow_hosts": ALLOW}, {})
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(state["last_dispatched_date"], TODAY)
+        # force=False 면 같은 날 중복 게이트에 걸려 다시 보내지 않는다
+        ok, state = module.dispatch_now({"enabled": True}, state, force=False)
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 1)
+        # sender 가 없으면 발송 실패로 기록
+        bare = JuniorNewsModule({}, transport=fakes.FakeTransport(world.handler),
+                                now_fn=lambda: kst_ts(hour=7, minute=30), log=lambda m: None,
+                                resolver=fakes.public_resolver)
+        ok, state = bare.dispatch_now({}, {})
+        self.assertFalse(ok)
+        self.assertNotIn("last_dispatched_date", state)
+
+    # ------------------------------------------------------------- 보안 보완
+
+    def test_blocked_terms_normalization_blocks_spacing_and_punctuation_bypass(self):
+        for variant in ("하 늘이", "하.늘이", "하! 늘_이", "하\u200b늘이", "하- 늘/이"):
+            hits = find_blocked_content(variant, ["하늘이"])
+            self.assertTrue(any("blocked term" in h for h in hits), variant)
+        # 대소문자·구두점 우회도 막는다
+        self.assertTrue(find_blocked_content("S.K.Y 뉴스", ["sky"]))
+        self.assertTrue(find_blocked_content({"title": "하늘, 이가 달에 갔대요"}, ["하늘이"]))
+        # 정규화하면 빈 문자열이 되는 기호만 든 금칙어는 아무것도 막지 않는다
+        self.assertEqual(find_blocked_content("정상 기사", ["!!!"]), [])
+        # 기존 동작(일반어 '학교'는 차단하지 않음)은 그대로
+        self.assertEqual(find_blocked_content("우리 학교 친구들", ["하늘이"]), [])
+
+        spaced = {"feed_id": "nasa", "category": "science", "source_name": "NASA",
+                  "title": "하 늘이가 달에 갔대요", "link": "https://www.nasa.gov/name/", "summary": "x"}
+        issue = build_draft_issue(DATE, [spaced], sources=[], generated_at=kst_ts(), blocked_terms=["하늘이"])
+        headlines = [a["headline"] for sec in issue["sections"] for a in sec["articles"]]
+        self.assertNotIn(spaced["title"], headlines)
+        polluted = json.loads(json.dumps(issue))
+        polluted["quiz"]["questions"][0]["prompt"] = "하 늘이가 본 역사는?"
+        self.assertTrue(any("blocked" in p for p in validate_issue(polluted, blocked_terms=["하늘이"])))
+
+    def test_record_failure_redacts_secrets_with_secret_redactor(self):
+        secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        env_secret = "very-secret-env-token-123456"
+
+        def handler(method, url, headers, body, timeout):
+            raise SecurityError(f"boom {secret} {env_secret} Authorization: Bearer topsecretvalue")
+
+        now = [kst_ts(hour=7, minute=0)]
+        module = JuniorNewsModule({"JUNIOR_NEWS_API_TOKEN": env_secret},
+                                  transport=fakes.FakeTransport(handler), now_fn=lambda: now[0],
+                                  log=lambda m: None, resolver=fakes.public_resolver)
+        alerts, state = module.check({"enabled": True, "feeds": FEEDS, "allow_hosts": ALLOW}, {})
+        self.assertEqual(len(alerts), 1)
+        error = state["last_error"]["error"]
+        for leaked in (secret, env_secret, "topsecretvalue"):
+            self.assertNotIn(leaked, error)
+            self.assertNotIn(leaked, alerts[0].text)
+        self.assertIn("***", error)
+
+    def test_parse_rss_rejects_external_dtd_reference(self):
+        with self.assertRaises(XmlSafetyError):
+            parse_rss(b'<!DOCTYPE rss SYSTEM "http://www.nasa.gov/x.dtd"><rss version="2.0"><channel/></rss>',
+                      allow_hosts=ALLOW)
+        with self.assertRaises(XmlSafetyError):
+            parse_rss(b'<!DOCTYPE rss PUBLIC "-//Netscape//DTD//EN" "http://www.nasa.gov/x.dtd">'
+                      b'<rss version="2.0"><channel/></rss>', allow_hosts=ALLOW)
+        # 내부 서브셋·외부 DTD 가 없는 평범한 DOCTYPE 는 허용
+        plain = (b'<!DOCTYPE rss><rss version="2.0"><channel><item><title>ok</title>'
+                 b'<link>https://www.nasa.gov/ok/</link></item></channel></rss>')
+        self.assertEqual(len(parse_rss(plain, allow_hosts=ALLOW)), 1)
+
+    def test_worker_sender_wiring_uses_telegram_bot_with_target_chat(self):
+        sent = []
+
+        def handler(method, url, headers, body, timeout):
+            sent.append({"method": method, "url": url, "body": body})
+            return fakes.json_response({"ok": True, "result": {"message_id": 1}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": "555000",
+                   "JUNIOR_NEWS_CHAT_ID": "-100999"}
+            worker = Worker({}, env, Path(tmp), transport=fakes.FakeTransport(handler),
+                            now_fn=lambda: kst_ts(), resolver=fakes.public_resolver, log=lambda m: None)
+            module = worker.modules["junior_news"]
+            self.assertTrue(callable(module.sender))
+            self.assertEqual(resolve_dispatch_chat_id(module.env, load_module_config({})), "-100999")
+            self.assertTrue(module.sender("-100999", "hello"))
+            self.assertEqual(sent[-1]["method"], "POST")
+            self.assertIn("/sendMessage", sent[-1]["url"])
+            self.assertEqual(sent[-1]["body"]["chat_id"], "-100999")
+            self.assertEqual(sent[-1]["body"]["text"], "hello")
+
+            # JUNIOR_NEWS_CHAT_ID 미설정 → TELEGRAM_CHAT_ID 폴백
+            env2 = {"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": "555000"}
+            with tempfile.TemporaryDirectory() as tmp2:
+                worker2 = Worker({}, env2, Path(tmp2), transport=fakes.FakeTransport(handler),
+                                 now_fn=lambda: kst_ts(), resolver=fakes.public_resolver, log=lambda m: None)
+                module2 = worker2.modules["junior_news"]
+                self.assertEqual(resolve_dispatch_chat_id(module2.env, load_module_config({})), "555000")
+                self.assertTrue(module2.sender("555000", "hi"))
+                self.assertEqual(sent[-1]["body"]["chat_id"], "555000")
 
 
 

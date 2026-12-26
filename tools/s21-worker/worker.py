@@ -371,7 +371,7 @@ class Worker:
             "gitbap_digest": GitbapDigestModule(self.env, **common),
             "notion_watcher": NotionWatcherModule(self.env, **common),
             "site_health": SiteHealthModule(self.env, **common),
-            "junior_news": JuniorNewsModule(self.env, **common),
+            "junior_news": JuniorNewsModule(self.env, sender=self._send_junior_news, **common),
             "web_qa": WebQaModule(self.env, **common),
             "rate_watch": RateWatchModule(self.env, **common),
             "mark_watch": MarkWatchModule(self.env, **common),
@@ -379,6 +379,16 @@ class Worker:
             "kakao_place": KakaoPlaceModule(self.env, **common),
             "worker_health": WorkerHealthModule(self.env, base_dir=self.base_dir, **common),
         }
+
+    def _send_junior_news(self, chat_id: str, text: str) -> bool:
+        """주니어 오늘 신문 07:30 발송 — 지정 chat_id 로 기존 telegram_bot sendMessage 를 호출한다."""
+        token = str(self.env.get("TELEGRAM_BOT_TOKEN") or "").strip()
+        target = str(chat_id or "").strip()
+        if self.dry_run or not token or not target:
+            self.log(text)
+            return False
+        bot = telegram_bot.TelegramCommandBot(token, target, transport=self.transport, log=self.log)
+        return bot.send_message(text)
 
     def _build_llm_client(self) -> Optional[llm_client.LLMClient]:
         try:
