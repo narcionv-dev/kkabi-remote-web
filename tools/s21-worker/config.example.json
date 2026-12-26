@@ -117,6 +117,31 @@
           "required_selectors": []
         }
       ]
+    },
+    "junior_news": {
+      "enabled": false,
+      "interval_seconds": 600,
+      "format_mode": "default",
+      "start": [7, 0],
+      "deadline": [7, 25],
+      "max_attempts": 3,
+      "backoff_seconds": [600, 1200],
+      "feeds": [
+        {"id": "nasa", "name": "NASA", "category": "science", "url": "https://www.nasa.gov/feed/"}
+      ],
+      "allow_hosts": ["www.nasa.gov", "www.korea.kr", "www.weather.go.kr", "www.kasa.go.kr"],
+      "timeout_seconds": 15,
+      "max_feed_bytes": 524288,
+      "max_items_per_feed": 5,
+      "svg_max_bytes": 200000,
+      "attach_svg": true,
+      "image_mode": "svg_or_telegram",
+      "output_repo": "narcionv-dev/junior-news-web",
+      "base_branch": "main",
+      "head_branch_prefix": "bot/junior-news-",
+      "dry_run": true,
+      "auto_merge": false,
+      "blocked_terms": []
     }
   },
   "security": {

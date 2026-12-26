@@ -49,6 +49,7 @@ from modules.github_watcher import GitHubWatcherModule
 from modules.mini_coder import MiniCoder
 from modules.notion_watcher import NotionWatcherModule
 from modules.site_health import SiteHealthModule, check_single_url
+from modules.junior_news import JuniorNewsModule
 from modules.web_qa import WebQaModule
 
 VERSION = "2.1.1"
@@ -329,6 +330,7 @@ class Worker:
             "ddalkak_watcher": DdalkakWatcherModule(self.env, **common),
             "notion_watcher": NotionWatcherModule(self.env, **common),
             "site_health": SiteHealthModule(self.env, **common),
+            "junior_news": JuniorNewsModule(self.env, **common),
             "web_qa": WebQaModule(self.env, **common),
         }
 
