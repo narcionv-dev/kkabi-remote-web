@@ -167,6 +167,15 @@
       "request_timeout_seconds": 15,
       "max_redirects": 3,
       "max_response_bytes": 200000
+    },
+    "mark_watch": {
+      "enabled": false,
+      "interval_seconds": 21600,
+      "url": "https://www.eyeopt.co.kr/xe/pal2",
+      "allow_hosts": ["www.eyeopt.co.kr", "eyeopt.co.kr"],
+      "request_timeout_seconds": 15,
+      "max_redirects": 3,
+      "max_alerts_per_poll": 10
     }
   },
   "security": {
