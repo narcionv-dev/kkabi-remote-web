@@ -219,6 +219,12 @@
       "timeout_seconds": 8,
       "default_size": 5
     },
+    "kakao_memo": {
+      "enabled": false,
+      "timeout_seconds": 4,
+      "refresh_timeout_seconds": 6,
+      "default_web_url": "https://developers.kakao.com"
+    },
     "worker_health": {
       "enabled": false,
       "interval_seconds": 3600,
