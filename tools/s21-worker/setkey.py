@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""setkey.py — 텔레그램 `/setkey` 명령용 LLM 키 설정 (표준 라이브러리만).
+"""setkey.py — 텔레그램 `/setkey` 명령용 LLM·서비스 키 설정 (표준 라이브러리만).
 
 - 허용 provider: `gemini` · `openai` · `openai-compatible` (소문자 정규화)
+- 서비스 키: `kakao` → `.env` 의 `KAKAO_REST_API_KEY` (모델 인자 없음 · `/setkey kakao <REST_API_KEY>`)
 - 기본 모델: `gemini` → `gemini-2.5-flash`, `openai` → `gpt-4o-mini`
   (`openai-compatible` 은 지정 모델 > 기존 `LLM_MODEL` > `gpt-4o-mini`)
 - `.env` 는 같은 디렉터리의 임시 파일(`os.O_CREAT | os.O_EXCL | os.O_WRONLY`, mode `0o600`)에
@@ -25,6 +26,11 @@ ALLOWED_PROVIDERS = ("gemini", "openai", "openai-compatible")
 DEFAULT_MODELS = {"gemini": "gemini-2.5-flash", "openai": "gpt-4o-mini"}
 FALLBACK_MODEL = DEFAULT_MODELS["openai"]
 ENV_KEYS = ("LLM_PROVIDER", "LLM_MODEL", "LLM_API_KEY")
+# 서비스별 API 키 (LLM 이 아닌 외부 API — 모델 인자 없음)
+KAKAO_PROVIDER = "kakao"
+KAKAO_ENV_KEY = "KAKAO_REST_API_KEY"
+KAKAO_LABEL = "Kakao REST API"
+SERVICE_ENV_KEYS = {KAKAO_PROVIDER: KAKAO_ENV_KEY}
 MAX_KEY_LENGTH = 512
 MAX_MODEL_LENGTH = 128
 ENV_PERMISSION_MODE = 0o600
@@ -39,7 +45,8 @@ MODEL_PATTERN = re.compile(r"^[A-Za-z0-9._:/\-]+$")
 
 USAGE_TEXT = (
     "사용법: /setkey <provider> <api_key> [model]\n"
-    "/setkey off — LLM 키 비활성화 · /setkey status — 설정 상태 (provider: gemini, openai, openai-compatible)"
+    "/setkey off — LLM 키 비활성화 · /setkey status — 설정 상태 "
+    "(provider: gemini, openai, openai-compatible · kakao: /setkey kakao <REST_API_KEY>)"
 )
 
 
@@ -91,6 +98,12 @@ def setkey_status_text(env: Optional[Dict[str, Any]] = None) -> str:
             lines.append(f"{label}: configured {mask_key(api_key)}")
         else:
             lines.append(f"{label}: not configured")
+    # 서비스 키(kakao) — 기존 3개 provider 의 "not configured" 개수 계약을 건드리지 않도록 문구를 분리한다.
+    kakao_key = str(source.get(KAKAO_ENV_KEY) or "").strip()
+    if kakao_key:
+        lines.append(f"{KAKAO_LABEL}: configured {mask_key(kakao_key)}")
+    else:
+        lines.append(f"{KAKAO_LABEL}: 미설정 (/setkey kakao <REST_API_KEY>)")
     return "\n".join(lines)
 
 
@@ -119,14 +132,16 @@ def parse_setkey_args(arg: Any) -> SetKeyRequest:
     if len(parts) == 1 and first == "status":
         return SetKeyRequest(action="status")
     if len(parts) == 1:
-        if first in ALLOWED_PROVIDERS:
+        if first in ALLOWED_PROVIDERS or first in SERVICE_ENV_KEYS:
             raise SetKeyError("API 키가 비어 있습니다.")
-        raise SetKeyError("지원하지 않는 provider 입니다. 허용: gemini, openai, openai-compatible")
+        raise SetKeyError("지원하지 않는 provider 입니다. 허용: gemini, openai, openai-compatible, kakao")
     if len(parts) > 3:
         raise SetKeyError("인자가 너무 많습니다.\n" + USAGE_TEXT)
     provider = first
-    if provider not in ALLOWED_PROVIDERS:
-        raise SetKeyError("지원하지 않는 provider 입니다. 허용: gemini, openai, openai-compatible")
+    if provider not in ALLOWED_PROVIDERS and provider not in SERVICE_ENV_KEYS:
+        raise SetKeyError("지원하지 않는 provider 입니다. 허용: gemini, openai, openai-compatible, kakao")
+    if provider in SERVICE_ENV_KEYS and len(parts) != 2:
+        raise SetKeyError(f"{provider} 는 모델 인자가 없습니다. /setkey {provider} <api_key>")
     api_key = parts[1]
     if (not api_key or _has_whitespace(api_key) or _has_control_chars(api_key)
             or not API_KEY_PATTERN.match(api_key) or len(api_key) > MAX_KEY_LENGTH):
@@ -317,6 +332,23 @@ def save_llm_config(env_path: Any, provider: str, api_key: str, model: str) -> N
     text = read_env_text(env_path)
     updates = {"LLM_PROVIDER": provider, "LLM_MODEL": model, "LLM_API_KEY": api_key}
     atomic_write_env(env_path, update_env_text(text, updates))
+
+
+def save_service_key(env_path: Any, provider: str, api_key: str) -> None:
+    """서비스 API 키(예: kakao → KAKAO_REST_API_KEY) 한 줄만 원자적으로 갱신한다.
+
+    - 형식 검증 실패·저장 실패는 SetKeyError (메시지에 키 원문 없음).
+    - 다른 `.env` 줄은 원문 그대로 보존하고 `.env` 는 0600 으로 원자적 교체한다.
+    """
+    env_key = SERVICE_ENV_KEYS.get(provider)
+    if not env_key:
+        raise SetKeyError("지원하지 않는 서비스 provider 입니다.")
+    key = str(api_key or "").strip()
+    if (not key or _has_whitespace(key) or _has_control_chars(key)
+            or not API_KEY_PATTERN.match(key) or len(key) > MAX_KEY_LENGTH):
+        raise SetKeyError("API 키 형식이 올바르지 않습니다 (공백·개행·제어문자 불가).")
+    text = read_env_text(env_path)
+    atomic_write_env(env_path, update_env_text(text, {env_key: key}))
 
 
 def disable_llm_key(env_path: Any) -> bool:
