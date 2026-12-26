@@ -643,6 +643,31 @@ class MiniCoderTestBase(unittest.TestCase):
                          ["python3", "-m", "py_compile", "app.py"])
         self.assertIsNone(build_profile_command("py_compile", ["note.txt"]))
 
+    def test_python_unittest_profile_selects_nested_worker_test_start_dir(self):
+        # 회귀: 레포 루트에서 `-s .` 로 돌리면 Ran 0 tests(exit 5) — 편집 경로 아래 test_*.py 가
+        # 있는 가장 가까운 상위 디렉터리를 discover 시작점으로 고른다.
+        nested = self.work / "tools" / "s21-worker"
+        (nested / "modules").mkdir(parents=True)
+        (nested / "modules" / "rate_watch.py").write_text("# x\n", encoding="utf-8")
+        (nested / "test_rate_watch.py").write_text("# test\n", encoding="utf-8")
+        argv = build_profile_command("python_unittest",
+                                     ["tools/s21-worker/modules/rate_watch.py"],
+                                     work_dir=self.work)
+        self.assertEqual(argv, ["python3", "-m", "unittest", "discover",
+                                "-s", "tools/s21-worker", "-p", "test_*.py"])
+        # 기존 호환: 테스트 폴더가 없으면 work_dir 유무와 상관없이 기본 "".
+        default_argv = ["python3", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"]
+        self.assertEqual(build_profile_command("python_unittest", ["app.py"],
+                                               work_dir=self.work), default_argv)
+        self.assertEqual(build_profile_command("python_unittest", ["app.py"]), default_argv)
+        # work_dir 밖(..)은 절대 고르지 않는다.
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "test_out.py").write_text("# t\n", encoding="utf-8")
+        escape = build_profile_command("python_unittest", ["../outside/x.py"],
+                                       work_dir=self.work)
+        self.assertEqual(escape[5], ".")
+
     def test_worker_exposes_task_dispatcher_and_defaults_disabled(self):
         self.assertIs(worker_mod.DEFAULT_CONFIG["mini_coder"]["enabled"], False)
         self.assertEqual(worker_mod.DEFAULT_CONFIG["mini_coder"]["allowed_repos"], {})
