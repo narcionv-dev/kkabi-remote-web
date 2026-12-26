@@ -45,6 +45,7 @@ from modules.ddalkak_watcher import DdalkakWatcherModule
 from modules.formatting import (
     alerts_hash, mask_secrets, prune_cache, stable_state_hash, truncate_utf16,
 )
+from modules.gitbap_digest import GitbapDigestModule
 from modules.github_watcher import GitHubWatcherModule
 from modules.mini_coder import MiniCoder
 from modules.notion_watcher import NotionWatcherModule
@@ -328,6 +329,7 @@ class Worker:
         return {
             "github_watcher": GitHubWatcherModule(self.env, **common),
             "ddalkak_watcher": DdalkakWatcherModule(self.env, **common),
+            "gitbap_digest": GitbapDigestModule(self.env, **common),
             "notion_watcher": NotionWatcherModule(self.env, **common),
             "site_health": SiteHealthModule(self.env, **common),
             "junior_news": JuniorNewsModule(self.env, **common),
