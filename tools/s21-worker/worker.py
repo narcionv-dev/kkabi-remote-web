@@ -49,6 +49,7 @@ import setkey
 import telegram_bot
 from modules.base import Alert, ModuleError
 from modules.ddalkak_watcher import DdalkakWatcherModule
+from modules.giveaway_watch import GiveawayWatchModule
 from modules.formatting import (
     alerts_hash, mask_secrets, prune_cache, stable_state_hash, truncate_utf16,
 )
@@ -368,6 +369,7 @@ class Worker:
         return {
             "github_watcher": GitHubWatcherModule(self.env, **common),
             "ddalkak_watcher": DdalkakWatcherModule(self.env, **common),
+            "giveaway_watch": GiveawayWatchModule(self.env, **common),
             "gitbap_digest": GitbapDigestModule(self.env, **common),
             "notion_watcher": NotionWatcherModule(self.env, **common),
             "site_health": SiteHealthModule(self.env, **common),
