@@ -459,8 +459,11 @@ class WorkerTests(unittest.TestCase):
         self.assertNotIn("github_watcher", w2.enabled_module_names())
 
     def test_cli_version_and_config_error(self):
+        from unittest import mock
+        import worker as worker_mod
         self.assertEqual(main(["--version"]), EXIT_OK)
-        self.assertEqual(main(["--config", str(self.base / "missing.json")]), EXIT_CONFIG)
+        with mock.patch.object(worker_mod, "lock_path_for", return_value=self.base / "worker.lock"):
+            self.assertEqual(main(["--config", str(self.base / "missing.json")]), EXIT_CONFIG)
 
     def test_load_worker_config_merges_defaults(self):
         path = self.base / "config.json"
