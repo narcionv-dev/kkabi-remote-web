@@ -22,11 +22,13 @@ from __future__ import annotations
 
 import copy
 import html
+import ipaddress
 import json
 import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 from xml.sax import saxutils
 
@@ -47,8 +49,13 @@ MAX_ITEMS_PER_FEED = 5
 MAX_TEXT = 400
 MAX_HISTORY_ENTRIES = 30
 PUBLIC_PAGE_URL = "https://narcionv-dev.github.io/junior-news-web/"
+HISTORY_SOURCE_URL = "https://ko.wikipedia.org/"  # 내장 역사 샘플의 공개 출처 링크
 PR_BODY_MAX_BYTES = 1500
 PROTECTED_BRANCHES = ("main", "master")
+DISPATCH_PENDING_TEXT = "검수 대기"
+
+# 학교명 패턴 — '학교'·'초/중/고' 같은 일반어는 건드리지 않아 오탐을 줄인다.
+SCHOOL_TERM_PATTERN = re.compile(r"(?:초등학교|중학교|고등학교|유치원|어린이집)")
 
 DEFAULT_START = (7, 0)      # 07:00 KST
 DEFAULT_DEADLINE = (7, 25)  # 07:25 KST
@@ -171,6 +178,7 @@ DEFAULTS: Dict[str, Any] = {
     "head_branch_prefix": "bot/junior-news-",
     "dry_run": True,
     "auto_merge": False,
+    "blocked_terms": [],  # 설정 기반 금칙어(아이 이름·학교명 등) — 예시는 빈 목록
     "history_samples": None,  # None 이면 내장 HISTORY_SAMPLES
 }
 
@@ -285,6 +293,11 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if cfg.get("auto_merge"):
         # 초안 단계: 자동 병합은 지원하지 않는다(초기 2주 Draft PR 전용).
         raise ModuleConfigError("auto_merge is not supported in this draft (Draft PR only)")
+
+    blocked = cfg.get("blocked_terms")
+    if not isinstance(blocked, list) or any(not isinstance(t, str) or not t.strip() for t in blocked):
+        raise ModuleConfigError("config value blocked_terms must be a list of non-empty strings")
+    cfg["blocked_terms"] = [t.strip() for t in blocked]
     return cfg
 
 
@@ -320,6 +333,84 @@ def xml_attr(value: Any, *, max_length: int = MAX_TEXT) -> str:
     text = clean_text(value, max_length=max_length)
     text = "".join(ch for ch in text if not (0xD800 <= ord(ch) <= 0xDFFF) and ch not in "\ufffe\uffff")
     return saxutils.escape(text, {'"': "&quot;", "'": "&apos;"})
+
+
+def is_valid_public_url(value: Any) -> bool:
+    """공개 http(s) URL 인지(스킴·호스트·사설/로컬 호스트 거부, DNS 없음)."""
+    if not isinstance(value, str):
+        return False
+    url = value.strip()
+    if not url or any(ch.isspace() for ch in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    if parts.username or parts.password or not host or "." not in host:
+        return False
+    if host == "localhost" or host.endswith(".local") or host.endswith(".localhost"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (ip.is_private or ip.is_loopback or ip.is_link_local
+                           or ip.is_reserved or ip.is_unspecified or ip.is_multicast):
+        return False
+    return True
+
+
+def _iter_text_values(value: Any):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from _iter_text_values(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _iter_text_values(v)
+
+
+def find_blocked_content(value: Any, blocked_terms: Sequence[str] = ()) -> List[str]:
+    """값(문자열·딕셔너리·목록) 안의 금칙어와 학교명 패턴을 찾는다(중복 제거)."""
+    terms = [t.strip() for t in (blocked_terms or ()) if isinstance(t, str) and t.strip()]
+    hits: List[str] = []
+    seen = set()
+    for text in _iter_text_values(value):
+        folded = text.casefold()
+        for term in terms:
+            if term.casefold() in folded and f"term:{term}" not in seen:
+                seen.add(f"term:{term}")
+                hits.append(f"blocked term: {term}")
+        for match in SCHOOL_TERM_PATTERN.finditer(text):
+            token = match.group(0)
+            if f"school:{token}" not in seen:
+                seen.add(f"school:{token}")
+                hits.append(f"school name pattern: {token}")
+    return hits
+
+
+def _public_content(issue: Dict[str, Any]) -> Dict[str, Any]:
+    """금칙어 검사 대상 — 기사 본문·제목·퀴즈 프롬프트. daily_joke(고정 풀)는 검사하지 않는다."""
+    return {key: issue.get(key) for key in ("title", "summary_lines", "sections", "game_news", "quiz")}
+
+
+def format_dispatch_status(published: bool, url: Any = None, *, date_str: Optional[str] = None,
+                           title: str = "주니어 오늘 신문") -> str:
+    """07:30 가족방 발송용 1줄 상태 문구.
+
+    published=False 면 공개 링크를 붙이지 않고 '검수 대기' 안내만 돌려준다.
+    published=True 이고 유효한 공개 URL 이 있을 때만 링크를 포함한다.
+    """
+    label = f"{title} {date_str}".strip() if date_str else title
+    if published:
+        if is_valid_public_url(url):
+            return f"📰 {label} — 발행 완료! {str(url).strip()}"
+        return f"📰 {label} — 발행 완료(검수 확인됨)"
+    return f"📰 {label} — 아직 발행 전이에요. {DISPATCH_PENDING_TEXT} 중이에요."
 
 
 # ---------------------------------------------------------------------------
@@ -567,29 +658,38 @@ def build_draft_quiz(date_str: str, history_sample: Optional[Dict[str, Any]]) ->
 # 이슈 JSON 스키마
 # ---------------------------------------------------------------------------
 
-QUESTION_FORBIDDEN_KEYS = ("answer", "answer_index", "answer_text", "correct", "explanation")
+QUESTION_FORBIDDEN_KEYS = ("answer", "answer_index", "answer_text", "correct", "correct_index",
+                           "correct_answer", "explanation", "solution")
 
 
 def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources: Sequence[Dict[str, Any]],
                       issue_no: Optional[int] = None, generated_at: Optional[float] = None,
-                      history_samples: Optional[Sequence[Dict[str, Any]]] = None) -> Dict[str, Any]:
-    """수집 기사 + 역사 샘플로 일간 이슈 JSON 초안을 만든다(answer_key 포함)."""
+                      history_samples: Optional[Sequence[Dict[str, Any]]] = None,
+                      blocked_terms: Sequence[str] = ()) -> Dict[str, Any]:
+    """수집 기사 + 역사 샘플로 일간 이슈 JSON 초안을 만든다(answer_key 포함).
+
+    공개 이슈 생성 경로에서도 금칙어·학교명 패턴을 검사해 걸린 기사는 싣지 않는다.
+    """
     _validate_date(date_str)
     by_category: Dict[str, List[Dict[str, Any]]] = {}
     for item in items:
+        if find_blocked_content([item.get("title"), item.get("summary"), item.get("source_name")], blocked_terms):
+            continue  # 금칙어·학교명이 든 기사는 공개 이슈에서 거부(제외)
         category = item.get("category") if item.get("category") in FEED_CATEGORIES else "society"
         by_category.setdefault(category, []).append(item)
 
     history_sample = find_history_sample(date_str, history_samples)
+    history_clean = bool(history_sample) and not find_blocked_content(
+        [history_sample.get("title"), history_sample.get("description")], blocked_terms)
     sections: List[Dict[str, Any]] = []
     for sid, name in SECTION_DEFS:
         articles: List[Dict[str, Any]] = []
-        if sid == "history" and history_sample:
+        if sid == "history" and history_sample and history_clean:
             articles.append({
                 "headline": f"{history_sample['year']}년 오늘: {history_sample['title']}",
                 "summary": clean_text(history_sample.get("description")),
                 "body": clean_text(history_sample.get("description")),
-                "source_urls": [],
+                "source_urls": [HISTORY_SOURCE_URL],
                 "source_name": str(history_sample.get("source") or "내장 역사 샘플"),
             })
         for item in by_category.get(sid, []):
@@ -639,14 +739,23 @@ def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources
     }
 
 
-def validate_issue(issue: Any) -> List[str]:
-    """이슈 JSON 스키마 검증 — 문제 목록을 돌려준다(빈 목록이면 통과)."""
+def validate_issue(issue: Any, *, blocked_terms: Sequence[str] = (),
+                   include_answer_key: bool = True) -> List[str]:
+    """이슈 JSON 스키마 검증 — 문제 목록을 돌려준다(빈 목록이면 통과).
+
+    include_answer_key=False 는 공개 이슈 검증 모드(정답지·정답 필드가 있으면 실패).
+    """
     problems: List[str] = []
     if not isinstance(issue, dict):
         return ["issue must be an object"]
-    for key in ("date", "sections", "game_news", "quiz", "daily_joke", "answer_key", "sources", "image_mode"):
+    required = ["date", "sections", "game_news", "quiz", "daily_joke", "sources", "image_mode"]
+    if include_answer_key:
+        required.append("answer_key")
+    for key in required:
         if key not in issue:
             problems.append(f"missing key: {key}")
+    if not include_answer_key and "answer_key" in issue:
+        problems.append("public issue must not include answer_key")
     if problems:
         return problems
     try:
@@ -669,8 +778,17 @@ def validate_issue(issue: Any) -> List[str]:
                 if not isinstance(art, dict) or not art.get("headline"):
                     problems.append(f"section {sec.get('id')} has an article without headline")
                     continue
-                if sec.get("id") != "history" and not (isinstance(art.get("source_urls"), list) and art["source_urls"]):
-                    problems.append(f"article without source_urls: {art.get('headline')[:40]}")
+                headline = str(art.get("headline"))[:40]
+                urls = art.get("source_urls")
+                single = art.get("source_url")
+                if urls is not None and (not isinstance(urls, list)
+                                         or not all(is_valid_public_url(u) for u in urls)):
+                    problems.append(f"article has invalid source_urls: {headline}")
+                if single is not None and not is_valid_public_url(single):
+                    problems.append(f"article has invalid source_url: {headline}")
+                has_list_url = isinstance(urls, list) and bool(urls) and all(is_valid_public_url(u) for u in urls)
+                if not has_list_url and not is_valid_public_url(single):
+                    problems.append(f"article without valid source_url: {headline}")
 
     game = issue.get("game_news")
     if not isinstance(game, dict) or not isinstance(game.get("items"), list):
@@ -679,8 +797,8 @@ def validate_issue(issue: Any) -> List[str]:
         for item in game["items"]:
             if not isinstance(item, dict) or not item.get("headline"):
                 problems.append("game_news item without headline")
-            elif not isinstance(item.get("source_url"), str) or not item["source_url"].startswith("https://"):
-                problems.append("game_news item requires https source_url")
+            elif not is_valid_public_url(item.get("source_url")):
+                problems.append("game_news item requires valid public source_url")
 
     quiz = issue.get("quiz")
     questions = quiz.get("questions") if isinstance(quiz, dict) else None
@@ -697,6 +815,8 @@ def validate_issue(issue: Any) -> List[str]:
             leaked = [k for k in QUESTION_FORBIDDEN_KEYS if k in q]
             if leaked:
                 problems.append(f"quiz question {q.get('id')} leaks answer field(s): {leaked}")
+            if not include_answer_key and _find_answer_keys(q, f"quiz.{q.get('id')}"):
+                problems.append(f"quiz question {q.get('id')} leaks answer field(s) in public issue")
             qtype = q.get("type")
             if qtype == "multiple_choice":
                 choices = q.get("choices")
@@ -720,32 +840,70 @@ def validate_issue(issue: Any) -> List[str]:
             if not isinstance(value, str) or not value.strip():
                 problems.append(f"daily_joke.{field} must be a non-empty string")
 
-    answer_key = issue.get("answer_key")
-    if not isinstance(answer_key, dict):
-        problems.append("answer_key must be an object")
-    else:
-        if answer_key.get("date") != issue.get("date"):
-            problems.append("answer_key.date must equal issue.date")
-        answers = answer_key.get("answers")
-        if not isinstance(answers, dict) or sorted(answers) != ["q1", "q2", "q3", "q4", "q5"]:
-            problems.append("answer_key.answers must cover q1..q5")
+    if include_answer_key:
+        answer_key = issue.get("answer_key")
+        if not isinstance(answer_key, dict):
+            problems.append("answer_key must be an object")
+        else:
+            if answer_key.get("date") != issue.get("date"):
+                problems.append("answer_key.date must equal issue.date")
+            answers = answer_key.get("answers")
+            if not isinstance(answers, dict) or sorted(answers) != ["q1", "q2", "q3", "q4", "q5"]:
+                problems.append("answer_key.answers must cover q1..q5")
+    elif isinstance(quiz, dict):
+        leaked_paths = _find_answer_keys(quiz, "quiz")
+        if leaked_paths:
+            problems.append(f"public issue leaks answer field(s): {leaked_paths[:5]}")
 
     sources = issue.get("sources")
     if not isinstance(sources, list):
         problems.append("sources must be a list")
     else:
         for src in sources:
-            if not isinstance(src, dict) or not src.get("url") or not src.get("name"):
-                problems.append("sources entries need name and url")
+            if (not isinstance(src, dict) or not isinstance(src.get("name"), str) or not src.get("name")
+                    or not is_valid_public_url(src.get("url"))):
+                problems.append("sources entries need name and valid public url")
+
+    for hit in find_blocked_content(_public_content(issue), blocked_terms):
+        problems.append(f"blocked content: {hit}")
     return problems
 
 
-def split_public_issue(issue: Dict[str, Any]) -> Dict[str, Any]:
-    """정답지를 뺀 공개용 이슈 사본(화면 렌더링용).
+def _find_answer_keys(value: Any, path: str = "") -> List[str]:
+    """공개 영역에 남아 있는 정답성 키를 재귀적으로 찾는다."""
+    found: List[str] = []
+    if isinstance(value, dict):
+        for k, v in value.items():
+            child = f"{path}.{k}".strip(".")
+            if k in QUESTION_FORBIDDEN_KEYS or k == "answer_key":
+                found.append(child)
+            else:
+                found.extend(_find_answer_keys(v, child))
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            found.extend(_find_answer_keys(v, f"{path}[{i}]"))
+    return found
 
-    daily_joke 는 퀴즈 정답이 아니라 웃음 코너이므로 question·answer 를 그대로 둔다.
+
+def _scrub_public(value: Any) -> Any:
+    """공개 사본에서 정답성 키를 재귀적으로 제거한다(daily_joke 는 호출부에서 복원)."""
+    if isinstance(value, dict):
+        return {k: _scrub_public(v) for k, v in value.items()
+                if k not in QUESTION_FORBIDDEN_KEYS and k != "answer_key"}
+    if isinstance(value, list):
+        return [_scrub_public(v) for v in value]
+    return value
+
+
+def split_public_issue(issue: Dict[str, Any]) -> Dict[str, Any]:
+    """정답지를 뺀 공개용 이슈 사본(화면·저장소 렌더링용).
+
+    - 최상위 answer_key 와 어디에든 섞여 들어온 퀴즈 정답 필드(answer·correct_index·explanation 등)를 모두 제거한다.
+    - daily_joke 는 퀴즈 정답이 아니라 웃음 코너이므로 question·answer 를 그대로 둔다.
     """
-    public = {k: copy.deepcopy(v) for k, v in issue.items() if k != "answer_key"}
+    public = {k: _scrub_public(copy.deepcopy(v)) for k, v in issue.items() if k != "answer_key"}
+    if isinstance(issue.get("daily_joke"), dict):
+        public["daily_joke"] = copy.deepcopy(issue["daily_joke"])
     return public
 
 
@@ -922,7 +1080,7 @@ def _build_pr_body(issue: Dict[str, Any], *, max_bytes: int = PR_BODY_MAX_BYTES)
         joke_line,
         f"- 수집 출처: {source_names}",
         f"- image_mode: `{issue.get('image_mode')}` (자체 경량 SVG 카드 ≤200KB, 외부 이미지 URL 없음)",
-        f"- 정답지: `issues/{date_str}.json` 의 `answer_key` (날짜별 조회·재채점용, 문제와 분리)",
+        f"- 정답지: Worker KV 전용 `answer_key` (공개 저장소 JSON·PR에는 미포함)",
         "",
         "⚠️ 초안입니다. 검수 후 병합해 주세요. `main` 직접 푸시 없음(Draft PR 전용).",
     ])
@@ -932,8 +1090,13 @@ def _build_pr_body(issue: Dict[str, Any], *, max_bytes: int = PR_BODY_MAX_BYTES)
 def build_pr_payload(issue: Dict[str, Any], *, repo: str, base_branch: str = "main",
                      head_prefix: str = "bot/junior-news-", head_branch: Optional[str] = None,
                      svg_card: Optional[str] = None, index_entries: Optional[Sequence[Dict[str, Any]]] = None,
-                     max_body_bytes: int = PR_BODY_MAX_BYTES) -> Dict[str, Any]:
-    """Draft PR 페이로드(순수 dict) — 네트워크/ git 호출 없음."""
+                     max_body_bytes: int = PR_BODY_MAX_BYTES,
+                     blocked_terms: Sequence[str] = ()) -> Dict[str, Any]:
+    """Draft PR 페이로드(순수 dict) — 네트워크/ git 호출 없음.
+
+    공개 파일(`issues/*.json`)에는 정답 없는 공개 이슈만 넣고, 정답지는
+    `answer_key` 키로만 별도 전달한다(Worker KV 저장용 — files/PR 본문 미포함).
+    """
     date_str = _validate_date(issue.get("date"))
     head = head_branch if head_branch is not None else f"{head_prefix}{date_str}"
     assert_not_protected_branch(head)
@@ -941,8 +1104,13 @@ def build_pr_payload(issue: Dict[str, Any], *, repo: str, base_branch: str = "ma
     if not base:
         raise JuniorNewsError("base_branch 가 비어 있습니다")
 
+    public_issue = split_public_issue(issue)
+    public_problems = validate_issue(public_issue, blocked_terms=blocked_terms, include_answer_key=False)
+    if public_problems:
+        raise IssueValidationError("; ".join(public_problems[:3]))
+
     files: Dict[str, str] = {
-        f"issues/{date_str}.json": json.dumps(issue, ensure_ascii=False, indent=2) + "\n",
+        f"issues/{date_str}.json": json.dumps(public_issue, ensure_ascii=False, indent=2) + "\n",
     }
     if svg_card is not None:
         if len(svg_card.encode("utf-8")) > SVG_MAX_BYTES:
@@ -958,8 +1126,9 @@ def build_pr_payload(issue: Dict[str, Any], *, repo: str, base_branch: str = "ma
         "title": f"📰 주니어 오늘 신문 {date_str}",
         "body": _build_pr_body(issue, max_bytes=max_body_bytes),
         "files": files,
+        "answer_key": copy.deepcopy(issue.get("answer_key")),
         "meta": {"date": date_str, "issue_no": issue.get("issue_no"),
-                 "image_mode": issue.get("image_mode")},
+                 "image_mode": issue.get("image_mode"), "answer_key_target": "worker_kv"},
     }
 
 
@@ -1083,20 +1252,21 @@ class JuniorNewsModule(BaseModule):
 
             stage = "build"
             issue = build_draft_issue(today, items, sources=sources, generated_at=now,
-                                      history_samples=cfg.get("history_samples"))
-            problems = validate_issue(issue)
+                                      history_samples=cfg.get("history_samples"),
+                                      blocked_terms=cfg["blocked_terms"])
+            problems = validate_issue(issue, blocked_terms=cfg["blocked_terms"])
             if problems:
                 raise IssueValidationError("; ".join(problems[:3]))
 
             stage = "svg"
-            svg_card = render_svg_card(issue, max_bytes=cfg["svg_max_bytes"]) if cfg.get("attach_svg") else None
+            svg_card = render_svg_card(split_public_issue(issue), max_bytes=cfg["svg_max_bytes"]) if cfg.get("attach_svg") else None
 
             stage = "payload"
             index_entries = self.index_provider() if callable(self.index_provider) else []
             payload = build_pr_payload(
                 issue, repo=cfg["output_repo"], base_branch=cfg["base_branch"],
                 head_prefix=cfg["head_branch_prefix"], svg_card=svg_card,
-                index_entries=index_entries)
+                index_entries=index_entries, blocked_terms=cfg["blocked_terms"])
 
             stage = "submit"
             result = self._submit_draft(payload, cfg)
@@ -1119,6 +1289,7 @@ class JuniorNewsModule(BaseModule):
             "dry_run": dry_run,
             "url": result.get("url") or result.get("pr_url"),
             "generated_at": issue["generated_at"],
+            "answer_key_kv": True,
         }
         _push_history(state, {"date": today, "status": "published", "attempts": attempts_today,
                               "dry_run": dry_run, "files": len(payload["files"])})

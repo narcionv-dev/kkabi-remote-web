@@ -12,10 +12,12 @@ from xml.etree import ElementTree as ET
 import fakes
 from modules.base import ModuleConfigError
 from modules.junior_news import (
-    AnswerKeyError, DAILY_JOKES, DirectMainPushError, FeedFormatError, HISTORY_SAMPLES, IMAGE_MODE, KST,
-    JuniorNewsError, JuniorNewsModule, SvgSizeError, XmlSafetyError, build_draft_issue, build_pr_payload,
-    collect_feeds, find_history_sample, get_answer_key, grade_answer, load_module_config,
-    parse_rss, pick_daily_joke, render_svg_card, schedule_decision, split_public_issue, validate_issue,
+    AnswerKeyError, DAILY_JOKES, DirectMainPushError, DISPATCH_PENDING_TEXT, FeedFormatError,
+    HISTORY_SAMPLES, HISTORY_SOURCE_URL, IMAGE_MODE, KST, JuniorNewsError, JuniorNewsModule,
+    SvgSizeError, XmlSafetyError, build_draft_issue, build_pr_payload, collect_feeds,
+    find_blocked_content, find_history_sample, format_dispatch_status, get_answer_key, grade_answer,
+    is_valid_public_url, load_module_config, parse_rss, pick_daily_joke, render_svg_card,
+    schedule_decision, split_public_issue, validate_issue,
 )
 from worker import Worker
 
@@ -437,7 +439,13 @@ class JuniorNewsTests(unittest.TestCase):
         self.assertEqual(sorted(payload["files"]), sorted([
             f"issues/{DATE}.json", "issues/index.json", f"assets/{DATE}/card.svg"]))
         issue_json = json.loads(payload["files"][f"issues/{DATE}.json"])
-        self.assertEqual(issue_json["answer_key"]["date"], DATE)
+        raw_issue = payload["files"][f"issues/{DATE}.json"]
+        self.assertNotIn("answer_key", issue_json)
+        self.assertNotIn("answer_key", raw_issue)
+        self.assertNotIn("explanation", raw_issue)
+        self.assertEqual(payload["answer_key"]["date"], DATE)
+        self.assertEqual(sorted(payload["answer_key"]["answers"]), ["q1", "q2", "q3", "q4", "q5"])
+        self.assertEqual(payload["meta"]["answer_key_target"], "worker_kv")
         index = json.loads(payload["files"]["issues/index.json"])
         self.assertEqual([e["date"] for e in index], [DATE, "2026-12-25"])
         self.assertIn(f"?issue={DATE}", index[0]["url"])
@@ -480,6 +488,127 @@ class JuniorNewsTests(unittest.TestCase):
         self.assertFalse(state["last_issue"]["dry_run"])
         self.assertEqual(state["last_issue"]["url"], adapter.result["url"])
 
+    # ------------------------------------------------------------- 정답 KV 분리·금칙어·URL·발송 문구
+
+    def test_public_issue_split_scrubs_answers_but_keeps_daily_joke(self):
+        issue = build_draft_issue(DATE, [], sources=[], generated_at=kst_ts())
+        # 일부러 문제 안에 정답성 필드를 섞어 넣어도 공개 사본이 모두 제거한다
+        issue["quiz"]["questions"][0]["correct_index"] = 1
+        issue["quiz"]["questions"][0]["explanation"] = "leak"
+        issue["quiz"]["thought"]["answer"] = "leak"
+        public = split_public_issue(issue)
+        self.assertNotIn("answer_key", public)
+        dumped = json.dumps(public, ensure_ascii=False)
+        for leaked in ("correct_index", "explanation", "answer_index", "leak"):
+            self.assertNotIn(leaked, dumped)
+        self.assertEqual(public["daily_joke"], issue["daily_joke"])  # 아재개그는 공개 유지
+        self.assertIn("answer", public["daily_joke"])
+        # 원본은 변형되지 않는다
+        self.assertIn("answer_key", issue)
+        self.assertEqual(issue["quiz"]["questions"][0]["correct_index"], 1)
+        # 공개 이슈 검증 모드: answer_key·정답 필드가 있으면 실패
+        self.assertTrue(any("answer_key" in p for p in validate_issue(issue, include_answer_key=False)))
+        self.assertEqual(validate_issue(split_public_issue(issue), include_answer_key=False), [])
+        polluted = json.loads(json.dumps(public))
+        polluted["quiz"]["questions"][1]["answer"] = True
+        self.assertTrue(any("leaks" in p for p in validate_issue(polluted, include_answer_key=False)))
+
+    def test_blocked_terms_and_school_names_filtered_and_rejected(self):
+        # 설정 기반 금칙어(아이 이름)와 학교명 패턴이 든 기사는 공개 이슈에서 빠진다
+        bad_name = {"feed_id": "nasa", "category": "science", "source_name": "NASA",
+                    "title": "하늘이가 달에 갔대요", "link": "https://www.nasa.gov/name/", "summary": "x"}
+        bad_school = {"feed_id": "nasa", "category": "science", "source_name": "NASA",
+                      "title": "햇살초등학교 우주 수업", "link": "https://www.nasa.gov/school/",
+                      "summary": "어린이집에서도 봤어요"}
+        issue = build_draft_issue(DATE, [bad_name, bad_school], sources=[], generated_at=kst_ts(),
+                                  blocked_terms=["하늘이"])
+        headlines = [a["headline"] for sec in issue["sections"] for a in sec["articles"]]
+        self.assertNotIn(bad_name["title"], headlines)
+        self.assertNotIn(bad_school["title"], headlines)
+        self.assertEqual(validate_issue(issue, blocked_terms=["하늘이"]), [])
+        # 검증기가 직접 받은 이슈에서도 거부한다(기사·제목·퀴즈 프롬프트)
+        polluted = json.loads(json.dumps(issue))
+        polluted["sections"][1]["articles"].append(
+            {"headline": "햇살초등학교 소식", "summary": "본문", "body": "본문",
+             "source_urls": ["https://www.nasa.gov/ok/"], "source_name": "NASA"})
+        problems = validate_issue(polluted, blocked_terms=["하늘이"])
+        self.assertTrue(any("blocked content" in p and "초등학교" in p for p in problems))
+        name_leak = json.loads(json.dumps(issue))
+        name_leak["quiz"]["questions"][0]["prompt"] = "하늘이가 본 역사는?"
+        self.assertTrue(any("하늘이" in p and "blocked" in p
+                            for p in validate_issue(name_leak, blocked_terms=["하늘이"])))
+        # 일반어 '중학교'가 든 고정 아재개그는 검사 대상에서 빠져 오탐이 없다
+        joke_issue = json.loads(json.dumps(issue))
+        joke_issue["daily_joke"] = {"question": "가장 지루한 중학교는?", "answer": "로딩 중!"}
+        self.assertEqual(validate_issue(joke_issue, blocked_terms=["하늘이"]), [])
+        # 일반어 '학교'는 차단하지 않는다(오탐 최소화)
+        self.assertEqual(find_blocked_content("우리 학교 친구들", ["하늘이"]), [])
+
+    def test_blocked_terms_config_validated(self):
+        self.assertEqual(load_module_config({})["blocked_terms"], [])
+        self.assertEqual(load_module_config({"blocked_terms": [" 이름 "]})["blocked_terms"], ["이름"])
+        with self.assertRaises(ModuleConfigError):
+            load_module_config({"blocked_terms": "이름"})
+        with self.assertRaises(ModuleConfigError):
+            load_module_config({"blocked_terms": ["", "이름"]})
+
+    def test_source_url_required_for_every_article(self):
+        items = [
+            {"feed_id": "nasa", "category": "science", "source_name": "NASA",
+             "title": NASA_ITEMS[0]["title"], "link": NASA_ITEMS[0]["link"], "summary": NASA_ITEMS[0]["summary"]},
+            GAME_ITEM,
+        ]
+        issue = build_draft_issue(DATE, items, sources=[], generated_at=kst_ts())
+        self.assertEqual(validate_issue(issue), [])
+        history = issue["sections"][3]["articles"][0]
+        self.assertEqual(history["source_urls"], [HISTORY_SOURCE_URL])
+        self.assertTrue(is_valid_public_url(history["source_urls"][0]))
+
+        # 개별 기사 URL 누락·잘못된 URL 은 각각 실패
+        missing = json.loads(json.dumps(issue))
+        missing["sections"][1]["articles"][0]["source_urls"] = []
+        self.assertTrue(any("source_url" in p for p in validate_issue(missing)))
+        del missing["sections"][1]["articles"][0]["source_urls"]
+        self.assertTrue(any("source_url" in p for p in validate_issue(missing)))
+        bad_url = json.loads(json.dumps(issue))
+        bad_url["sections"][1]["articles"][0]["source_urls"] = ["javascript:alert(1)"]
+        self.assertTrue(any("source_url" in p for p in validate_issue(bad_url)))
+        bad_game = json.loads(json.dumps(issue))
+        bad_game["game_news"]["items"][0]["source_url"] = "ftp://www.nasa.gov/x"
+        self.assertTrue(any("source_url" in p for p in validate_issue(bad_game)))
+        del bad_game["game_news"]["items"][0]["source_url"]
+        self.assertTrue(any("source_url" in p for p in validate_issue(bad_game)))
+        bad_src = json.loads(json.dumps(issue))
+        bad_src["sources"] = [{"name": "NASA", "url": "not a url"}]
+        self.assertTrue(any("sources" in p for p in validate_issue(bad_src)))
+
+    def test_is_valid_public_url(self):
+        self.assertTrue(is_valid_public_url("https://www.nasa.gov/feed/"))
+        self.assertTrue(is_valid_public_url("http://example.com/a?b=1"))
+        for bad in ("", "nasa.gov", "ftp://www.nasa.gov/x", "javascript:alert(1)",
+                    "https://localhost/x", "http://127.0.0.1/x", "http://192.168.0.1/x",
+                    "https://user:pw@www.nasa.gov/", "https://www.nasa.gov/a b", None, 123):
+            self.assertFalse(is_valid_public_url(bad), bad)
+
+    def test_format_dispatch_status_pending_vs_published(self):
+        pending = format_dispatch_status(False, "https://narcionv-dev.github.io/junior-news-web/?issue=" + DATE,
+                                        date_str=DATE)
+        self.assertIn(DISPATCH_PENDING_TEXT, pending)
+        self.assertIn("검수 대기", pending)
+        self.assertNotIn("http", pending)
+        self.assertNotIn("junior-news-web", pending)
+        self.assertIn(DATE, pending)
+        published = format_dispatch_status(True, "https://narcionv-dev.github.io/junior-news-web/?issue=" + DATE,
+                                          date_str=DATE)
+        self.assertIn("발행 완료", published)
+        self.assertIn("?issue=" + DATE, published)
+        self.assertNotIn(DISPATCH_PENDING_TEXT, published)
+        no_url = format_dispatch_status(True, None, date_str=DATE)
+        self.assertIn("발행 완료", no_url)
+        self.assertNotIn("http", no_url)
+        bad_url = format_dispatch_status(True, "javascript:alert(1)", date_str=DATE)
+        self.assertNotIn("javascript", bad_url)
+
     # ------------------------------------------------------------- 설정·등록
 
     def test_module_disabled_by_default_and_config_example(self):
@@ -503,6 +632,7 @@ class JuniorNewsTests(unittest.TestCase):
                                                       "www.weather.go.kr", "www.kasa.go.kr"})
         for feed in block["feeds"]:
             self.assertIn(feed["url"].split("/")[2], block["allow_hosts"])
+        self.assertEqual(block["blocked_terms"], [])  # 예시는 빈 목록(실제 이름/학교 금지)
         self.assertTrue(raw["modules"]["github_watcher"]["enabled"])  # 기존 키 무변경
         load_module_config(block)  # 예시 설정이 그대로 로드 가능
 

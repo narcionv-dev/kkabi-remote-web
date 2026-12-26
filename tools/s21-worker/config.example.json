@@ -140,7 +140,8 @@
       "base_branch": "main",
       "head_branch_prefix": "bot/junior-news-",
       "dry_run": true,
-      "auto_merge": false
+      "auto_merge": false,
+      "blocked_terms": []
     }
   },
   "security": {
