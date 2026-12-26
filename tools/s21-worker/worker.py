@@ -984,7 +984,12 @@ class Worker:
             if name in telegram_bot.MENU_TOGGLE_MODULES and name not in self.modules:
                 return f"⚪ {name}: 아직 설치/설정 안 됨 — 해당 모듈이 준비된 뒤 사용할 수 있어요."
             if action == "toggle":
-                action = "off" if self._menu_states().get(name) is True else "on"
+                mod = self.modules.get(name)
+                try:
+                    is_on = bool(mod is not None and mod.enabled(self.module_cfg(name), self.env))
+                except Exception:
+                    is_on = False
+                action = "off" if is_on else "on"
             _ok, message = self.toggle_module(name, action == "on")
             return message
 

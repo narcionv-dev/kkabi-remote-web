@@ -323,6 +323,8 @@ class TelegramCommandBot:
     def _handle_callback(self, callback: Dict[str, Any],
                          dispatchers: Dict[str, Callable[..., str]]) -> int:
         """권한이 확인된 callback_query 하나를 처리 — answerCallbackQuery 필수 + 결과 답장."""
+        # 즉시 로딩 스피너 해제 — handler() 지연 시 사용자가 두 번 누르는 중복 실행 방지
+        self.answer_callback_query(callback.get("id"), "처리 중…")
         raw_data = callback.get("data")
         data = raw_data if isinstance(raw_data, str) else ""
         reply = ""
@@ -353,8 +355,6 @@ class TelegramCommandBot:
         else:
             reply = "알 수 없는 메뉴 동작이에요."
         reply = self.redactor.redact(reply)
-        ack = reply.splitlines()[0] if reply else "완료"
-        self.answer_callback_query(callback.get("id"), ack)
         if reply:
             self.send_message(reply)
         return 1
