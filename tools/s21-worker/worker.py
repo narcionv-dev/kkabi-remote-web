@@ -55,6 +55,7 @@ from modules.formatting import (
 from modules.gitbap_digest import GitbapDigestModule
 from modules.github_watcher import GitHubWatcherModule
 from modules.kakao_place import KakaoPlaceModule
+from modules.mark_diff import MarkDiffModule
 from modules.mark_watch import MarkWatchModule
 from modules.mini_coder import MiniCoder
 from modules.notion_watcher import NotionWatcherModule
@@ -374,6 +375,7 @@ class Worker:
             "web_qa": WebQaModule(self.env, **common),
             "rate_watch": RateWatchModule(self.env, **common),
             "mark_watch": MarkWatchModule(self.env, **common),
+            "mark_diff": MarkDiffModule(self.env, **common),
             "kakao_place": KakaoPlaceModule(self.env, **common),
             "worker_health": WorkerHealthModule(self.env, base_dir=self.base_dir, **common),
         }

@@ -177,6 +177,24 @@
       "max_redirects": 3,
       "max_alerts_per_poll": 10
     },
+    "mark_diff": {
+      "enabled": false,
+      "interval_seconds": 21600,
+      "list_url": "https://www.eyeopt.co.kr/xe/pal2",
+      "data_urls": [
+        "https://narcionv-dev.github.io/kkabi-office/mark/markings.js",
+        "https://narcionv-dev.github.io/kkabi-office/mark/dio-official-2026.js",
+        "https://narcionv-dev.github.io/kkabi-office/mark/hoya-2026-kr.js",
+        "https://narcionv-dev.github.io/kkabi-office/mark/hoya-amplitude-20260401.js",
+        "https://narcionv-dev.github.io/kkabi-office/mark/essilor-nikon-2026-kr.js"
+      ],
+      "allow_hosts": ["narcionv-dev.github.io", "www.eyeopt.co.kr", "eyeopt.co.kr"],
+      "request_timeout_seconds": 15,
+      "max_redirects": 3,
+      "max_alerts_per_poll": 10,
+      "max_response_bytes": 8388608,
+      "baseline_alerts": false
+    },
     "kakao_place": {
       "enabled": false,
       "timeout_seconds": 8,
