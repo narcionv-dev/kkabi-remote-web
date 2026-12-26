@@ -3,8 +3,10 @@
 
 - 활성 모듈을 주기(interval_seconds)에 맞춰 실행하고, 알림은 텔레그램으로 보낸다.
 - 공유 제어판 commands.json 의 허용 명령을 처리한다 (command_runner.py).
-- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /task).
+- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /task · /update).
 - 선택적 안전 자동 업데이트 (기본 비활성, auto_update.py).
+- 선택적 텔레그램 자체 업데이트 (/update [check|apply] — 기본 비활성, modules/self_update.py).
+  ff-only pull → unittest 통과 시 `os.execv` 로 같은 인자·환경에서 스스로 재시작.
 - 선택적 원격 스위치 (기본 비활성, remote_config.py) — 공개 remote-config.json 의 허용 키만 반영.
 - 선택적 AI 브리지 경로: `ask_llm` / `handoff` (기본 비활성 — LLM_API_KEY·HANDOFF_ENABLED 설정 시에만).
 - 상태는 state.json 에 atomic write. `WORKER_TRIGGER_ENABLED=false` 는 건드리지 않는다
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 import time
@@ -50,6 +53,7 @@ from modules.github_watcher import GitHubWatcherModule
 from modules.mini_coder import MiniCoder
 from modules.notion_watcher import NotionWatcherModule
 from modules.rate_watch import RateWatchModule
+from modules.self_update import SelfUpdate
 from modules.site_health import SiteHealthModule, check_single_url
 from modules.junior_news import JuniorNewsModule
 from modules.web_qa import WebQaModule
@@ -93,6 +97,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "telegram_commands": {"enabled": True,
                           "poll_timeout_seconds": DEFAULT_TELEGRAM_POLL_TIMEOUT_SECONDS},
     "auto_update": {"enabled": False},
+    # 텔레그램 /update 자체 업데이트 — 기본 비활성(opt-in).
+    "self_update": {
+        "enabled": False,
+        "repo_dir": "",
+        "remote": "origin",
+        "branch": "main",
+        "git_timeout_seconds": 60,
+        "test_timeout_seconds": 120,
+    },
     "handoff": {"enabled": False},
     "remote_config": {"enabled": False},
     # §9 LLM Token Saver — 목적별 budget(ask/coding) + 반복 질문 TTL 캐시
@@ -152,6 +165,8 @@ def default_worker_state() -> Dict[str, Any]:
         "dedupe": {"keys": {}},
         "unchanged": {},
         "mini_coder": {"daily_count": {"date": None, "count": 0}, "last_task": None},
+        "self_update": {"last_status": None, "last_action_at": None,
+                        "restart_requested": False, "restart_pending": None},
         # v2.1.1 /status — 업타임·마지막 사이클·최근 24h 오류 기록
         "started_at": None,
         "last_cycle_at": None,
@@ -221,6 +236,11 @@ class Worker:
         self.newly_handled: List[Alert] = []
         self.state = load_json_state(self.state_path, default_worker_state)
         self._ensure_state_shape()
+        # /update 재시작 요청 — state.json 에 남아 있으면 재기동 후에도 os.execv 로 이어간다.
+        su_state = self.state.get("self_update") if isinstance(self.state.get("self_update"), dict) else {}
+        self.restart_requested = bool(su_state.get("restart_requested"))
+        self._restart_pending = su_state.get("restart_pending")
+        self.execv_fn: Callable[[str, List[str]], Any] = os.execv
 
         if modules is not None:
             self.modules = dict(modules)
@@ -255,6 +275,8 @@ class Worker:
             state=self.state["mini_coder"], llm_client=self.llm_client,
             transport=self.transport, now_fn=self.now_fn, log=self.log, save_fn=self.save,
         )
+        # 텔레그램 /update 자체 업데이트 — 기본 비활성(config.json self_update.enabled=false).
+        self.self_update = SelfUpdate(self.config, self.env, self.base_dir, log=self.log)
 
     # ------------------------------------------------------------------ 상태
 
@@ -297,6 +319,10 @@ class Worker:
             self.state["last_cycle_at"] = None
         if not isinstance(self.state.get("error_log"), list):
             self.state["error_log"] = []
+        su_state = self.state.get("self_update")
+        if not isinstance(su_state, dict):
+            self.state["self_update"] = {"last_status": None, "last_action_at": None,
+                                          "restart_requested": False, "restart_pending": None}
 
     def _enforce_env_permissions(self) -> None:
         """`.env` 권한이 0600 이 아니면 경고하고 자동 수정한다 — 실패 시 고정 경고문만."""
@@ -976,8 +1002,71 @@ class Worker:
         return {"status": status, "digest": digest, "ddalkak": ddalkak,
                 "check": check, "pause": pause, "resume": resume,
                 "ask": ask, "handoff": handoff, "toggle": toggle,
-                "setkey": setkey_cmd, "task": task,
+                "setkey": setkey_cmd, "task": task, "update": self.handle_update,
                 "task_status": task_status, "setkey_status": setkey_status}
+
+    # ---------------------------------------------------------------- /update 자체 업데이트
+
+    def handle_update(self, arg: str, message: Optional[Dict[str, Any]] = None) -> str:
+        """텔레그램 /update [check|apply] — 권한 밖 chat_id 는 빈 응답(조용히 무시)."""
+        result = self.self_update.handle_command(arg or "", message)
+        if result.status == "unauthorized":
+            return ""
+        su_state = self.state.setdefault("self_update", {})
+        su_state["last_status"] = result.status
+        su_state["last_action_at"] = self.now()
+        if result.restart_required:
+            su_state["restart_requested"] = True
+            su_state["restart_pending"] = {"head": result.new_head, "at": self.now()}
+            self.restart_requested = True
+        self.save()
+        self.log(f"[INFO] /update {result.status}")
+        return result.message
+
+    def restart_argv(self) -> List[str]:
+        """os.execv 로 자기 자신을 다시 실행할 argv — sys.executable + sys.argv 그대로."""
+        executable = sys.executable or "python3"
+        return [executable, *sys.argv]
+
+    def _clear_restart_request(self) -> None:
+        self.restart_requested = False
+        su_state = self.state.get("self_update")
+        if isinstance(su_state, dict) and su_state.get("restart_requested"):
+            su_state["restart_requested"] = False
+            self.save()
+
+    def restart_self(self) -> int:
+        """같은 실행 인자·환경으로 워커 프로세스를 제자리 재실행(os.execv).
+
+        실패하면 안내 로그·텔레그램을 남기고 exit 75 (supervisor 재시작용).
+        .env · config.json 은 읽기만 하고 절대 쓰지 않는다.
+        """
+        self._clear_restart_request()
+        argv = self.restart_argv()
+        script = Path(argv[1]).name if len(argv) > 1 else ""
+        self.log(f"[INFO] self-update: restarting worker (execv {Path(argv[0]).name} {script})")
+        try:
+            self.execv_fn(argv[0], argv)
+        except OSError as exc:
+            self.log(f"[ERROR] self-update restart failed: {type(exc).__name__}")
+            self._emit_out("⚠️ 업데이트는 적용됐어요 · 자동 재시작 실패 — Termux에서 python3 worker.py 를 한 번만 다시 실행해 주세요.")
+            self.restart_required = True
+            return EXIT_RESTART_REQUIRED
+        return EXIT_OK  # execv 성공 시 도달하지 않음(테스트용 fake 만 여기 도달)
+
+    def _finish_restart_marker(self) -> None:
+        """재시작 직후 첫 루프에서 성공 로그를 남기고 restart_pending 을 지운다."""
+        pending = self._restart_pending
+        if not pending:
+            return
+        self._restart_pending = None
+        head = str(pending.get("head") or "")[:7] if isinstance(pending, dict) else ""
+        self.log(f"[INFO] self-update restart ok (head={head or '?'})")
+        su_state = self.state.setdefault("self_update", {})
+        su_state["restart_pending"] = None
+        su_state["last_restart_at"] = self.now()
+        self.save()
+        self._emit_out(f"✅ s21-worker 재시작 완료 — v{VERSION} · head {head or '?'}")
 
     def telegram_enabled(self) -> bool:
         cfg = self.config.get("telegram_commands")
@@ -1195,9 +1284,12 @@ class Worker:
                     stop_flag: Optional[Callable[[], bool]] = None) -> int:
         cfg_slice = float(self.config.get("poll_slice_seconds", DEFAULT_POLL_SLICE_SECONDS))
         iterations = 0
+        self._finish_restart_marker()
         while True:
             if stop_flag is not None and stop_flag():
                 return EXIT_OK
+            if self.restart_requested:
+                return self.restart_self()
             try:
                 self.run_once(poll_telegram=True)
             except Exception as exc:
@@ -1205,6 +1297,9 @@ class Worker:
             if self.restart_required:
                 self.log("[INFO] restart required after self-update (exit 75)")
                 return EXIT_RESTART_REQUIRED
+            if self.restart_requested:
+                self.log("[INFO] /update restart requested — execv")
+                return self.restart_self()
             iterations += 1
             if max_iterations is not None and iterations >= max_iterations:
                 return EXIT_OK
@@ -1347,6 +1442,7 @@ class Worker:
                 last_text = "아직 실행 안 함"
             lines.append(f" - {name}: {flag} · {self.interval_for(name)}s · {last_text}")
         lines.append(f"자동 업데이트: {upd_text}")
+        lines.append(f"자기 업데이트(/update): {'활성' if self.self_update.enabled() else '비활성'}")
         lines.append(f"원격 설정: {rc_text}")
         lines.append(f"AI 브리지(LLM): {'활성' if self.llm_enabled() else '비활성'}")
         lines.append(f"AI 핸드오프([S21일꾼]): {'활성' if self.handoff_enabled() else '비활성'}")
@@ -1396,10 +1492,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     def log(msg: str) -> None:
         print(msg, flush=True)
 
-    worker = Worker(
-        config, env, base_dir, state_path=state_path, commands_path=commands_path,
-        env_path=env_path, log=log, dry_run=args.dry_run,
-    )
+    try:
+        worker = Worker(
+            config, env, base_dir, state_path=state_path, commands_path=commands_path,
+            env_path=env_path, log=log, dry_run=args.dry_run,
+        )
+    except Exception as exc:
+        # 자체 업데이트 재시작 직후 새 코드가 시작에 실패한 경우 — 안내 로그 남기고 종료.
+        redactor = SecretRedactor(collect_env_secrets(env))
+        print(f"[ERROR] startup failed: {type(exc).__name__}: {redactor.redact(str(exc))}", flush=True)
+        print("[ERROR] worker 를 시작하지 못했어요 — worker.log 확인 후 Termux에서 python3 worker.py 로 다시 실행해 주세요.", flush=True)
+        return EXIT_RUNTIME
 
     if args.status:
         print(worker.status_text())
@@ -1412,7 +1515,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             safe_message = worker.redactor.redact(str(exc))
             print(f"[ERROR] {type(exc).__name__}: {safe_message}", flush=True)
             return EXIT_RUNTIME
-        return EXIT_RESTART_REQUIRED if worker.restart_required else EXIT_OK
+        return EXIT_RESTART_REQUIRED if (worker.restart_required or worker.restart_requested) else EXIT_OK
 
     stop = {"flag": False}
 
