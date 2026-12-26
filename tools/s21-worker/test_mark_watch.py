@@ -169,7 +169,7 @@ class MarkWatchTests(unittest.TestCase):
             self.assertTrue(result["ok"])
             self.assertEqual(result["alerts"], 0)
             self.assertEqual(w_on.state["modules"]["mark_watch"],
-                             {"seen_ids": ["4156592"]})
+                             {"seen_ids": ["4156592"], "last_fetch_at": self.now})
 
     # ------------------------------------------------------------------ 파서
     def test_parse_articles_verified_markup(self):
@@ -242,7 +242,8 @@ class MarkWatchTests(unittest.TestCase):
             make_row("900002", no="2", date="2026.12.19"),
             make_row("900001", no="1", date="2026.12.18"),
         )
-        self.assertEqual(state, {"seen_ids": ["900003", "900002", "900001"]})
+        self.assertEqual(state, {"seen_ids": ["900003", "900002", "900001"],
+                                 "last_fetch_at": self.now})
         self.assertEqual(len(self.transport.requests), 1)
         self.assertEqual(self.transport.requests[0]["method"], "GET")
         self.assertEqual(self.transport.requests[0]["url"], DEFAULT_URL)
@@ -258,6 +259,7 @@ class MarkWatchTests(unittest.TestCase):
 
     def test_new_article_one_line_alert_then_seen_after_sent(self):
         state = self._baseline(make_row("900002", no="2"), make_row("900003", no="1"))
+        self.now += 21600
         self.queue.append(make_page([
             make_row("900010", no="3", date="2026.12.25", title="각인 V11, 수평점 T 질문"),
             make_row("900002", no="2"),
@@ -284,6 +286,7 @@ class MarkWatchTests(unittest.TestCase):
         self.module.on_alerts_sent(state, alerts)
         self.assertEqual(state["seen_ids"], ["900010", "900002", "900003"])
         # 같은 페이지 재확인 → 알림 0건
+        self.now += 21600
         self.queue.append(make_page([
             make_row("900010", no="3", date="2026.12.25", title="각인 V11, 수평점 T 질문"),
             make_row("900002", no="2"),
@@ -295,6 +298,7 @@ class MarkWatchTests(unittest.TestCase):
 
     def test_alert_without_candidates_and_privacy_in_state(self):
         state = self._baseline(make_row("900002", no="1"))
+        self.now += 21600
         self.queue.append(make_page([
             make_row("900020", no="2", date="2026.12.24", title="마크 문의 드립니다 상세내용"),
             make_row("900002", no="1"),
@@ -308,7 +312,7 @@ class MarkWatchTests(unittest.TestCase):
         blob = json.dumps(new_state, ensure_ascii=False)
         self.assertNotIn(NICK, blob)
         self.assertNotIn("상세내용", blob)
-        self.assertEqual(set(new_state.keys()), {"seen_ids"})
+        self.assertEqual(set(new_state.keys()), {"seen_ids", "last_fetch_at"})
 
     def test_format_article_alert_missing_date(self):
         text = format_article_alert({"id": "1", "date": "", "candidates": [], "url": ""})
@@ -335,14 +339,86 @@ class MarkWatchTests(unittest.TestCase):
         _, state = self.module.check(cfg, {})
         rows = [make_row("900011", no="4"), make_row("900012", no="3"),
                 make_row("900013", no="2"), make_row("900001", no="1")]
+        self.now += 21600
         self.queue.append(make_page(rows))
         alerts, state = self.module.check(cfg, state)
         self.assertEqual([a.meta["doc_id"] for a in alerts], ["900011", "900012"])
         self.module.on_alerts_sent(state, alerts)
         self.assertEqual(state["seen_ids"], ["900011", "900012", "900001"])
+        self.now += 21600
         self.queue.append(make_page(rows))
         alerts, state = self.module.check(cfg, state)
         self.assertEqual([a.meta["doc_id"] for a in alerts], ["900013"])
+
+    # ------------------------------------------------------------------ 6시간 하한 · 하드 쿨다운
+    def test_interval_seconds_clamps_override_to_6h(self):
+        self.assertEqual(self.module.interval_seconds(self.cfg, 10), 21600)
+        self.assertEqual(self.module.interval_seconds(self.cfg, 21600), 21600)
+        self.assertEqual(self.module.interval_seconds(self.cfg, 86400), 86400)
+        self.assertEqual(self.module.interval_seconds(self.cfg, None), 21600)
+        self.assertEqual(self.module.interval_seconds({"interval_seconds": 600}, None), 21600)
+
+    def test_interval_override_10s_cannot_bypass_6h_cooldown(self):
+        from worker import Worker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = {"poll_slice_seconds": 1, "commands": {"enabled": False},
+                    "telegram_commands": {"enabled": False}, "auto_update": {"enabled": False},
+                    "modules": {"mark_watch": {"enabled": True, "interval_seconds": 21600}}}
+            w = Worker(base, {}, Path(tmp), transport=self.transport,
+                       now_fn=lambda: self.now, resolver=fakes.public_resolver,
+                       log=self.logs.append)
+            w.state["interval_overrides"]["mark_watch"] = 10
+            self.assertEqual(w.interval_for("mark_watch"), 21600)
+
+            self.queue.append(make_page([make_row("900001", no="1")]))
+            self.assertTrue(w.run_module("mark_watch")["ok"])
+            self.assertEqual(len(self.transport.requests), 1)
+            saved = dict(w.state["modules"]["mark_watch"])
+            self.assertEqual(saved, {"seen_ids": ["900001"], "last_fetch_at": self.now})
+
+            # interval_overrides={"mark_watch": 10} 여도 스케줄러는 21600초 전엔 due 가 아니다.
+            self.now += 10
+            self.assertNotIn("mark_watch", w.due_modules(self.now))
+            self.assertIn("mark_watch", w.due_modules(saved["last_fetch_at"] + 21600))
+
+            # 10초 뒤 run_module 을 강제 호출해도 check() 하드 쿨다운으로 HTTP GET 0회 · state 유지.
+            self.queue.append("unused — should not be fetched")
+            r2 = w.run_module("mark_watch")
+            self.assertTrue(r2["ok"])
+            self.assertEqual(r2["alerts"], 0)
+            self.assertEqual(len(self.transport.requests), 1)
+            self.assertEqual(w.state["modules"]["mark_watch"], saved)
+            self.queue.clear()
+            r2b = w.run_module("mark_watch")
+            self.assertEqual(r2b["alerts"], 0)
+            self.assertEqual(len(self.transport.requests), 1)
+            self.assertEqual(w.state["modules"]["mark_watch"], saved)
+
+            # 21600초 경과 후에는 정상 GET 1회 + 새 글 알림 1건.
+            self.now = saved["last_fetch_at"] + 21600
+            self.queue.append(make_page([make_row("900002", no="2"), make_row("900001", no="1")]))
+            r3 = w.run_module("mark_watch")
+            self.assertTrue(r3["ok"])
+            self.assertEqual(r3["alerts"], 1)
+            self.assertEqual(len(self.transport.requests), 2)
+            self.assertEqual(self.transport.requests[-1]["method"], "GET")
+            self.assertEqual(w.state["modules"]["mark_watch"]["last_fetch_at"], self.now)
+
+    def test_cooldown_keeps_state_and_invalid_last_fetch_at_is_ignored(self):
+        state = self._baseline(make_row("900001", no="1"))
+        self.now += 21599
+        alerts, cool = self.module.check(self.cfg, state)
+        self.assertEqual(alerts, [])
+        self.assertEqual(cool, state)
+        self.assertEqual(len(self.transport.requests), 1)
+        # 잘못된 last_fetch_at 은 무시하고 정상 GET.
+        self.now += 1
+        self.queue.append(make_page([make_row("900001", no="1")]))
+        alerts2, fresh = self.module.check(self.cfg, dict(state, last_fetch_at="garbage"))
+        self.assertEqual(alerts2, [])
+        self.assertEqual(len(self.transport.requests), 2)
+        self.assertEqual(fresh["last_fetch_at"], self.now)
 
     # ------------------------------------------------------------------ 보안 · 오류
     def test_ssrf_blocks_bad_scheme_host_port_and_private_dns(self):

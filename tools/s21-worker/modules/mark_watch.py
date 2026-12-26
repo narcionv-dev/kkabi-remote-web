@@ -5,8 +5,9 @@
 - 목록 페이지에서 **글 번호(ID) · 각인 코드 후보(제목의 짧은 ASCII 토큰) · 출처 URL · 작성일**만 뽑는다.
 - 게시글 본문 · 작성자 닉네임 · 사진은 읽지도, 저장하지도, 알림에 싣지도 않는다.
   (`td.author` 는 파서가 아예 수집하지 않는다.)
-- 폴링 1회에 목록 GET 1번(재시도 없음). 기본 간격 21600초(6시간) 미만은 설정 오류로 거부한다.
-- `state` 에는 이미 본 글 ID 목록(`seen_ids`, 최근 200개 상한)만 보관한다.
+- 폴링 1회에 목록 GET 1번(재시도 없음). 기본 간격 21600초(6시간) 미만은 설정 오류로 거부하고,
+  `interval_overrides` 로도 6시간 아래로 낮출 수 없으며, `state.last_fetch_at` 기준 6시간 하드 쿨다운을 건다.
+- `state` 에는 이미 본 글 ID 목록(`seen_ids`, 최근 200개 상한)과 마지막 GET 시각(`last_fetch_at`, UTC epoch)만 보관한다.
 - 첫 실행(baseline)은 현재 목록 ID만 기록하고 알림 0건. 이후 새 글만 `확인 필요` 1줄 알림.
 - 새 글 ID 는 텔레그램 발송이 성공한 뒤 `on_alerts_sent` 에서 `seen_ids` 에 추가한다(실패 시 다음 폴링 재시도).
 """
@@ -347,10 +348,27 @@ class MarkWatchModule(BaseModule):
                     "(본문·닉네임·사진 미수집, 기본 비활성).",
     )
 
+    def interval_seconds(self, config: Optional[Dict[str, Any]],
+                         override: Optional[int] = None) -> int:
+        """6시간(21600초) 하한은 `interval_overrides` 로도 낮출 수 없다."""
+        return max(int(super().interval_seconds(config, override)), MIN_INTERVAL_SECONDS)
+
     def check(self, config: Optional[Dict[str, Any]],
               state: Optional[Dict[str, Any]]) -> Tuple[List[Alert], Dict[str, Any]]:
         cfg = load_module_config(self.module_config(config))
         state = self.copy_state(state)
+        now = self.now()
+
+        # 하드 쿨다운: 오버라이드 등 간격 설정과 무관하게 마지막 실제 GET 에서
+        # 6시간(21600초) 미만이면 네트워크 GET 0회 · 기존 state 그대로.
+        last_fetch = state.get("last_fetch_at")
+        if (isinstance(last_fetch, (int, float)) and not isinstance(last_fetch, bool)
+                and last_fetch > 0):
+            elapsed = now - float(last_fetch)
+            if elapsed < MIN_INTERVAL_SECONDS:
+                remaining = int(MIN_INTERVAL_SECONDS - max(0.0, elapsed))
+                self.log(f"[MARK_WATCH] cooldown — next fetch in {remaining}s (no request)")
+                return [], state
 
         seen: List[str] = []
         prev_seen = state.get("seen_ids")
@@ -363,6 +381,7 @@ class MarkWatchModule(BaseModule):
         # seen_ids 가 없거나 비어 있으면 baseline: 현재 목록만 기록하고 알림 0건(폭탄 방지).
         baseline = not seen
 
+        state["last_fetch_at"] = now  # 실제 HTTP GET 시도 시각(UTC epoch)
         try:
             html = fetch_list_html(cfg, self.transport, resolver=self.resolver)
             articles = parse_articles(html)
