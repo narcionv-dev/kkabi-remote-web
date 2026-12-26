@@ -54,6 +54,16 @@ PR_BODY_MAX_BYTES = 1500
 PROTECTED_BRANCHES = ("main", "master")
 DISPATCH_PENDING_TEXT = "검수 대기"
 
+# 일요일 주간 복습 퀴즈 특별판 — 지난 월~토 6일 공개 이슈 요약에서 3~5문제를 낸다.
+SUNDAY_REVIEW_EDITION = "sunday_review"
+SUNDAY_REVIEW_MIN_QUESTIONS = 3
+SUNDAY_REVIEW_MAX_QUESTIONS = 5
+SUNDAY_REVIEW_WINDOW_DAYS = 6
+RECENT_ISSUES_MAX = 14
+REVIEW_IMPORTANT_KEYWORDS = ("최초", "발사", "발견", "발표", "개발", "세계", "역사", "우주",
+                             "수상", "신기록", "오픈", "공개", "계약", "돌파")
+REVIEW_FALLBACK_DISTRACTORS = ("오늘의 날씨와 기온 안내", "이번 주 점심 급식 메뉴", "주말 숙제와 준비물 목록")
+
 # 학교명 패턴 — '학교'·'초/중/고' 같은 일반어는 건드리지 않아 오탐을 줄인다.
 SCHOOL_TERM_PATTERN = re.compile(r"(?:초등학교|중학교|고등학교|유치원|어린이집)")
 
@@ -499,16 +509,27 @@ def issue_public_url(public_site_url: Any, date_str: str) -> str:
 
 def format_dispatch_message(date_str: str, *, published: bool, url: Any = None,
                             summary: Any = "", daily_joke: Optional[Dict[str, Any]] = None,
-                            source_urls: Sequence[Any] = (), title: str = "주니어 오늘 신문") -> str:
+                            source_urls: Sequence[Any] = (), title: str = "주니어 오늘 신문",
+                            issue: Optional[Dict[str, Any]] = None,
+                            edition: Optional[str] = None,
+                            sunday_review: bool = False) -> str:
     """07:30 텔레그램 발송 본문(3~5줄).
 
     published=False(공개 URL 200 미확인)면 기존 '검수 대기' 1줄 문구만 돌려준다(링크 없음).
     published=True 면 상태 1줄 + 1줄 요약 + 오늘의 아재개그 + 출처 URL(있을 때).
+    일요일(weekday() == 6)이고 issue.edition == 'sunday_review'(또는 sunday_review 플래그)이면
+    맨 위에 '🏆 주니어 오늘 신문 {date} — 일요일 주간 복습 퀴즈 특별판!' 1줄 헤더를 붙인다.
+    평일·토요일 본문 포맷은 그대로 유지한다.
     정답지(answer_key)는 어떤 경우에도 넣지 않는다.
     """
+    special = is_sunday(date_str) and (
+        edition == SUNDAY_REVIEW_EDITION or bool(sunday_review)
+        or (isinstance(issue, dict) and (issue.get("edition") == SUNDAY_REVIEW_EDITION
+                                          or bool(issue.get("sunday_review")))))
+    header = [f"🏆 주니어 오늘 신문 {date_str} — 일요일 주간 복습 퀴즈 특별판!"] if special else []
     if not published:
-        return format_dispatch_status(False, None, date_str=date_str, title=title)
-    lines = [format_dispatch_status(True, url, date_str=date_str, title=title)]
+        return "\n".join(header + [format_dispatch_status(False, None, date_str=date_str, title=title)])
+    lines = header + [format_dispatch_status(True, url, date_str=date_str, title=title)]
     lines.append(f"📝 {clean_text(summary, max_length=120) or '오늘의 기사와 퀴즈를 확인해 보세요!'}")
     if not isinstance(daily_joke, dict):
         daily_joke = pick_daily_joke(date_str)
@@ -536,6 +557,28 @@ def _first_source_url(issue: Dict[str, Any]) -> Optional[str]:
                 if is_valid_public_url(url):
                     return str(url).strip()
     return None
+
+
+def _bare_recent_issue(issue: Dict[str, Any]) -> Dict[str, Any]:
+    """state.recent_issues 에 남길 공개 요약 1건 — 정답·해설(answer_key)은 넣지 않는다."""
+    public = split_public_issue(issue)
+    for sec in public.get("sections") or []:
+        if not isinstance(sec, dict):
+            continue
+        for art in sec.get("articles") or []:
+            if isinstance(art, dict) and art.get("headline"):
+                urls = art.get("source_urls") or []
+                source_url = urls[0] if urls else art.get("source_url")
+                return {"date": public.get("date"),
+                        "headline": clean_text(art.get("headline"), max_length=160),
+                        "summary": clean_text(art.get("summary") or art.get("headline")),
+                        "topic": clean_text(sec.get("name") or sec.get("id"), max_length=40),
+                        "source_url": str(source_url).strip() if is_valid_public_url(source_url) else None}
+    lines = public.get("summary_lines") or []
+    return {"date": public.get("date"),
+            "headline": clean_text(lines[0] if lines else public.get("title"), max_length=160),
+            "summary": clean_text(" ".join(str(x) for x in lines), max_length=MAX_TEXT),
+            "topic": "", "source_url": _first_source_url(public)}
 
 
 # ---------------------------------------------------------------------------
@@ -692,6 +735,24 @@ def _validate_date(date_str: Any) -> str:
     return date_str
 
 
+def is_sunday(date_str: Any) -> bool:
+    """`YYYY-MM-DD` 날짜가 일요일(weekday() == 6)인지. 잘못된 날짜는 False."""
+    try:
+        _validate_date(date_str)
+    except (JuniorNewsError, ValueError):
+        return False
+    return datetime.strptime(date_str, "%Y-%m-%d").weekday() == 6
+
+
+def sunday_review_window(date_str: str) -> Tuple[str, str]:
+    """일요일 기준 바로 앞 6일(월~토)의 (시작일, 종료일)을 돌려준다."""
+    _validate_date(date_str)
+    sunday = datetime.strptime(date_str, "%Y-%m-%d")
+    start = sunday - timedelta(days=SUNDAY_REVIEW_WINDOW_DAYS)
+    end = sunday - timedelta(days=1)
+    return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+
+
 def find_history_sample(date_str: str, samples: Optional[Sequence[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
     _validate_date(date_str)
     pool = list(HISTORY_SAMPLES if samples is None else samples)
@@ -781,6 +842,152 @@ def build_draft_quiz(date_str: str, history_sample: Optional[Dict[str, Any]]) ->
     return quiz, answer_key
 
 
+def _review_entry_text(entry: Dict[str, Any]) -> Tuple[str, str]:
+    headline = clean_text(entry.get("headline") or entry.get("title") or "", max_length=160)
+    raw_summary = entry.get("summary")
+    if raw_summary is None:
+        raw_summary = entry.get("summary_lines")
+    if isinstance(raw_summary, (list, tuple)):
+        raw_summary = " ".join(str(x) for x in raw_summary if isinstance(x, str))
+    summary = clean_text(raw_summary or "", max_length=MAX_TEXT) or headline
+    return headline, summary
+
+
+def _review_source_url(entry: Dict[str, Any]) -> Optional[str]:
+    url = entry.get("source_url")
+    if not url:
+        urls = entry.get("source_urls")
+        if isinstance(urls, (list, tuple)) and urls:
+            url = urls[0]
+    if not url:
+        url = entry.get("url")
+    return str(url).strip() if is_valid_public_url(url) else None
+
+
+def _review_importance_score(headline: str, summary: str, topic: str, source_url: Optional[str]) -> int:
+    haystack = f"{headline} {summary}"
+    score = sum(1 for kw in REVIEW_IMPORTANT_KEYWORDS if kw in haystack)
+    if source_url:
+        score += 2
+    if summary and summary != headline:
+        score += 1
+    if topic:
+        score += 1
+    return score
+
+
+def _collect_review_candidates(date_str: str, recent_issues: Optional[Sequence[Dict[str, Any]]],
+                               blocked_terms: Sequence[str]) -> List[Dict[str, Any]]:
+    """지난 월~토 6일 범위의 recent_issues 에서 중복·금칙어를 걸러 복습 후보를 만든다."""
+    start, end = sunday_review_window(date_str)
+    candidates: List[Dict[str, Any]] = []
+    seen_headlines, seen_urls = set(), set()
+    for index, entry in enumerate(recent_issues or ()):
+        if not isinstance(entry, dict):
+            continue
+        raw_date = entry.get("date")
+        try:
+            _validate_date(raw_date)
+        except (JuniorNewsError, ValueError):
+            continue
+        if not (start <= raw_date <= end):
+            continue
+        headline, summary = _review_entry_text(entry)
+        if not headline:
+            continue
+        topic = clean_text(entry.get("topic") or entry.get("category") or "", max_length=40)
+        if find_blocked_content([headline, summary, topic], blocked_terms):
+            continue
+        source_url = _review_source_url(entry)
+        norm_headline = _normalize_blocked_text(headline)
+        if not norm_headline or norm_headline in seen_headlines or (source_url and source_url in seen_urls):
+            continue
+        seen_headlines.add(norm_headline)
+        if source_url:
+            seen_urls.add(source_url)
+        candidates.append({
+            "date": raw_date, "headline": headline, "summary": summary, "topic": topic,
+            "source_url": source_url, "index": index,
+            "score": _review_importance_score(headline, summary, topic, source_url),
+        })
+    return candidates
+
+
+def _review_distractors(correct: str, pool: Sequence[str]) -> List[str]:
+    out: List[str] = []
+    seen = {_normalize_blocked_text(correct)}
+    for item in list(pool) + list(REVIEW_FALLBACK_DISTRACTORS):
+        text = clean_text(item, max_length=160)
+        norm = _normalize_blocked_text(text)
+        if not text or norm in seen:
+            continue
+        seen.add(norm)
+        out.append(text)
+        if len(out) == 3:
+            break
+    return out
+
+
+def build_sunday_review_quiz(date_str: str, recent_issues: Optional[Sequence[Dict[str, Any]]] = None, *,
+                             blocked_terms: Sequence[str] = (),
+                             history_sample: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """일요일 주간 복습 퀴즈(최대 5문제, 있는 만큼) + 분리된 answer_key.
+
+    - 일요일이 아니거나 지난 월~토 이력이 0건이면 일반 일일 퀴즈(build_draft_quiz)로 폴백한다.
+    - 후보가 3건 미만이면 있는 만큼만 출제한다.
+    - 정답·해설은 answer_key 에만 넣고 questions 에는 절대 넣지 않는다(공개 JSON·PR·텔레그램 미포함).
+    """
+    _validate_date(date_str)
+    if not is_sunday(date_str):
+        return build_draft_quiz(date_str, history_sample)
+    candidates = _collect_review_candidates(date_str, recent_issues, blocked_terms)
+    if not candidates:
+        return build_draft_quiz(date_str, history_sample)
+
+    selected = sorted(candidates, key=lambda c: (-c["score"], -int(c["date"].replace("-", "")),
+                                                 c["index"]))[:SUNDAY_REVIEW_MAX_QUESTIONS]
+    selected.sort(key=lambda c: (c["date"], c["index"]))
+    pool = [c["headline"] for c in candidates]
+
+    questions: List[Dict[str, Any]] = []
+    answers: Dict[str, Any] = {}
+    for i, cand in enumerate(selected):
+        qid = f"q{i + 1}"
+        dt = datetime.strptime(cand["date"], "%Y-%m-%d")
+        weekday = KOREAN_WEEKDAYS[dt.weekday()]
+        md = f"{dt.month}월 {dt.day}일"
+        if i % 2 == 0:
+            choices, idx = _ordered_choices(cand["headline"],
+                                             _review_distractors(cand["headline"], pool),
+                                             f"{date_str}:{qid}")
+            topic_label = f" '{cand['topic']}'" if cand["topic"] else ""
+            questions.append({"id": qid, "type": "multiple_choice",
+                              "prompt": f"지난주 {md}({weekday}요일) 신문의{topic_label} 소식은 무엇이었을까요?",
+                              "choices": choices})
+            answers[qid] = {
+                "answer": cand["headline"], "answer_index": idx,
+                "explanation": clean_text(f"{md} {weekday}요일 신문에 실린 소식이에요. {cand['summary']}",
+                                           max_length=300),
+            }
+        else:
+            questions.append({"id": qid, "type": "ox",
+                              "prompt": f"지난주 {md}({weekday}요일) 신문에는 '{cand['headline']}' 소식이 실렸어요."})
+            answers[qid] = {
+                "answer": True,
+                "explanation": clean_text(f"맞아요. {md} {weekday}요일 신문에 '{cand['headline']}' 소식이 실렸어요.",
+                                           max_length=300),
+            }
+
+    thought = {"id": "thought", "type": "short_answer",
+               "prompt": "이번 주 신문에서 가장 기억에 남는 소식과 그 이유를 200자 이내로 적어 보세요.",
+               "max_length": 200}
+    quiz = {"generator": SUNDAY_REVIEW_EDITION, "questions": questions, "thought": thought}
+    answer_key = {"date": date_str, "edition": SUNDAY_REVIEW_EDITION, "answers": answers,
+                  "thought": {"note": "서술형은 자동 채점하지 않고 부모님이 참고해요.",
+                              "keywords": ["기억", "이유"]}}
+    return quiz, answer_key
+
+
 # ---------------------------------------------------------------------------
 # 이슈 JSON 스키마
 # ---------------------------------------------------------------------------
@@ -792,7 +999,8 @@ QUESTION_FORBIDDEN_KEYS = ("answer", "answer_index", "answer_text", "correct", "
 def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources: Sequence[Dict[str, Any]],
                       issue_no: Optional[int] = None, generated_at: Optional[float] = None,
                       history_samples: Optional[Sequence[Dict[str, Any]]] = None,
-                      blocked_terms: Sequence[str] = ()) -> Dict[str, Any]:
+                      blocked_terms: Sequence[str] = (),
+                      recent_issues: Optional[Sequence[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """수집 기사 + 역사 샘플로 일간 이슈 JSON 초안을 만든다(answer_key 포함).
 
     공개 이슈 생성 경로에서도 금칙어·학교명 패턴을 검사해 걸린 기사는 싣지 않는다.
@@ -832,7 +1040,12 @@ def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources
         for item in by_category.get("game", [])
     ]
 
-    quiz, answer_key = build_draft_quiz(date_str, history_sample)
+    if is_sunday(date_str):
+        quiz, answer_key = build_sunday_review_quiz(date_str, recent_issues, blocked_terms=blocked_terms,
+                                                    history_sample=history_sample)
+    else:
+        quiz, answer_key = build_draft_quiz(date_str, history_sample)
+    sunday_review = quiz.get("generator") == SUNDAY_REVIEW_EDITION
     daily_joke = pick_daily_joke(date_str)
 
     date_obj = datetime.strptime(date_str, "%Y-%m-%d")
@@ -848,7 +1061,7 @@ def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources
     ts = time.time() if generated_at is None else float(generated_at)
     generated_iso = datetime.fromtimestamp(ts, KST).isoformat(timespec="seconds")
 
-    return {
+    issue = {
         "schema_version": 1,
         "date": date_str,
         "weekday": weekday,
@@ -864,6 +1077,10 @@ def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources
         "image_mode": IMAGE_MODE,
         "generated_at": generated_iso,
     }
+    if sunday_review:
+        issue["edition"] = SUNDAY_REVIEW_EDITION
+        issue["sunday_review"] = True
+    return issue
 
 
 def validate_issue(issue: Any, *, blocked_terms: Sequence[str] = (),
@@ -929,12 +1146,24 @@ def validate_issue(issue: Any, *, blocked_terms: Sequence[str] = (),
 
     quiz = issue.get("quiz")
     questions = quiz.get("questions") if isinstance(quiz, dict) else None
-    if not isinstance(questions, list) or len(questions) != 5:
-        problems.append("quiz.questions must have 5 items")
+    is_review = issue.get("edition") == SUNDAY_REVIEW_EDITION or bool(issue.get("sunday_review"))
+    if is_review and not is_sunday(issue.get("date")):
+        problems.append("sunday_review edition is only allowed on Sunday")
+    if is_review:
+        if (not isinstance(questions, list)
+                or not (1 <= len(questions) <= SUNDAY_REVIEW_MAX_QUESTIONS)):
+            problems.append("quiz.questions must have "
+                            f"1..{SUNDAY_REVIEW_MAX_QUESTIONS} items for sunday_review")
+        expected_ids = [f"q{i + 1}" for i in range(len(questions))] if isinstance(questions, list) else []
     else:
+        if not isinstance(questions, list) or len(questions) != 5:
+            problems.append("quiz.questions must have 5 items")
+        expected_ids = ["q1", "q2", "q3", "q4", "q5"]
+    if isinstance(questions, list) and (is_review or len(questions) == 5):
         ids = [q.get("id") for q in questions if isinstance(q, dict)]
-        if ids != ["q1", "q2", "q3", "q4", "q5"]:
-            problems.append("quiz question ids must be q1..q5")
+        if ids != expected_ids:
+            problems.append((f"quiz question ids must be {expected_ids[0]}..{expected_ids[-1]}" if expected_ids
+                             else "quiz question ids must be q1..q5"))
         for q in questions:
             if not isinstance(q, dict):
                 problems.append("quiz question must be an object")
@@ -975,7 +1204,13 @@ def validate_issue(issue: Any, *, blocked_terms: Sequence[str] = (),
             if answer_key.get("date") != issue.get("date"):
                 problems.append("answer_key.date must equal issue.date")
             answers = answer_key.get("answers")
-            if not isinstance(answers, dict) or sorted(answers) != ["q1", "q2", "q3", "q4", "q5"]:
+            if is_review:
+                expected_answers = sorted(str(q.get("id")) for q in questions if isinstance(q, dict)) \
+                    if isinstance(questions, list) else []
+                actual_answers = sorted(answers) if isinstance(answers, dict) else []
+                if not actual_answers or actual_answers != expected_answers:
+                    problems.append("answer_key.answers must cover all sunday_review questions")
+            elif not isinstance(answers, dict) or sorted(answers) != ["q1", "q2", "q3", "q4", "q5"]:
                 problems.append("answer_key.answers must cover q1..q5")
     elif isinstance(quiz, dict):
         leaked_paths = _find_answer_keys(quiz, "quiz")
@@ -1207,7 +1442,7 @@ def _build_pr_body(issue: Dict[str, Any], *, max_bytes: int = PR_BODY_MAX_BYTES)
         joke_line,
         f"- 수집 출처: {source_names}",
         f"- image_mode: `{issue.get('image_mode')}` (자체 경량 SVG 카드 ≤200KB, 외부 이미지 URL 없음)",
-        f"- 정답지: Worker KV 전용 `answer_key` (공개 저장소 JSON·PR에는 미포함)",
+        f"- 정답지: Worker KV 전용(공개 저장소 JSON·PR에는 미포함)",
         "",
         "⚠️ 초안입니다. 검수 후 병합해 주세요. `main` 직접 푸시 없음(Draft PR 전용).",
     ])
@@ -1384,7 +1619,8 @@ class JuniorNewsModule(BaseModule):
             stage = "build"
             issue = build_draft_issue(today, items, sources=sources, generated_at=now,
                                       history_samples=cfg.get("history_samples"),
-                                      blocked_terms=cfg["blocked_terms"])
+                                      blocked_terms=cfg["blocked_terms"],
+                                      recent_issues=state.get("recent_issues"))
             problems = validate_issue(issue, blocked_terms=cfg["blocked_terms"])
             if problems:
                 raise IssueValidationError("; ".join(problems[:3]))
@@ -1426,7 +1662,14 @@ class JuniorNewsModule(BaseModule):
             "summary": (issue.get("summary_lines") or [""])[0],
             "daily_joke": copy.deepcopy(issue.get("daily_joke")),
             "source_url": _first_source_url(issue),
+            "edition": issue.get("edition"),
+            "sunday_review": bool(issue.get("sunday_review")),
         }
+        recent = [e for e in (state.get("recent_issues") or [])
+                  if isinstance(e, dict) and e.get("date") != today]
+        recent.append(_bare_recent_issue(issue))
+        recent.sort(key=lambda e: str(e.get("date")))
+        state["recent_issues"] = recent[-RECENT_ISSUES_MAX:]
         _push_history(state, {"date": today, "status": "published", "attempts": attempts_today,
                               "dry_run": dry_run, "files": len(payload["files"])})
 
@@ -1485,7 +1728,8 @@ class JuniorNewsModule(BaseModule):
             daily_joke = pick_daily_joke(today)
         text = format_dispatch_message(today, published=published, url=url, summary=summary,
                                        daily_joke=daily_joke,
-                                       source_urls=[source_url] if source_url else ())
+                                       source_urls=[source_url] if source_url else (),
+                                       issue=info)
         try:
             sent = bool(self.sender(chat_id, text))
         except Exception as exc:  # 발신 실패 — 상태만 남기고 다음 체크에 재시도

@@ -14,19 +14,24 @@ from modules.base import ModuleConfigError
 from modules.junior_news import (
     AnswerKeyError, DAILY_JOKES, DirectMainPushError, DISPATCH_PENDING_TEXT, FeedFormatError,
     HISTORY_SAMPLES, HISTORY_SOURCE_URL, IMAGE_MODE, KST, JuniorNewsError, JuniorNewsModule,
-    SvgSizeError, XmlSafetyError, build_draft_issue, build_pr_payload, collect_feeds,
+    SUNDAY_REVIEW_EDITION, SvgSizeError, XmlSafetyError, build_draft_issue, build_pr_payload,
+    build_sunday_review_quiz, collect_feeds,
     dispatch_decision, find_blocked_content, find_history_sample, format_dispatch_message,
-    format_dispatch_status, get_answer_key, grade_answer, is_valid_public_url, issue_public_url,
-    load_module_config, parse_rss, pick_daily_joke, render_svg_card, resolve_dispatch_chat_id,
-    schedule_decision, split_public_issue, validate_issue,
+    format_dispatch_status, get_answer_key, grade_answer, is_sunday, is_valid_public_url,
+    issue_public_url, load_module_config, parse_rss, pick_daily_joke, render_svg_card,
+    resolve_dispatch_chat_id, schedule_decision, split_public_issue, sunday_review_window,
+    validate_issue,
 )
 from security import SecurityError
 from worker import Worker
 
 DATE = "2026-12-26"
 TODAY = "2026-12-26"
+SUNDAY = "2026-12-27"
 FEED_URL = "https://www.nasa.gov/feed/"
 SITE_URL = "https://narcionv-dev.github.io/junior-news-web/"
+SUNDAY_HEADER = "🏆 주니어 오늘 신문 2026-12-27 — 일요일 주간 복습 퀴즈 특별판!"
+SUNDAY_PUBLIC_URL = SITE_URL + "?issue=" + SUNDAY
 PUBLIC_URL = SITE_URL + "?issue=" + TODAY
 TOKEN = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
 ALLOW = ["www.nasa.gov"]
@@ -41,6 +46,30 @@ NASA_ITEMS = [
 GAME_ITEM = {"feed_id": "game", "category": "game", "source_name": "게임 공식",
              "title": "새 시즌 패치노트 공개", "link": "https://www.nasa.gov/game-patch/",
              "summary": "새 시즌이 시작된다."}
+
+
+def sunday_recent_issues():
+    """2026-12-27(일) 기준 지난 월~토 6일치 공개 이슈 요약."""
+    return [
+        {"date": "2026-12-21", "headline": "NASA, 달 탐사선 새 사진 공개",
+         "summary": "달 표면의 새 사진을 공개했다.", "topic": "과학·우주",
+         "source_url": "https://www.nasa.gov/moon-photo/"},
+        {"date": "2026-12-22", "headline": "화성 로버가 아침 온도를 쟀다",
+         "summary": "화성의 아침 온도를 기록했다.", "topic": "과학·우주",
+         "source_url": "https://www.nasa.gov/mars-weather/"},
+        {"date": "2026-12-23", "headline": "인류 최초 달 기지 설계 발표",
+         "summary": "세계 우주 기관이 달 기지 설계를 발표했다.", "topic": "과학·우주",
+         "source_url": "https://www.nasa.gov/moon-base/"},
+        {"date": "2026-12-24", "headline": "겨울 방학 안전 수칙 공개",
+         "summary": "겨울 방학 동안 지킬 안전 수칙을 공개했다.", "topic": "사회·경제",
+         "source_url": "https://www.nasa.gov/winter/"},
+        {"date": "2026-12-25", "headline": "새 시즌 게임 패치노트 공개",
+         "summary": "새 시즌이 시작된다.", "topic": "스포츠·문화",
+         "source_url": "https://www.nasa.gov/game-patch/"},
+        {"date": "2026-12-26", "headline": "소련 해체 35주년 역사 이야기",
+         "summary": "1991년 12월 26일 소련이 해체됐다.", "topic": "역사·상식",
+         "source_url": "https://www.nasa.gov/history/"},
+    ]
 
 
 def kst_ts(day=26, hour=7, minute=0, second=0):
@@ -947,8 +976,265 @@ class JuniorNewsTests(unittest.TestCase):
                 self.assertEqual(resolve_dispatch_chat_id(module2.env, load_module_config({})), "555000")
                 self.assertTrue(module2.sender("555000", "hi"))
                 self.assertEqual(sent[-1]["body"]["chat_id"], "555000")
+    # ------------------------------------------------------------- 일요일 주간 복습 퀴즈
 
+    def test_is_sunday_and_review_window(self):
+        self.assertTrue(is_sunday(SUNDAY))
+        self.assertFalse(is_sunday(DATE))
+        self.assertFalse(is_sunday("2026-12-21"))  # 월요일
+        self.assertFalse(is_sunday("2026-12-28"))
+        for bad in ("bad-date", "", None, 20261227):
+            self.assertFalse(is_sunday(bad))
+        self.assertEqual(sunday_review_window(SUNDAY), ("2026-12-21", "2026-12-26"))
+        with self.assertRaises(JuniorNewsError):
+            sunday_review_window("bad")
 
+    def test_sunday_review_quiz_selects_important_unique_items(self):
+        recent = sunday_recent_issues() + [
+            {"date": "2026-12-24", "headline": "NASA, 달 탐사선 새 사진 공개",
+             "summary": "같은 제목 중복", "source_url": "https://www.nasa.gov/dup-title/"},
+            {"date": "2026-12-23", "headline": "다른 제목이지만 같은 출처 URL",
+             "summary": "같은 URL 중복", "source_url": "https://www.nasa.gov/mars-weather/"},
+            {"date": "2026-12-20", "headline": "지난주 일요일 기사",
+             "summary": "복습 범위 밖", "source_url": "https://www.nasa.gov/old/"},
+            {"date": "2026-12-25", "headline": "햇살초등학교 소식",
+             "summary": "학교명 패턴", "source_url": "https://www.nasa.gov/school/"},
+            {"date": "2026-12-24", "headline": "점심 메뉴 안내",
+             "summary": "오늘의 점심", "topic": "생활", "source_url": "https://www.nasa.gov/lunch/"},
+        ]
+        quiz, key = build_sunday_review_quiz(SUNDAY, recent)
+        self.assertEqual(quiz["generator"], SUNDAY_REVIEW_EDITION)
+        questions = quiz["questions"]
+        self.assertTrue(3 <= len(questions) <= 5, len(questions))
+        self.assertEqual([q["id"] for q in questions], [f"q{i + 1}" for i in range(len(questions))])
+        self.assertEqual(sorted(key["answers"]), [q["id"] for q in questions])
+        self.assertEqual(key["date"], SUNDAY)
+        self.assertEqual(key["edition"], SUNDAY_REVIEW_EDITION)
+        # 중복·범위 밖·금칙어(학교명) 항목은 빠지고, 중요한 항목은 뽑힌다
+        dumped = json.dumps({"quiz": quiz, "key": key}, ensure_ascii=False)
+        for excluded in ("같은 제목 중복", "다른 제목이지만 같은 출처 URL", "지난주 일요일 기사",
+                         "햇살초등학교", "점심 메뉴 안내"):
+            self.assertNotIn(excluded, dumped)
+        answers = [a["answer"] for a in key["answers"].values() if isinstance(a["answer"], str)]
+        self.assertEqual(len(answers), len(set(answers)))  # 같은 문제 중복 없음
+        # 중요한 항목은 OX 문제 본문(또는 보기)으로 실제 출제에 들어간다
+        self.assertIn("인류 최초 달 기지 설계 발표", json.dumps(quiz, ensure_ascii=False))
+        # 문제에는 정답성 필드가 없고, 객관식 4개 보기·OX가 스키마에 맞는다
+        for q in questions:
+            for forbidden in ("answer", "answer_index", "explanation", "correct_index"):
+                self.assertNotIn(forbidden, q)
+            if q["type"] == "multiple_choice":
+                self.assertEqual(len(q["choices"]), 4)
+                self.assertEqual(len(set(q["choices"])), 4)
+                self.assertIn(key["answers"][q["id"]]["answer"], q["choices"])
+            else:
+                self.assertEqual(q["type"], "ox")
+        # 서버 재채점도 그대로 동작한다
+        doc = {"date": SUNDAY, "quiz": quiz, "answer_key": key}
+        self.assertEqual(questions[0]["type"], "multiple_choice")
+        self.assertTrue(grade_answer(doc, "q1", key["answers"]["q1"]["answer_index"])["correct"])
+        self.assertFalse(grade_answer(doc, "q1", (key["answers"]["q1"]["answer_index"] + 1) % 4)["correct"])
+        if len(questions) > 1:
+            self.assertEqual(questions[1]["type"], "ox")
+            self.assertTrue(grade_answer(doc, "q2", "O")["correct"])
+            self.assertFalse(grade_answer(doc, "q2", "X")["correct"])
+        # 이슈로 만들어도 일요일 특별판 스키마 검증을 통과한다
+        issue = build_draft_issue(SUNDAY, [], sources=[], recent_issues=recent, generated_at=kst_ts(day=27))
+        self.assertEqual(issue["edition"], SUNDAY_REVIEW_EDITION)
+        self.assertIs(issue["sunday_review"], True)
+        self.assertEqual(validate_issue(issue), [])
+        public = split_public_issue(issue)
+        self.assertEqual(validate_issue(public, include_answer_key=False), [])
+
+    def test_sunday_review_quiz_short_history_and_zero_fallback(self):
+        recent = sunday_recent_issues()
+        quiz_two, key_two = build_sunday_review_quiz(SUNDAY, recent[:2])
+        self.assertEqual(quiz_two["generator"], SUNDAY_REVIEW_EDITION)
+        self.assertEqual([q["id"] for q in quiz_two["questions"]], ["q1", "q2"])  # 있는 만큼만
+        self.assertEqual(sorted(key_two["answers"]), ["q1", "q2"])
+        issue_two = build_draft_issue(SUNDAY, [], sources=[], recent_issues=recent[:2], generated_at=kst_ts(day=27))
+        self.assertEqual(len(issue_two["quiz"]["questions"]), 2)
+        self.assertEqual(validate_issue(issue_two), [])
+
+        # 이력이 0건이면 기존 일반 일일 퀴즈(5문제)로 폴백
+        for empty in (None, [], [{"date": "2026-12-20", "headline": "범위 밖"}], [{"date": "bad", "headline": "x"}]):
+            quiz, key = build_sunday_review_quiz(SUNDAY, empty)
+            self.assertEqual(quiz["generator"], "draft_template")
+            self.assertEqual([q["id"] for q in quiz["questions"]], ["q1", "q2", "q3", "q4", "q5"])
+            self.assertEqual(sorted(key["answers"]), ["q1", "q2", "q3", "q4", "q5"])
+        issue_zero = build_draft_issue(SUNDAY, [], sources=[], recent_issues=[], generated_at=kst_ts(day=27))
+        self.assertNotIn("edition", issue_zero)
+        self.assertEqual(issue_zero["quiz"]["generator"], "draft_template")
+        self.assertEqual(validate_issue(issue_zero), [])
+
+        # 일요일이 아니면 히스토리가 있어도 활성화되지 않는다
+        quiz_sat, _ = build_sunday_review_quiz(DATE, recent)
+        self.assertEqual(quiz_sat["generator"], "draft_template")
+        issue_sat = build_draft_issue(DATE, [], sources=[], recent_issues=recent, generated_at=kst_ts())
+        self.assertNotIn("edition", issue_sat)
+        self.assertEqual(issue_sat["quiz"]["generator"], "draft_template")
+        # 일요일이 아닌 날에 edition 이 붙으면 검증기가 거부한다
+        bogus = json.loads(json.dumps(issue_sat))
+        bogus["edition"] = SUNDAY_REVIEW_EDITION
+        self.assertTrue(any("only allowed on Sunday" in p for p in validate_issue(bogus)))
+
+    def test_sunday_review_public_json_pr_and_telegram_never_leak_answers(self):
+        items = [{"feed_id": "nasa", "category": "science", "source_name": "NASA",
+                  "title": NASA_ITEMS[0]["title"], "link": NASA_ITEMS[0]["link"],
+                  "summary": NASA_ITEMS[0]["summary"]}]
+        sources = [{"id": "nasa", "name": "NASA", "category": "science", "url": FEED_URL, "item_count": 1}]
+        issue = build_draft_issue(SUNDAY, items, sources=sources, recent_issues=sunday_recent_issues(),
+                                  generated_at=kst_ts(day=27))
+        self.assertEqual(issue["edition"], SUNDAY_REVIEW_EDITION)
+        self.assertEqual(validate_issue(issue), [])
+        public = split_public_issue(issue)
+        self.assertNotIn("answer_key", public)
+        public_dump = json.dumps(public, ensure_ascii=False)
+        for leaked in ("answer_key", "answer_index", "explanation"):
+            self.assertNotIn(leaked, public_dump)
+        self.assertEqual(validate_issue(public, include_answer_key=False), [])
+
+        svg = render_svg_card(public)
+        payload = build_pr_payload(issue, repo="narcionv-dev/junior-news-web", svg_card=svg)
+        issue_file = payload["files"][f"issues/{SUNDAY}.json"]
+        issue_json = json.loads(issue_file)
+        self.assertEqual(issue_json["edition"], SUNDAY_REVIEW_EDITION)
+        for leaked in ("answer_key", "answer_index", "explanation"):
+            self.assertNotIn(leaked, issue_file)
+        # PR 본문에도 answer_key·정답·해설이 들어가지 않는다
+        body = payload["body"]
+        self.assertNotIn("answer_key", body)
+        self.assertNotIn("answer_index", body)
+        self.assertNotIn("explanation", body)
+        for answer in issue["answer_key"]["answers"].values():
+            explanation = str(answer.get("explanation") or "")
+            if len(explanation) > 10:
+                self.assertNotIn(explanation, body)
+            if isinstance(answer.get("answer"), str) and len(answer["answer"]) > 10:
+                self.assertNotIn(answer["answer"], body)
+        self.assertLessEqual(len(body.encode("utf-8")), 1500)
+        self.assertEqual(payload["answer_key"]["date"], SUNDAY)
+        self.assertEqual(sorted(payload["answer_key"]["answers"]),
+                         [q["id"] for q in issue["quiz"]["questions"]])
+        self.assertEqual(payload["meta"]["answer_key_target"], "worker_kv")
+
+        text = format_dispatch_message(SUNDAY, published=True, url=SUNDAY_PUBLIC_URL,
+                                       summary=issue["summary_lines"][0], daily_joke=issue["daily_joke"],
+                                       source_urls=[FEED_URL], issue=issue)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], SUNDAY_HEADER)
+        self.assertTrue(3 <= len(lines) <= 5, text)
+        self.assertNotIn("answer_key", text)
+        self.assertNotIn("answer_index", text)
+        for answer in issue["answer_key"]["answers"].values():
+            explanation = str(answer.get("explanation") or "")
+            if len(explanation) > 10:
+                self.assertNotIn(explanation, text)
+
+    def test_sunday_dispatch_header_differs_from_weekday(self):
+        joke = pick_daily_joke(SUNDAY)
+        sunday_special = format_dispatch_message(
+            SUNDAY, published=True, url=SUNDAY_PUBLIC_URL, summary="지난주 복습 요약",
+            daily_joke=joke, source_urls=[FEED_URL], issue={"edition": SUNDAY_REVIEW_EDITION})
+        lines = sunday_special.splitlines()
+        self.assertEqual(lines[0], "🏆 주니어 오늘 신문 2026-12-27 — 일요일 주간 복습 퀴즈 특별판!")
+        self.assertTrue(lines[1].startswith("📰 주니어 오늘 신문 2026-12-27 — 발행 완료!"))
+        self.assertIn(SUNDAY_PUBLIC_URL, sunday_special)
+        self.assertIn(joke["question"], sunday_special)
+        # sunday_review 플래그만 있어도 같은 헤더
+        by_flag = format_dispatch_message(SUNDAY, published=True, url=SUNDAY_PUBLIC_URL,
+                                          sunday_review=True)
+        self.assertEqual(by_flag.splitlines()[0], SUNDAY_HEADER)
+        by_edition_kw = format_dispatch_message(SUNDAY, published=True, url=SUNDAY_PUBLIC_URL,
+                                                edition=SUNDAY_REVIEW_EDITION)
+        self.assertEqual(by_edition_kw.splitlines()[0], SUNDAY_HEADER)
+        # 검수 대기 일요일 특별판도 헤더 + 링크 없는 1줄 안내
+        pending = format_dispatch_message(SUNDAY, published=False, url=SUNDAY_PUBLIC_URL,
+                                          issue={"edition": SUNDAY_REVIEW_EDITION})
+        pending_lines = pending.splitlines()
+        self.assertEqual(pending_lines[0], SUNDAY_HEADER)
+        self.assertIn(DISPATCH_PENDING_TEXT, pending_lines[1])
+        self.assertNotIn("http", pending)
+
+        # 평일·토요일 포맷은 100% 그대로 (헤더 없음)
+        weekday_msg = format_dispatch_message(DATE, published=True, url=PUBLIC_URL,
+                                              summary="주말 요약", daily_joke=pick_daily_joke(DATE),
+                                              source_urls=[FEED_URL])
+        self.assertEqual(weekday_msg.splitlines()[0], format_dispatch_status(True, PUBLIC_URL, date_str=DATE))
+        self.assertNotIn("🏆", weekday_msg)
+        self.assertNotIn("일요일 주간 복습", weekday_msg)
+        # 토요일 날짜에 edition 플래그가 붙어도 일요일이 아니면 헤더 없음
+        sat_flagged = format_dispatch_message(DATE, published=True, url=PUBLIC_URL, summary="주말 요약",
+                                              daily_joke=pick_daily_joke(DATE), source_urls=[FEED_URL],
+                                              issue={"edition": SUNDAY_REVIEW_EDITION})
+        self.assertEqual(sat_flagged, weekday_msg)
+        # 일요일이라도 edition/플래그가 없으면 기존 일반 포맷
+        sunday_plain = format_dispatch_message(SUNDAY, published=True, url=SUNDAY_PUBLIC_URL)
+        self.assertNotIn("🏆", sunday_plain)
+        self.assertTrue(sunday_plain.startswith("📰 "))
+
+    def test_sunday_review_module_flow_dispatch_and_no_live_worker_lock(self):
+        world = FeedWorld({FEED_URL: rss_xml(NASA_ITEMS), SUNDAY_PUBLIC_URL: (200, b"<html>ok</html>")})
+        now = [kst_ts(day=27, hour=7, minute=5)]
+        adapter = FakeAdapter()
+        calls = []
+
+        def record(chat_id, text):
+            calls.append((chat_id, text))
+            return True
+
+        transport = fakes.FakeTransport(world.handler)
+        module = JuniorNewsModule({"JUNIOR_NEWS_CHAT_ID": "-100777"}, transport=transport,
+                                  now_fn=lambda: now[0], log=lambda m: None,
+                                  resolver=fakes.public_resolver, pr_adapter=adapter, sender=record)
+        cfg = {"enabled": True, "feeds": FEEDS, "allow_hosts": ALLOW, "dry_run": False,
+               "dispatch_enabled": True}
+
+        live_lock = Path(__file__).resolve().parent / "worker.lock"
+        live_before = (live_lock.exists(),
+                       live_lock.read_text(encoding="utf-8") if live_lock.exists() else None)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_lock = Path(tmp) / "worker.lock"
+            tmp_lock.write_text("424242", encoding="utf-8")
+            state = {"version": 1, "recent_issues": sunday_recent_issues()}
+            alerts, state = module.check(cfg, state)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(len(adapter.calls), 1)
+            payload = adapter.calls[0]
+            issue_file = payload["files"][f"issues/{SUNDAY}.json"]
+            issue_json = json.loads(issue_file)
+            self.assertEqual(issue_json["edition"], SUNDAY_REVIEW_EDITION)
+            self.assertIs(issue_json["sunday_review"], True)
+            questions = issue_json["quiz"]["questions"]
+            self.assertTrue(3 <= len(questions) <= 5)
+            self.assertEqual([q["id"] for q in questions], [f"q{i + 1}" for i in range(len(questions))])
+            self.assertNotIn("answer_key", issue_file)
+            self.assertNotIn("explanation", issue_file)
+            self.assertEqual(sorted(payload["answer_key"]["answers"]), [q["id"] for q in questions])
+            self.assertEqual(state["last_issue"]["edition"], SUNDAY_REVIEW_EDITION)
+            self.assertIs(state["last_issue"]["sunday_review"], True)
+            # state.recent_issues 에는 공개 요약만 남는다(정답·해설 없음)
+            recent_dump = json.dumps(state["recent_issues"], ensure_ascii=False)
+            self.assertEqual(state["recent_issues"][-1]["date"], SUNDAY)
+            for leaked in ("answer_key", "answer_index", "explanation"):
+                self.assertNotIn(leaked, recent_dump)
+            # 07:30 가족방 발송 — 일요일 특별판 헤더 + 링크, 정답지 없음
+            now[0] = kst_ts(day=27, hour=7, minute=30)
+            alerts, state = module.check(cfg, state)
+            self.assertEqual(alerts, [])
+            self.assertEqual(len(calls), 1)
+            chat_id, text = calls[0]
+            self.assertEqual(chat_id, "-100777")
+            self.assertEqual(text.splitlines()[0], SUNDAY_HEADER)
+            self.assertIn(SUNDAY_PUBLIC_URL, text)
+            self.assertIn("발행 완료", text)
+            self.assertNotIn("answer_key", text)
+            self.assertEqual(state["last_dispatched_date"], SUNDAY)
+            self.assertEqual(tmp_lock.read_text(encoding="utf-8"), "424242")
+        # 라이브 worker.lock 은 존재·내용 그대로, 테스트가 새로 만들지 않는다
+        live_after = (live_lock.exists(),
+                      live_lock.read_text(encoding="utf-8") if live_lock.exists() else None)
+        self.assertEqual(live_before, live_after)
 
 
 if __name__ == "__main__":
