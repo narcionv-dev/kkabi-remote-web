@@ -373,7 +373,7 @@ class MiniCoderTestBase(unittest.TestCase):
         out = coder.handle_command("demo 수정")
         self.assertIn("계획 거부", out)
         self.assertIn("허용되지 않은 필드", out)
-        self.assertFalse(any("rm" in " ".join(c["argv"]) for c in self.runner.calls))
+        self.assertFalse(any(tok == "rm" or tok.endswith("/rm") for c in self.runner.calls for tok in c["argv"]))
         self.assertEqual(self.github.calls, [])
         self.assertEqual((self.work / "app.py").read_text(encoding="utf-8"), "print('hello')\n")
 
