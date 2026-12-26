@@ -199,6 +199,21 @@
       "max_response_bytes": 8388608,
       "baseline_alerts": false
     },
+    "giveaway_watch": {
+      "enabled": false,
+      "interval_seconds": 10800,
+      "request_timeout_seconds": 15,
+      "max_redirects": 3,
+      "max_response_bytes": 2000000,
+      "max_alerts_per_poll": 10,
+      "allow_hosts": ["today-radar.github.io", "recon987.github.io", "utilpick.com", "silsuryung.com"],
+      "sources": {
+        "today_radar": { "url": "https://today-radar.github.io/" },
+        "daily_ssalmeok": { "url": "https://recon987.github.io/daily-ssalmeok/data/events.json" },
+        "utilpick": { "url": "https://utilpick.com/api/events" },
+        "silsuryung": { "url": "https://silsuryung.com/events" }
+      }
+    },
     "kakao_place": {
       "enabled": false,
       "timeout_seconds": 8,
