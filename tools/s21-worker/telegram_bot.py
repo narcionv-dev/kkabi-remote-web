@@ -4,8 +4,8 @@
 `TELEGRAM_CHAT_ID` 로 설정된 단 하나의 채팅에서 온 명령만 처리한다.
 허용 명령: /status, /digest, /ddalkak, /check <url>, /pause, /resume, /ask <질문>, /handoff <메시지>,
 /toggle <module> on|off, /setkey <provider> <api_key> [model] | off,
-/task <repo_alias> <지시문> | status (미니 코더 — 기본 비활성)
-- 다른 chat_id 에서 온 업데이트는 조용히 무시한다 (핸들러 호출 없음).
+/task <repo_alias> <지시문> | status (미니 코더 — 기본 비활성), /menu (또는 /m — 인라인 버튼 메뉴)
+- 다른 chat_id 에서 온 업데이트는 조용히 무시한다 (핸들러 호출 없음 — callback_query 포함).
 - 봇 토큰이 포함된 URL 은 로그에 남기지 않는다 (예외는 타입만).
 - getUpdates offset 을 상태에 저장해 같은 업데이트를 다시 처리하지 않는다.
 - getUpdates long-polling timeout 은 0~50초로 제한한다 (`poll_timeout_seconds`).
@@ -23,8 +23,39 @@ TELEGRAM_MAX_CHARS = 4096
 MAX_POLL_TIMEOUT_SECONDS = 50
 
 ALLOWED_BOT_COMMANDS = ("status", "digest", "ddalkak", "check", "pause", "resume",
-                        "ask", "handoff", "toggle", "setkey", "task")
+                        "ask", "handoff", "toggle", "setkey", "task", "menu", "m")
 ARG_BOT_COMMANDS = ("check", "pause", "ask", "handoff", "toggle", "setkey", "task")
+MENU_COMMANDS = ("menu", "m")
+# 버튼 메뉴로 토글할 수 있는 모듈 화이트리스트 (보안 설정·.env 등은 대상 아님).
+MENU_TOGGLE_MODULES = ("web_qa", "ddalkak_watcher", "junior_news",
+                       "gitbap_digest", "rate_watch", "mark_watch")
+# callback_query 의 cmd:<name> 으로 실행을 허용하는 명령 화이트리스트.
+ALLOWED_CALLBACK_COMMANDS = ("status", "pause", "resume", "ddalkak",
+                             "task_status", "setkey_status")
+MENU_ROWS = (
+    (("📊 상태", "cmd:status"), ("⏸️ 정지", "cmd:pause"), ("▶️ 재개", "cmd:resume")),
+    (("🎲 딸깍", "cmd:ddalkak"), ("🤖 코더상태", "cmd:task_status"), ("🔑 키상태", "cmd:setkey_status")),
+    (("🌐 web_qa", "toggle:web_qa"), ("🎲 ddalkak", "toggle:ddalkak_watcher"),
+     ("📰 신문", "toggle:junior_news")),
+    (("🍚 깃밥", "toggle:gitbap_digest"), ("💱 환율", "toggle:rate_watch"),
+     ("🔎 마크", "toggle:mark_watch")),
+)
+MENU_TEXT = "🎛️ 메뉴 — 버튼을 눌러 바로 실행하세요.\n(🟢 켜짐 · ⚪ 꺼짐/미설치)"
+
+
+def build_menu_keyboard(module_states: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """인라인 버튼 메뉴(reply_markup). toggle:* 버튼 라벨 앞에 🟢/⚪ 상태를 붙인다."""
+    states = module_states if isinstance(module_states, dict) else {}
+    rows: List[List[Dict[str, str]]] = []
+    for row in MENU_ROWS:
+        buttons: List[Dict[str, str]] = []
+        for label, data in row:
+            if data.startswith("toggle:"):
+                mark = "🟢" if states.get(data.split(":", 1)[1]) is True else "⚪"
+                label = f"{mark} {label}"
+            buttons.append({"text": label, "callback_data": data})
+        rows.append(buttons)
+    return {"inline_keyboard": rows}
 
 
 def clamp_poll_timeout(value: Any, *, default: float = 0.0) -> int:
@@ -76,7 +107,8 @@ class TelegramCommandBot:
     def __init__(self, bot_token: str, chat_id: str, *,
                  api_base: str = "https://api.telegram.org",
                  timeout: float = 25, transport: Any = None,
-                 log: Optional[Callable[[str], None]] = None) -> None:
+                 log: Optional[Callable[[str], None]] = None,
+                 menu_provider: Optional[Callable[[], Tuple[str, Dict[str, Any]]]] = None) -> None:
         self._bot_token = str(bot_token or "").strip()
         self._chat_id = str(chat_id or "").strip()
         self.api_base = str(api_base or "https://api.telegram.org").rstrip("/")
@@ -84,6 +116,7 @@ class TelegramCommandBot:
         self.transport = transport or UrllibTransport()
         self.log = log or (lambda msg: None)
         self.redactor = SecretRedactor([self._bot_token, self._chat_id])
+        self.menu_provider = menu_provider
         self.unauthorized_ignored = 0
 
     @property
@@ -118,12 +151,40 @@ class TelegramCommandBot:
             return None
         return data
 
-    def send_message(self, text: str) -> bool:
-        data = self._post("sendMessage", {
+    def send_message(self, text: str, *, reply_markup: Optional[Dict[str, Any]] = None) -> bool:
+        payload: Dict[str, Any] = {
             "chat_id": self._chat_id,
             "text": truncate_text(text),
             "disable_web_page_preview": True,
-        })
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        data = self._post("sendMessage", payload)
+        return data is not None
+
+    def menu_payload(self) -> Tuple[str, Dict[str, Any]]:
+        """메뉴 본문과 현재 모듈 ON/OFF 상태를 반영한 인라인 키보드."""
+        if callable(self.menu_provider):
+            try:
+                text, markup = self.menu_provider()
+                if isinstance(text, str) and isinstance(markup, dict):
+                    return text, markup
+            except Exception as exc:
+                self.log(f"[WARN] telegram menu build failed: {type(exc).__name__}")
+        return MENU_TEXT, build_menu_keyboard({})
+
+    def send_menu(self) -> bool:
+        text, markup = self.menu_payload()
+        return self.send_message(text, reply_markup=markup)
+
+    def answer_callback_query(self, callback_query_id: Any, text: str = "") -> bool:
+        """로딩 스피너 즉시 해제 — 실패해도 예외를 밖으로 내지 않는다."""
+        if not isinstance(callback_query_id, str) or not callback_query_id:
+            return False
+        payload: Dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = truncate_text(str(text), 200)
+        data = self._post("answerCallbackQuery", payload, timeout=min(self.timeout, 10))
         return data is not None
 
     def delete_message(self, message_id: Any) -> bool:
@@ -156,15 +217,32 @@ class TelegramCommandBot:
         if not isinstance(chat, dict):
             return None
         chat_id = str(chat.get("id") or "").strip()
-        if chat_id != self._chat_id:
+        if not self._chat_id or chat_id != self._chat_id:
             return None
         return message
+
+    def _authorized_callback(self, update: Any) -> Optional[Dict[str, Any]]:
+        """callback_query 도 message.chat.id 가 허용된 TELEGRAM_CHAT_ID 일 때만 통과."""
+        if not isinstance(update, dict):
+            return None
+        callback = update.get("callback_query")
+        if not isinstance(callback, dict):
+            return None
+        message = callback.get("message")
+        chat = message.get("chat") if isinstance(message, dict) else None
+        if not isinstance(chat, dict):
+            return None
+        chat_id = str(chat.get("id") or "").strip()
+        if not self._chat_id or chat_id != self._chat_id:
+            return None
+        return callback
 
     def _help_text(self) -> str:
         return (
             "허용 명령: /status · /digest · /ddalkak · /check <url> · /pause · /resume · "
             "/ask <질문> · /handoff <메시지> · /toggle <module> on|off · "
-            "/setkey <provider> <api_key> [model] | status | off · /task <repo_alias> <지시문> | status"
+            "/setkey <provider> <api_key> [model] | status | off · /task <repo_alias> <지시문> | status · "
+            "/menu (버튼 메뉴)"
         )
 
     def dispatch(self, message: Dict[str, Any], dispatchers: Dict[str, Callable[..., str]]) -> Tuple[bool, str]:
@@ -175,6 +253,8 @@ class TelegramCommandBot:
             return False, ""
         if command not in ALLOWED_BOT_COMMANDS:
             return True, self._help_text()
+        if command in MENU_COMMANDS:
+            return True, MENU_TEXT
         handler = dispatchers.get(command)
         if handler is None:
             return True, "해당 명령을 처리할 수 없어요."
@@ -198,7 +278,8 @@ class TelegramCommandBot:
         offset = state.get("telegram_update_offset")
         poll_timeout = clamp_poll_timeout(timeout)
         payload: Dict[str, Any] = {
-            "timeout": poll_timeout, "limit": int(limit), "allowed_updates": ["message"],
+            "timeout": poll_timeout, "limit": int(limit),
+            "allowed_updates": ["message", "callback_query"],
         }
         if isinstance(offset, int):
             payload["offset"] = offset
@@ -217,15 +298,62 @@ class TelegramCommandBot:
             if isinstance(update_id, int):
                 state["telegram_update_offset"] = update_id + 1
             message = self._authorized(update)
-            if message is None:
-                self.unauthorized_ignored += 1
-                self.log("[WARN] unauthorized telegram update ignored")
+            if message is not None:
+                if parse_bot_command(message.get("text"))[0] in MENU_COMMANDS:
+                    self.send_menu()
+                    handled += 1
+                    continue
+                did_handle, reply = self.dispatch(message, dispatchers)
+                if did_handle and reply:
+                    self.send_message(reply)
+                    handled += 1
                 continue
-            did_handle, reply = self.dispatch(message, dispatchers)
-            if did_handle and reply:
-                self.send_message(reply)
-                handled += 1
+            callback = self._authorized_callback(update)
+            if callback is not None:
+                handled += self._handle_callback(callback, dispatchers)
+                continue
+            self.unauthorized_ignored += 1
+            self.log("[WARN] unauthorized telegram update ignored")
         return handled
+
+    def _handle_callback(self, callback: Dict[str, Any],
+                         dispatchers: Dict[str, Callable[..., str]]) -> int:
+        """권한이 확인된 callback_query 하나를 처리 — answerCallbackQuery 필수 + 결과 답장."""
+        raw_data = callback.get("data")
+        data = raw_data if isinstance(raw_data, str) else ""
+        reply = ""
+        if data.startswith("cmd:"):
+            name = data[4:]
+            handler = dispatchers.get(name) if name in ALLOWED_CALLBACK_COMMANDS else None
+            if name not in ALLOWED_CALLBACK_COMMANDS:
+                reply = "⛔ 허용되지 않은 메뉴 동작이에요."
+            elif handler is None:
+                reply = "해당 명령을 처리할 수 없어요."
+            else:
+                try:
+                    reply = str(handler() or "")
+                except Exception as exc:
+                    reply = f"명령 처리 실패: {type(exc).__name__}"
+        elif data.startswith("toggle:"):
+            module = data.split(":", 1)[1]
+            handler = dispatchers.get("toggle") if module in MENU_TOGGLE_MODULES else None
+            if module not in MENU_TOGGLE_MODULES:
+                reply = "⛔ 허용되지 않은 모듈이에요."
+            elif handler is None:
+                reply = "토글을 처리할 수 없어요."
+            else:
+                try:
+                    reply = str(handler(f"{module} toggle") or "")
+                except Exception as exc:
+                    reply = f"명령 처리 실패: {type(exc).__name__}"
+        else:
+            reply = "알 수 없는 메뉴 동작이에요."
+        reply = self.redactor.redact(reply)
+        ack = reply.splitlines()[0] if reply else "완료"
+        self.answer_callback_query(callback.get("id"), ack)
+        if reply:
+            self.send_message(reply)
+        return 1
 
     def notify_text(self, text: str, state: Optional[Dict[str, Any]] = None) -> bool:
         return self.send_message(text)
