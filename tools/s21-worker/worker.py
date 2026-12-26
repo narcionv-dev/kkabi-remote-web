@@ -241,6 +241,7 @@ class Worker:
             str(env.get("TELEGRAM_BOT_TOKEN") or ""),
             str(env.get("TELEGRAM_CHAT_ID") or ""),
             transport=self.transport, log=self.log,
+            menu_provider=self._menu_payload,
         )
         self.command_runner = command_runner.CommandRunner(
             self._build_command_handlers(), allowed_modules=tuple(self.modules.keys()),
@@ -877,6 +878,23 @@ class Worker:
 
     # ---------------------------------------------------------------- 텔레그램 봇
 
+    def _menu_states(self) -> Dict[str, Optional[bool]]:
+        """버튼 메뉴 라벨용 모듈 ON/OFF 상태 (미설치 모듈은 None → ⚪)."""
+        states: Dict[str, Optional[bool]] = {}
+        for name in telegram_bot.MENU_TOGGLE_MODULES:
+            module = self.modules.get(name)
+            if module is None:
+                states[name] = None
+                continue
+            try:
+                states[name] = bool(module.enabled(self.module_cfg(name), self.env))
+            except Exception:
+                states[name] = False
+        return states
+
+    def _menu_payload(self) -> Tuple[str, Dict[str, Any]]:
+        return telegram_bot.MENU_TEXT, telegram_bot.build_menu_keyboard(self._menu_states())
+
     def _bot_dispatchers(self) -> Dict[str, Callable[..., str]]:
         def status() -> str:
             return self.status_text()
@@ -896,7 +914,7 @@ class Worker:
             _ok, text = self._check_url_core(url)
             return text
 
-        def pause(arg: str) -> str:
+        def pause(arg: str = "") -> str:
             minutes: Optional[int] = None
             if arg and arg.strip():
                 try:
@@ -928,10 +946,22 @@ class Worker:
 
         def toggle(arg: str) -> str:
             parts = (arg or "").split()
-            if len(parts) != 2 or parts[1].lower() not in ("on", "off"):
+            if len(parts) != 2 or parts[1].lower() not in ("on", "off", "toggle"):
                 return "사용법: /toggle <module> on|off"
-            _ok, message = self.toggle_module(parts[0], parts[1].lower() == "on")
+            name, action = parts[0], parts[1].lower()
+            if name in telegram_bot.MENU_TOGGLE_MODULES and name not in self.modules:
+                return f"⚪ {name}: 아직 설치/설정 안 됨 — 해당 모듈이 준비된 뒤 사용할 수 있어요."
+            if action == "toggle":
+                action = "off" if self._menu_states().get(name) is True else "on"
+            _ok, message = self.toggle_module(name, action == "on")
             return message
+
+        def task_status() -> str:
+            return self.handle_task("status")
+
+        def setkey_status() -> str:
+            _ok, reply, _detail = self.apply_setkey("status")
+            return reply
 
         def setkey_cmd(arg: str, message: Dict[str, Any]) -> str:
             return self.handle_setkey_message(arg, message)
@@ -942,7 +972,8 @@ class Worker:
         return {"status": status, "digest": digest, "ddalkak": ddalkak,
                 "check": check, "pause": pause, "resume": resume,
                 "ask": ask, "handoff": handoff, "toggle": toggle,
-                "setkey": setkey_cmd, "task": task}
+                "setkey": setkey_cmd, "task": task,
+                "task_status": task_status, "setkey_status": setkey_status}
 
     def telegram_enabled(self) -> bool:
         cfg = self.config.get("telegram_commands")
