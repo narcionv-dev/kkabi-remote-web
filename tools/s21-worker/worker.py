@@ -49,6 +49,7 @@ from modules.gitbap_digest import GitbapDigestModule
 from modules.github_watcher import GitHubWatcherModule
 from modules.mini_coder import MiniCoder
 from modules.notion_watcher import NotionWatcherModule
+from modules.rate_watch import RateWatchModule
 from modules.site_health import SiteHealthModule, check_single_url
 from modules.junior_news import JuniorNewsModule
 from modules.web_qa import WebQaModule
@@ -334,6 +335,7 @@ class Worker:
             "site_health": SiteHealthModule(self.env, **common),
             "junior_news": JuniorNewsModule(self.env, **common),
             "web_qa": WebQaModule(self.env, **common),
+            "rate_watch": RateWatchModule(self.env, **common),
         }
 
     def _build_llm_client(self) -> Optional[llm_client.LLMClient]:

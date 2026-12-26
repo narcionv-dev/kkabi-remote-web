@@ -154,6 +154,19 @@
       "request_timeout_seconds": 15,
       "max_redirects": 3,
       "max_response_bytes": 2000000
+    },
+    "rate_watch": {
+      "enabled": false,
+      "interval_seconds": 3600,
+      "url": "https://open.er-api.com/v6/latest/KRW",
+      "allow_hosts": ["open.er-api.com"],
+      "thresholds": {
+        "USD": {"below": 1350, "above": 1500},
+        "JPY100": {"below": 900, "above": 1000}
+      },
+      "request_timeout_seconds": 15,
+      "max_redirects": 3,
+      "max_response_bytes": 200000
     }
   },
   "security": {
