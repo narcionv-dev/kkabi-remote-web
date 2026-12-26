@@ -13,5 +13,7 @@ auto_update_state.json.corrupt
 .*.upd.*
 .*.restore.*
 *.log
+worker.log.*
+worker.lock
 __pycache__/
 *.pyc
