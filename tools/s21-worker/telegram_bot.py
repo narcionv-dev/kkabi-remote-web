@@ -4,6 +4,7 @@
 `TELEGRAM_CHAT_ID` 로 설정된 단 하나의 채팅에서 온 명령만 처리한다.
 허용 명령: /status, /digest, /ddalkak, /check <url>, /pause, /resume, /ask <질문>, /handoff <메시지>,
 /toggle <module> on|off, /setkey <provider> <api_key> [model] | off,
+/place <검색어> (카카오맵 장소 검색 — KAKAO_REST_API_KEY 필요, modules/kakao_place.py),
 /task <repo_alias> <지시문> | status (미니 코더 — 기본 비활성), /menu (또는 /m — 인라인 버튼 메뉴),
 /update [check|apply] (git ff-only 자체 업데이트 — 기본 비활성, modules/self_update.py)
 - 다른 chat_id 에서 온 업데이트는 조용히 무시한다 (핸들러 호출 없음 — callback_query 포함).
@@ -24,8 +25,8 @@ TELEGRAM_MAX_CHARS = 4096
 MAX_POLL_TIMEOUT_SECONDS = 50
 
 ALLOWED_BOT_COMMANDS = ("status", "digest", "ddalkak", "check", "pause", "resume",
-                        "ask", "handoff", "toggle", "setkey", "task", "update", "menu", "m")
-ARG_BOT_COMMANDS = ("check", "pause", "ask", "handoff", "toggle", "setkey", "task", "update")
+                        "ask", "handoff", "toggle", "setkey", "place", "task", "update", "menu", "m")
+ARG_BOT_COMMANDS = ("check", "pause", "ask", "handoff", "toggle", "setkey", "place", "task", "update")
 MENU_COMMANDS = ("menu", "m")
 # 버튼 메뉴로 토글할 수 있는 모듈 화이트리스트 (보안 설정·.env 등은 대상 아님).
 MENU_TOGGLE_MODULES = ("web_qa", "ddalkak_watcher", "junior_news",
@@ -242,7 +243,8 @@ class TelegramCommandBot:
         return (
             "허용 명령: /status · /digest · /ddalkak · /check <url> · /pause · /resume · "
             "/ask <질문> · /handoff <메시지> · /toggle <module> on|off · "
-            "/setkey <provider> <api_key> [model] | status | off · /task <repo_alias> <지시문> | status · "
+            "/setkey <provider> <api_key> [model] | status | off · /place <검색어> · "
+            "/task <repo_alias> <지시문> | status · "
             "/update [check|apply] · /menu (버튼 메뉴)"
         )
 

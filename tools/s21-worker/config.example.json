@@ -177,6 +177,11 @@
       "max_redirects": 3,
       "max_alerts_per_poll": 10
     },
+    "kakao_place": {
+      "enabled": false,
+      "timeout_seconds": 8,
+      "default_size": 5
+    },
     "worker_health": {
       "enabled": false,
       "interval_seconds": 3600,

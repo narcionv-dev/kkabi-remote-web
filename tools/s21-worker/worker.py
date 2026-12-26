@@ -3,7 +3,7 @@
 
 - 활성 모듈을 주기(interval_seconds)에 맞춰 실행하고, 알림은 텔레그램으로 보낸다.
 - 공유 제어판 commands.json 의 허용 명령을 처리한다 (command_runner.py).
-- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /task · /update).
+- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /place · /task · /update).
 - 선택적 안전 자동 업데이트 (기본 비활성, auto_update.py).
 - 선택적 텔레그램 자체 업데이트 (/update [check|apply] — 기본 비활성, modules/self_update.py).
   ff-only pull → unittest 통과 시 `os.execv` 로 같은 인자·환경에서 스스로 재시작.
@@ -54,6 +54,7 @@ from modules.formatting import (
 )
 from modules.gitbap_digest import GitbapDigestModule
 from modules.github_watcher import GitHubWatcherModule
+from modules.kakao_place import KakaoPlaceModule
 from modules.mark_watch import MarkWatchModule
 from modules.mini_coder import MiniCoder
 from modules.notion_watcher import NotionWatcherModule
@@ -373,6 +374,7 @@ class Worker:
             "web_qa": WebQaModule(self.env, **common),
             "rate_watch": RateWatchModule(self.env, **common),
             "mark_watch": MarkWatchModule(self.env, **common),
+            "kakao_place": KakaoPlaceModule(self.env, **common),
             "worker_health": WorkerHealthModule(self.env, base_dir=self.base_dir, **common),
         }
 
@@ -470,6 +472,16 @@ class Worker:
             self._reload_after_setkey()
             return True, "✅ LLM 키 비활성화 완료 — /ask 비활성", None
         provider = request.provider
+        if provider in setkey.SERVICE_ENV_KEYS:
+            # 서비스 키(kakao) — LLM 프로바이더/모델은 건드리지 않고 해당 env 키 한 줄만 갱신한다.
+            try:
+                setkey.save_service_key(self.env_path, provider, request.api_key)
+            except setkey.SetKeyError as exc:
+                return False, f"❌ {exc}", None
+            self.env[setkey.SERVICE_ENV_KEYS[provider]] = request.api_key
+            self._reload_after_setkey()
+            label = "Kakao REST API" if provider == setkey.KAKAO_PROVIDER else provider
+            return True, f"✅ {label} 키 설정 완료 — /place 사용 가능", f"키 길이 {len(request.api_key)}자"
         model = setkey.resolve_model(provider, request.model, self.env)
         try:
             setkey.save_llm_config(self.env_path, provider, request.api_key, model)
@@ -1012,13 +1024,24 @@ class Worker:
         def setkey_cmd(arg: str, message: Dict[str, Any]) -> str:
             return self.handle_setkey_message(arg, message)
 
+        def place(arg: str) -> str:
+            # 온디맨드 카카오맵 장소 검색 — 키 미설정이면 /setkey kakao 안내 문자열을 돌려준다.
+            module = self.modules.get("kakao_place")
+            if module is None or not callable(getattr(module, "handle_command", None)):
+                module = KakaoPlaceModule(self.env, transport=self.transport, now_fn=self.now_fn,
+                                          log=self.log, resolver=self.resolver)
+            else:
+                # /setkey kakao 직후 재시작 없이 새 키를 쓰도록 모듈의 env 사본을 최신화한다.
+                module.env = dict(self.env)
+            return module.handle_command(arg, self.module_cfg("kakao_place"))
+
         def task(arg: str) -> str:
             return self.handle_task(arg)
 
         return {"status": status, "digest": digest, "ddalkak": ddalkak,
                 "check": check, "pause": pause, "resume": resume,
                 "ask": ask, "handoff": handoff, "toggle": toggle,
-                "setkey": setkey_cmd, "task": task, "update": self.handle_update,
+                "setkey": setkey_cmd, "place": place, "task": task, "update": self.handle_update,
                 "task_status": task_status, "setkey_status": setkey_status}
 
     # ---------------------------------------------------------------- /update 자체 업데이트

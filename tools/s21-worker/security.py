@@ -72,8 +72,10 @@ class SecretRedactor:
         (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED]"),
         (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED]"),
         # Authorization / Bearer / Cookie / 기본 인증 헤더
-        (re.compile(r"(?i)(authorization\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?\S+"), r"\1***"),
+        (re.compile(r"(?i)(authorization\s*[:=]\s*)(?:(?:bearer|basic|token|kakaoak)\s+)?\S+"), r"\1***"),
         (re.compile(r"(?i)(bearer\s+)\S+"), r"\1***"),
+        # 카카오 REST API 키 헤더 표기: `KakaoAK <REST_API_KEY>`
+        (re.compile(r"(?i)(kakaoak\s+)\S+"), r"\1***"),
         (re.compile(r"(?i)((?:set-)?cookie\s*[:=]\s*)[^\r\n]+"), r"\1[REDACTED]"),
         (re.compile(r"(?i)(x-(?:goog-)?api-key\s*[:=]\s*)\S+"), r"\1[REDACTED]"),
         # 텔레그램 봇 토큰
