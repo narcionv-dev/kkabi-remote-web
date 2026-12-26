@@ -85,24 +85,36 @@
       "max_links": 20,
       "max_image_bytes": 1500000,
       "check_assets": true,
+      "max_response_time_ms": 5000,
+      "check_html": true,
+      "require_title": false,
+      "forbid_redirect": false,
       "allow_hosts": ["narcion-spec.github.io", "narcionv-dev.github.io"],
       "targets": [
         {
           "name": "sv-single-vision",
           "url": "https://narcion-spec.github.io/option-pro/single-vision/",
           "forbidden_patterns": ["\\$\\s*\\d"],
+          "required_text": [],
+          "required_selectors": [],
+          "forbidden_script_patterns": [],
+          "require_title": false,
           "max_image_bytes": 1500000,
           "check_assets": true
         },
         {
           "name": "sv-contact",
           "url": "https://narcion-spec.github.io/option-pro/contact/",
-          "forbidden_patterns": ["\\$\\s*\\d"]
+          "forbidden_patterns": ["\\$\\s*\\d"],
+          "required_text": [],
+          "required_selectors": []
         },
         {
           "name": "office-fx",
           "url": "https://narcionv-dev.github.io/kkabi-office/fx/",
-          "forbidden_patterns": ["\\$\\s*\\d"]
+          "forbidden_patterns": ["\\$\\s*\\d"],
+          "required_text": [],
+          "required_selectors": []
         }
       ]
     }
@@ -162,7 +174,17 @@
     "check_interval_seconds": 300,
     "request_timeout_seconds": 15,
     "max_redirects": 3,
-    "max_bytes": 32768
+    "max_bytes": 32768,
+    "signature_url": "",
+    "public_key": "",
+    "require_signature": false
+  },
+  "llm": {
+    "budgets": {
+      "ask": {"max_input_chars": 6000, "max_output_tokens": 300},
+      "coding": {"max_input_chars": 12000, "max_output_tokens": 800}
+    },
+    "cache": {"enabled": true, "ttl_seconds": 900, "max_entries": 200}
   },
   "mini_coder": {
     "enabled": false,
@@ -173,7 +195,16 @@
     "max_tasks_per_day": 5,
     "open_draft_pr": true,
     "branch_prefix": "bot/s21-task-",
-    "timeout_seconds": 120
+    "timeout_seconds": 120,
+    "max_changed_files": 5,
+    "max_changed_lines": 300,
+    "allowed_url_hosts": [
+      "github.com",
+      "raw.githubusercontent.com",
+      "api.github.com",
+      "narcion-spec.github.io",
+      "narcionv-dev.github.io"
+    ]
   },
   "handoff": {
     "enabled": false,

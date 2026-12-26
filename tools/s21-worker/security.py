@@ -68,17 +68,26 @@ class SecretRedactor:
     """토큰·키·Authorization 헤더·봇 URL 값을 문자열에서 지운다."""
 
     _PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
-        (re.compile(r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?\S+"), r"\1***"),
+        # 개인키 블록 (BEGIN RSA/OPENSSH/EC/PRIVATE KEY ... END) — 여러 줄 전체
+        (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED]"),
+        (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED]"),
+        # Authorization / Bearer / Cookie / 기본 인증 헤더
+        (re.compile(r"(?i)(authorization\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?\S+"), r"\1***"),
         (re.compile(r"(?i)(bearer\s+)\S+"), r"\1***"),
+        (re.compile(r"(?i)((?:set-)?cookie\s*[:=]\s*)[^\r\n]+"), r"\1[REDACTED]"),
+        (re.compile(r"(?i)(x-(?:goog-)?api-key\s*[:=]\s*)\S+"), r"\1[REDACTED]"),
+        # 텔레그램 봇 토큰
         (re.compile(r"(?i)(/bot)\d+:[A-Za-z0-9_-]+"), r"\1***"),
         (re.compile(r"(?i)(?<![A-Za-z0-9_])bot\d{4,}:[A-Za-z0-9_-]{10,}"), "bot***"),
+        (re.compile(r"\b\d{8,}:[A-Za-z0-9_-]{30,}\b"), "bot***"),
+        # GitHub / OpenAI / Google / 기타 토큰
         (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{10,}\b"), "ghp_***"),
         (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "github_pat_***"),
         (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "sk-***"),
         (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "AIza***"),
         (re.compile(r"\bsecret_[A-Za-z0-9]{20,}\b"), "secret_***"),
-        (re.compile(r"(?i)([?&](?:key|api_key|token|access_token)=)[^&\s]+"), r"\1***"),
-        (re.compile(r"(?i)((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;\"']+"), r"\1***"),
+        (re.compile(r"(?i)([?&](?:key|api_key|token|access_token|secret|password)=)[^&\s]+"), r"\1***"),
+        (re.compile(r"(?i)((?:api[_-]?key|access[_-]?token|token|secret|password|passwd)\s*[:=]\s*)[^\s,;\"']+"), r"\1***"),
     )
 
     def __init__(self, secrets: Optional[Iterable[Any]] = None) -> None:
@@ -103,6 +112,15 @@ class SecretRedactor:
             out = pattern.sub(replacement, out)
         return out
 
+    def redact_exception(self, exc: BaseException, *, include_traceback: bool = False) -> str:
+        """예외 메시지(또는 traceback 전문)도 비밀값을 가려서 돌려준다."""
+        if include_traceback:
+            import traceback
+            raw = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        else:
+            raw = f"{type(exc).__name__}: {exc}"
+        return self.redact(raw)
+
     __call__ = redact
 
 
@@ -116,6 +134,12 @@ def collect_env_secrets(env: Optional[Dict[str, Any]]) -> List[str]:
         if any(hint in upper for hint in SECRET_ENV_HINTS) and value:
             values.append(str(value))
     return values
+
+
+def redact_exception(exc: BaseException, redactor: Optional[SecretRedactor] = None, *,
+                     include_traceback: bool = False) -> str:
+    """예외 문자열·traceback 을 SecretRedactor 로 가린다(로그·응답용)."""
+    return (redactor or SecretRedactor()).redact_exception(exc, include_traceback=include_traceback)
 
 
 def make_safe_logger(sink: Optional[Callable[[str], Any]] = None,

@@ -32,10 +32,12 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -51,7 +53,7 @@ try:  # 패키지로 import 될 때와 최상위 모듈로 import 될 때 모두
 except ImportError:  # pragma: no cover
     from modules.formatting import make_redactor
 
-VERSION = "1.0.0"
+VERSION = "1.1.1"
 KST = timezone(timedelta(hours=9))
 
 MAX_PR_BODY_BYTES = 1500
@@ -62,6 +64,48 @@ MAX_CONTEXT_FILES = 30
 MAX_FILE_READ_BYTES = 200_000
 PER_FILE_CHARS = 2500
 MAX_INSTRUCTION_CHARS = 2000
+# §4·§5 보안 게이트 기본값
+DEFAULT_MAX_CHANGED_FILES = 5
+DEFAULT_MAX_CHANGED_LINES = 300
+DEFAULT_ALLOWED_URL_HOSTS: Tuple[str, ...] = (
+    "github.com", "raw.githubusercontent.com", "api.github.com",
+    "narcion-spec.github.io", "narcionv-dev.github.io",
+)
+# §4-1 민감정보 패턴 — 이름만 보고하고 실제 값은 절대 출력하지 않는다.
+SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("AWS_ACCESS_KEY", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("GITHUB_TOKEN", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{10,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("OPENAI_KEY", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
+    ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
+    ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("TELEGRAM_BOT_TOKEN", re.compile(r"(?i)\bTELEGRAM_BOT_TOKEN\b\s*[:=]\s*['\"]?\d{5,}:[A-Za-z0-9_-]{10,}")),
+    ("TELEGRAM_BOT_TOKEN", re.compile(r"(?<![A-Za-z0-9_])bot\d{5,}:[A-Za-z0-9_-]{10,}")),
+    ("API_KEY", re.compile(r"(?i)\b(?:api[_-]?key|apikey|GITHUB_TOKEN|TELEGRAM_BOT_TOKEN)\b\s*[:=]\s*['\"]?[A-Za-z0-9._\-+/=]{8,}")),
+    ("SECRET", re.compile(r"(?i)\b(?:secret|client[_-]?secret|PRIVATE_KEY)\b\s*[:=]\s*['\"]?[A-Za-z0-9._\-+/=]{8,}")),
+    ("TOKEN", re.compile(r"(?i)\b(?:token|access[_-]?token|refresh[_-]?token)\b\s*[:=]\s*['\"]?[A-Za-z0-9._\-+/=]{8,}")),
+    ("PASSWORD", re.compile(r"(?i)\b(?:password|passwd|pwd)\b\s*[:=]\s*['\"]?[^\s'\"]{4,}")),
+    ("AUTHORIZATION", re.compile(r"(?i)\bauthorization\b\s*[:=]\s*['\"]?(?:bearer|basic|token)?\s*[A-Za-z0-9._\-+/=]{8,}")),
+    ("BEARER", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]{10,}")),
+)
+# §4-2 위험 코드 패턴 — 신규 추가 라인에서 엄격 차단
+DANGEROUS_CODE_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("eval(", re.compile(r"\beval\s*\(")),
+    ("exec(", re.compile(r"\bexec\s*\(")),
+    ("os.system(", re.compile(r"\bos\.system\s*\(")),
+    ("subprocess", re.compile(r"\bsubprocess\b")),
+    ("shell=True", re.compile(r"\bshell\s*=\s*True")),
+    ("chmod", re.compile(r"\bchmod\b")),
+    ("curl", re.compile(r"\bcurl\b")),
+    ("wget", re.compile(r"\bwget\b")),
+    ("powershell", re.compile(r"(?i)\bpowershell\b")),
+    ("base64 decode", re.compile(r"base64\.(?:b64decode|decodebytes|urlsafe_b64decode)\s*\(|base64\s+(?:-d|--decode)\b")),
+    ("dynamic import", re.compile(r"\b__import__\s*\(|\bimportlib\b|\bimport_module\s*\(")),
+)
+URL_PATTERN = re.compile(r"https?://[^\s'\"<>)\]}`]+")
+
+SECURITY_BLOCK_TITLE = "SECURITY BLOCK"
+SECURITY_BLOCK_FOOTER = "PR creation cancelled."
 
 PROTECTED_BRANCHES = frozenset({"main", "master"})
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -81,6 +125,11 @@ DEFAULT_MINI_CODER_CONFIG: Dict[str, Any] = {
     "open_draft_pr": True,
     "branch_prefix": "bot/s21-task-",
     "timeout_seconds": 120,
+    # §4-4 변경량 이상 탐지 (설정으로 조정 가능)
+    "max_changed_files": DEFAULT_MAX_CHANGED_FILES,
+    "max_changed_lines": DEFAULT_MAX_CHANGED_LINES,
+    # §4-3 신규 외부 URL 허용 도메인
+    "allowed_url_hosts": list(DEFAULT_ALLOWED_URL_HOSTS),
 }
 
 DEFAULT_MINI_CODER_STATE: Dict[str, Any] = {
@@ -100,7 +149,11 @@ SYSTEM_PROMPT = (
 )
 
 # 차단 경로 (하드코딩 — allowed_path_prefixes·다른 설정으로도 풀 수 없다)
-BLOCKED_BASENAME_EXACT = frozenset({".env", "androidmanifest.xml", "security.py", "setkey.py"})
+# self-protection: 미니 코더·워커·텔레그램 봇 자신도 수정하지 못한다(권한 상승·가드 우회 방지).
+BLOCKED_BASENAME_EXACT = frozenset({
+    ".env", "androidmanifest.xml", "security.py", "setkey.py",
+    "mini_coder.py", "worker.py", "telegram_bot.py",
+})
 BLOCKED_BASENAME_SUFFIXES = (".keystore", ".jks", ".pem", ".key")
 BLOCKED_SEGMENTS = frozenset({".git", "secrets"})
 
@@ -109,6 +162,8 @@ SKIP_DIRS = frozenset({
 })
 
 _EXECUTABLES = frozenset({"git", "python3", "python"})
+# §보완: SubprocessRunner 출력 상한 (stdout/stderr 각각 256KB)
+MAX_SUBPROCESS_OUTPUT_BYTES = 256 * 1024
 
 
 class MiniCoderError(Exception):
@@ -239,6 +294,7 @@ def validate_edit_path(path: Any, allowed_prefixes: Sequence[str] = ()) -> str:
 SECTION_KEYS = frozenset({
     "allowed_repos", "allowed_path_prefixes", "branch_prefix",
     "max_files", "max_patch_bytes", "max_tasks_per_day",
+    "max_changed_files", "max_changed_lines", "allowed_url_hosts",
 })
 
 
@@ -286,6 +342,23 @@ def build_settings(config: Any) -> Dict[str, Any]:
     settings["max_patch_bytes"] = _clamp_int(section.get("max_patch_bytes"), 16384, 1, 131072)
     settings["max_tasks_per_day"] = _clamp_int(section.get("max_tasks_per_day"), 5, 0, 100)
     settings["timeout_seconds"] = _clamp_int(section.get("timeout_seconds"), 120, 5, 600)
+    settings["max_changed_files"] = _clamp_int(section.get("max_changed_files"),
+                                                DEFAULT_MAX_CHANGED_FILES, 1, 50)
+    settings["max_changed_lines"] = _clamp_int(section.get("max_changed_lines"),
+                                                DEFAULT_MAX_CHANGED_LINES, 1, 20000)
+    hosts: List[str] = []
+    raw_hosts = section.get("allowed_url_hosts")
+    if isinstance(raw_hosts, list):
+        for item in raw_hosts:
+            if not isinstance(item, str):
+                continue
+            host = item.strip().lower().rstrip(".")
+            if host.startswith("*."):
+                host = host[2:]
+            if host and re.match(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$", host):
+                if host not in hosts:
+                    hosts.append(host)
+    settings["allowed_url_hosts"] = hosts if isinstance(raw_hosts, list) else list(DEFAULT_ALLOWED_URL_HOSTS)
 
     prefix = section.get("branch_prefix")
     if (not isinstance(prefix, str) or not BRANCH_PATTERN.match(prefix.strip())
@@ -340,9 +413,19 @@ class Runner:
 
 
 class SubprocessRunner(Runner):
-    """기본 실행기 — `git`/`python3`/`python` 만, `shell=False` 로만 실행."""
+    """기본 실행기 — `git`/`python3`/`python` 만, `shell=False` 로만 실행.
+
+    출력은 파일로 받아 각각 `MAX_SUBPROCESS_OUTPUT_BYTES`(256KB)까지만 읽어
+    메모리 폭주(로그 폭탄)를 막는다.
+    """
 
     ALLOWED_EXECUTABLES = _EXECUTABLES
+    MAX_OUTPUT_BYTES = MAX_SUBPROCESS_OUTPUT_BYTES
+
+    def _read_capped(self, handle: Any) -> str:
+        handle.seek(0)
+        data = handle.read(self.MAX_OUTPUT_BYTES)
+        return data.decode("utf-8", errors="replace")
 
     def run(self, argv: Sequence[str], cwd: Any, timeout: float) -> CommandResult:
         if not isinstance(argv, (list, tuple)) or not argv:
@@ -352,15 +435,27 @@ class SubprocessRunner(Runner):
         if exe not in self.ALLOWED_EXECUTABLES:
             return CommandResult(-1, "", f"executable not allowed: {exe}")
         try:
-            proc = subprocess.run(
-                args, cwd=str(cwd) if cwd is not None else None, shell=False,
-                capture_output=True, text=True, timeout=float(timeout),
-            )
+            with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+                proc = subprocess.Popen(
+                    args, cwd=str(cwd) if cwd is not None else None, shell=False,
+                    stdin=subprocess.DEVNULL, stdout=out_file, stderr=err_file,
+                )
+                try:
+                    proc.wait(timeout=float(timeout))
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    return CommandResult(-1, "", "timeout", timed_out=True)
+                stdout = self._read_capped(out_file)
+                stderr = self._read_capped(err_file)
+                return CommandResult(int(proc.returncode), stdout, stderr)
         except subprocess.TimeoutExpired:
             return CommandResult(-1, "", "timeout", timed_out=True)
         except OSError as exc:
             return CommandResult(-1, "", type(exc).__name__)
-        return CommandResult(int(proc.returncode), proc.stdout or "", proc.stderr or "")
 
 
 def build_profile_command(profile: str, edited_paths: Sequence[str]) -> Optional[List[str]]:
@@ -608,6 +703,173 @@ def restore_files(workspace: Workspace, originals: Dict[str, str]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# §4·§5 최종 DIFF 보안 게이트 + Secret Leak 스캔 (값 미출력 · 카테고리만)
+# ---------------------------------------------------------------------------
+
+def scan_text_for_secrets(text: Any) -> List[str]:
+    """문자열에서 민감정보 패턴 이름 목록을 돌려준다 — 실제 값은 절대 반환하지 않는다."""
+    raw = str(text if text is not None else "")
+    hits: List[str] = []
+    for name, pattern in SECRET_PATTERNS:
+        if pattern.search(raw) and name not in hits:
+            hits.append(name)
+    return hits
+
+
+def scan_added_lines_for_dangerous_code(lines: Sequence[str]) -> List[str]:
+    """새로 추가된 라인에서 위험 코드 패턴 이름 목록을 돌려준다."""
+    names: List[str] = []
+    for line in lines:
+        for name, pattern in DANGEROUS_CODE_PATTERNS:
+            if name not in names and pattern.search(line):
+                names.append(name)
+    return names
+
+
+def host_is_allowed(host: str, allowed_hosts: Sequence[str]) -> bool:
+    host = str(host or "").strip().lower().rstrip(".")
+    if not host:
+        return True
+    for entry in allowed_hosts or ():
+        allowed = str(entry or "").strip().lower().rstrip(".")
+        if allowed.startswith("*."):
+            allowed = allowed[2:]
+        if allowed and (host == allowed or host.endswith("." + allowed)):
+            return True
+    return False
+
+
+def scan_added_lines_for_urls(lines: Sequence[str],
+                              allowed_hosts: Sequence[str]) -> List[str]:
+    """추가 라인의 새 http(s) URL 중 허용 도메인 밖의 호스트 목록을 돌려준다(값 아님, 호스트만)."""
+    blocked: List[str] = []
+    for line in lines:
+        for match in URL_PATTERN.finditer(line):
+            try:
+                host = (urlparse.urlsplit(match.group(0)).hostname or "").lower()
+            except ValueError:
+                continue
+            if host and not host_is_allowed(host, allowed_hosts) and host not in blocked:
+                blocked.append(host)
+    return blocked
+
+
+def diff_added_lines(diff_text: Any) -> List[str]:
+    """unified diff 문자열에서 추가(`+`) 라인만 뽑는다(헤더 `+++` 제외)."""
+    lines: List[str] = []
+    for line in str(diff_text or "").splitlines():
+        if line.startswith("+++") or line.startswith("---"):
+            continue
+        if line.startswith("+"):
+            lines.append(line[1:])
+    return lines
+
+
+def build_added_lines_map(originals: Dict[str, str],
+                          updated: Dict[str, str]) -> Tuple[Dict[str, List[str]], int, int]:
+    """원본 vs 수정본의 unified diff(difflib) → 파일별 추가 라인 + (added, removed) 개수."""
+    added_map: Dict[str, List[str]] = {}
+    added_total = 0
+    removed_total = 0
+    for path, before in originals.items():
+        after = updated.get(path, before)
+        diff = list(difflib.unified_diff(str(before).splitlines(), str(after).splitlines(),
+                                         fromfile=f"a/{path}", tofile=f"b/{path}",
+                                         lineterm="", n=0))
+        file_added: List[str] = []
+        for line in diff:
+            if line.startswith("+++") or line.startswith("---"):
+                continue
+            if line.startswith("+"):
+                file_added.append(line[1:])
+                added_total += 1
+            elif line.startswith("-"):
+                removed_total += 1
+        added_map[path] = file_added
+    return added_map, added_total, removed_total
+
+
+def run_diff_security_scan(findings: List[Dict[str, Any]], *, originals: Dict[str, str],
+                           updated: Dict[str, str], edited_paths: Sequence[str],
+                           git_diff_text: Any = None,
+                           allowed_hosts: Sequence[str] = DEFAULT_ALLOWED_URL_HOSTS,
+                           max_changed_files: int = DEFAULT_MAX_CHANGED_FILES,
+                           max_changed_lines: int = DEFAULT_MAX_CHANGED_LINES,
+                           stage: str = "final") -> List[Dict[str, Any]]:
+    """최종 DIFF 보안 스캔 — 민감정보 · 위험 코드 · 신규 외부 URL · 변경량 상한.
+
+    findings 를 제자리(in-place)로 보충해서 돌려준다. 항목에는 카테고리와 패턴 이름만 담는다.
+    """
+    added_map, added_total, removed_total = build_added_lines_map(originals, updated)
+    all_added: List[str] = []
+    for path in originals:
+        all_added.extend(added_map.get(path, []))
+    # git diff 출력이 함께 있으면 그것도 추가 라인으로 간주해 스캔한다(중복은 무시).
+    git_added = diff_added_lines(git_diff_text)
+    for line in git_added:
+        if line not in all_added:
+            all_added.append(line)
+    changed_paths = list(dict.fromkeys(list(edited_paths) + list(originals.keys())))
+    changed = len(changed_paths)
+    if changed > max_changed_files:
+        findings.append({"category": "change_size", "stage": stage,
+                         "detail": f"files {changed} > {max_changed_files}"})
+    if (added_total + removed_total) > max_changed_lines:
+        findings.append({"category": "change_size", "stage": stage,
+                         "detail": f"lines {added_total + removed_total} > {max_changed_lines}"})
+    secret_names: List[str] = []
+    for line in all_added:
+        for name in scan_text_for_secrets(line):
+            if name not in secret_names:
+                secret_names.append(name)
+    if secret_names:
+        findings.append({"category": "secret", "stage": stage, "patterns": secret_names})
+    danger_names = scan_added_lines_for_dangerous_code(all_added)
+    if danger_names:
+        findings.append({"category": "dangerous_code", "stage": stage,
+                         "patterns": danger_names})
+    blocked_hosts = scan_added_lines_for_urls(all_added, allowed_hosts)
+    if blocked_hosts:
+        findings.append({"category": "external_url", "stage": stage,
+                         "hosts": blocked_hosts})
+    return findings
+
+
+def scan_outputs_for_secrets(outputs: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """§5 GitHub 작업 전 검사 대상(PR 본문·제목·커밋 메시지·LLM 출력·로그)의 secret 스캔."""
+    findings: List[Dict[str, Any]] = []
+    for label, text in (outputs or {}).items():
+        names = scan_text_for_secrets(text)
+        if names:
+            findings.append({"category": "secret", "stage": "output",
+                             "patterns": names, "target": str(label)})
+    return findings
+
+
+def security_block_message(findings: Sequence[Dict[str, Any]]) -> str:
+    """차단 메시지 — 실제 secret 값 없이 카테고리만. 항상 3줄 형식."""
+    if not findings:
+        return ""
+    first = findings[0]
+    category = first.get("category")
+    if category == "secret":
+        detail = "Potential secret detected."
+    elif category == "external_url":
+        hosts = first.get("hosts") or []
+        detail = "Unknown external URL detected" + (f": {_short(', '.join(hosts), 80)}" if hosts else ".")
+    elif category == "dangerous_code":
+        names = first.get("patterns") or []
+        detail = "Unsafe code change detected" + (f": {_short(', '.join(names), 80)}" if names else ".")
+    elif category == "change_size":
+        detail = f"Change too large: {_short(first.get('detail', ''), 80)}"
+    elif category == "unexpected_file":
+        detail = f"Unexpected file detected: {_short(first.get('detail', ''), 80)}"
+    else:
+        detail = "Potential secret detected."
+    return f"{SECURITY_BLOCK_TITLE}\n{detail}\n{SECURITY_BLOCK_FOOTER}"
+
+
+# ---------------------------------------------------------------------------
 # 브랜치 이름 · PR 본문
 # ---------------------------------------------------------------------------
 
@@ -723,6 +985,31 @@ class MiniCoder:
     def redact(self, value: Any) -> str:
         return self.redactor.redact(str(value if value is not None else ""))
 
+    def sync_context(self, *, env: Optional[Dict[str, Any]] = None,
+                     log: Optional[Callable[[str], None]] = None,
+                     llm_client: Any = None) -> None:
+        """`/setkey`·`handle_task` 뒤 최신 env·log·LLM 클라이언트로 redactor 를 재구성한다."""
+        if env is not None:
+            self.env = dict(env)
+        if log is not None:
+            self.log = log
+        if llm_client is not None:
+            self.llm_client = llm_client
+        self.redactor = make_redactor(self.env)
+        api_key = getattr(getattr(self.llm_client, "config", None), "api_key", None)
+        if api_key:
+            self.redactor.add(api_key)
+        client = self.github_client
+        if isinstance(client, GitHubClient):
+            if env is not None:
+                client.env = dict(self.env)
+                client.token = str(self.env.get("GITHUB_TOKEN") or "").strip()
+            if log is not None:
+                client.log = log
+            client.redactor = make_redactor(self.env)
+            if client.token:
+                client.redactor.add(client.token)
+
     def is_enabled(self) -> bool:
         return bool(self.settings.get("enabled"))
 
@@ -820,6 +1107,32 @@ class MiniCoder:
             return f"기준 브랜치 checkout exit {res.returncode}"
         return None
 
+    def _git_status_lines(self, work_dir: Path, timeout: float) -> List[str]:
+        """`git status --porcelain` 결과 줄 목록 (실패 시 빈 목록)."""
+        try:
+            res = self.runner.run(["git", "-C", str(work_dir), "status", "--porcelain"],
+                                  cwd=str(work_dir), timeout=timeout)
+        except Exception:
+            return []
+        if not res.ok:
+            return []
+        return [line for line in str(res.stdout or "").splitlines() if line.strip()]
+
+    def _cleanup_branch(self, work_dir: Path, branch: str, base_branch: str,
+                        timeout: float) -> None:
+        """커밋·푸시 실패 시 임시 브랜치 정리 — 기준 브랜치로 돌아가고 만든 브랜치를 지운다."""
+        if is_protected_branch(branch) or not branch.startswith(self.settings.get("branch_prefix", "")):
+            return
+        try:
+            self.runner.run(
+                ["git", "-C", str(work_dir), "checkout", "--quiet", base_branch],
+                cwd=str(work_dir), timeout=timeout)
+            self.runner.run(
+                ["git", "-C", str(work_dir), "branch", "-D", branch],
+                cwd=str(work_dir), timeout=timeout)
+        except Exception:
+            pass
+
     def _collect_context(self, workspace: Workspace, prefixes: Sequence[str]) -> str:
         root = workspace.root
         blocks: List[str] = []
@@ -876,10 +1189,11 @@ class MiniCoder:
             f"{settings['max_patch_bytes']} 바이트\n"
             f"- 허용 경로 prefix: {prefix_note}\n"
             "- 금지 경로: .env, .env.*, .git/, .github/workflows/, AndroidManifest.xml, "
-            "signing/, *.keystore, *.jks, *.pem, *.key, security.py, setkey.py, secrets, "
-            "절대 경로, .., 심링크\n"
-            "- 셸 명령·실행 코드 필드는 금지입니다. 정확한 문자열 치환만 허용합니다.\n"
-            "- 비밀값(토큰·키)을 출력하지 마세요.\n\n"
+            "signing/, *.keystore, *.jks, *.pem, *.key, security.py, setkey.py, mini_coder.py, "
+            "worker.py, telegram_bot.py, secrets, 절대 경로, .., 심링크\n"
+            "- 셸 명령·실행 코드(eval/exec/subprocess/shell=True/curl/wget/chmod/base64/동적 import) "
+            "추가 금지. 허용 도메인 밖의 새 외부 URL 추가 금지. 정확한 문자열 치환만 허용합니다.\n"
+            "- 비밀값(토큰·키)을 출력하거나 파일에 넣지 마세요.\n\n"
             "현재 파일:\n"
             f"{context}"
         )
@@ -928,17 +1242,22 @@ class MiniCoder:
         if prep_error:
             return self._fail(alias, "작업 폴더 준비 실패", prep_error)
         workspace = Workspace(work_dir)
+        baseline_status = self._git_status_lines(work_dir, timeout)
 
         # 3) 프롬프트 작성 + 일일 카운트 소비(LLM 호출 직전)
         prompt = self._build_prompt(alias, repo, instruction, settings, workspace)
         self._record_daily_count(today, used + 1)
 
-        # 4) LLM 호출
+        # 4) LLM 호출 (coding budget — complete_with_task 가 있으면 적용, 테스트 목은 legacy 경로)
         try:
-            raw = self.llm_client.complete(prompt, system=SYSTEM_PROMPT)
+            complete_with_task = getattr(self.llm_client, "complete_with_task", None)
+            if callable(complete_with_task):
+                raw = complete_with_task("coding", prompt, system=SYSTEM_PROMPT)
+            else:
+                raw = self.llm_client.complete(prompt, system=SYSTEM_PROMPT)
         except Exception as exc:
-            message = one_line(exc)
-            detail = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+            exc_message = self.redact(str(exc))
+            detail = f"{type(exc).__name__}: {exc_message}" if exc_message else type(exc).__name__
             self.log(f"[mini_coder] llm failed: {alias}: {type(exc).__name__}")
             return self._fail(alias, "LLM 호출 실패", detail)
 
@@ -958,6 +1277,60 @@ class MiniCoder:
         except MiniCoderError as exc:
             return self._fail(alias, "편집 거부", str(exc))
 
+        # 6.5) FINAL SECURITY SCAN — git diff 생성 → 민감정보·위험코드·신규 외부 URL·변경량 검사
+        def _current_contents() -> Dict[str, str]:
+            out: Dict[str, str] = {}
+            for path in edited_paths:
+                try:
+                    out[path] = workspace.read_text(path)
+                except MiniCoderError:
+                    out[path] = originals.get(path, "")
+            return out
+
+        def _scan(stage: str) -> List[Dict[str, Any]]:
+            git_res = self.runner.run(
+                ["git", "-C", str(work_dir), "diff", "--no-color", "--unified=0"],
+                cwd=str(work_dir), timeout=timeout)
+            git_diff = git_res.stdout if git_res.ok else ""
+            findings = run_diff_security_scan(
+                [], originals=originals, updated=_current_contents(),
+                edited_paths=edited_paths, git_diff_text=git_diff,
+                allowed_hosts=settings.get("allowed_url_hosts") or DEFAULT_ALLOWED_URL_HOSTS,
+                max_changed_files=int(settings.get("max_changed_files", DEFAULT_MAX_CHANGED_FILES)),
+                max_changed_lines=int(settings.get("max_changed_lines", DEFAULT_MAX_CHANGED_LINES)),
+                stage=stage)
+            # git status — 편집 대상 외 새 변경·임시 파일(generated/temporary files) 검사
+            unexpected: List[str] = []
+            for line in self._git_status_lines(work_dir, timeout):
+                if line in baseline_status:
+                    continue
+                path = line[3:].strip() if len(line) > 3 else ""
+                if not path or path in edited_paths:
+                    continue
+                unexpected.append(line)
+            if unexpected:
+                names: List[str] = []
+                for line in unexpected:
+                    for name in scan_text_for_secrets(line):
+                        if name not in names:
+                            names.append(name)
+                if names:
+                    findings.append({"category": "secret", "stage": stage, "patterns": names})
+                else:
+                    findings.append({"category": "unexpected_file", "stage": stage,
+                                     "detail": _short(unexpected[0], 80)})
+            return findings
+
+        def _block(findings: List[Dict[str, Any]], stage: str) -> str:
+            restore_files(workspace, originals)
+            kinds = ",".join(sorted({str(f.get("category")) for f in findings}))
+            self.log(f"[mini_coder] security block: {alias}: stage={stage} kinds={kinds}")
+            return security_block_message(findings)
+
+        final_findings = _scan("final")
+        if final_findings:
+            return _block(final_findings, "final")
+
         # 7) 검증 게이트 (하드코딩 프로파일만, shell=False)
         argv = build_profile_command(profile, edited_paths)
         test_note = profile if argv is not None else "py_compile(대상 없음)"
@@ -974,6 +1347,11 @@ class MiniCoder:
                     f"❌ 미니 코더 실패 — {alias}: 검증 테스트 실패",
                     f"{reason} · 커밋/푸시/PR 안 함 (수정 원복)",
                 )
+
+        # 7.5) SECOND SECURITY SCAN — 테스트 실행 뒤 다시 DIFF 검사 (변조·부산물 차단)
+        second_findings = _scan("second")
+        if second_findings:
+            return _block(second_findings, "second")
 
         # 8) 새 브랜치 → 커밋 → 푸시 (main/master 직접 금지)
         try:
@@ -1000,16 +1378,22 @@ class MiniCoder:
             res = self.runner.run(git_argv, cwd=str(work_dir), timeout=timeout)
             if not res.ok:
                 tail = _tail(self.redact(f"{res.stdout or ''}\n{res.stderr or ''}"), 200)
+                restore_files(workspace, originals)
+                self._cleanup_branch(work_dir, branch, base_branch, timeout)
                 return self._fail(alias, stage, f"exit {res.returncode}" + (f" · {tail}" if tail else ""))
 
         # 푸시 직전 하드 가드 재확인
         if is_protected_branch(branch) or not branch.startswith(settings["branch_prefix"]):
+            restore_files(workspace, originals)
+            self._cleanup_branch(work_dir, branch, base_branch, timeout)
             return self._fail(alias, "브랜치 보호", "보호 브랜치(main/master) 푸시 금지")
         res = self.runner.run(
             ["git", "-C", str(work_dir), "push", "origin", branch],
             cwd=str(work_dir), timeout=timeout)
         if not res.ok:
             tail = _tail(self.redact(f"{res.stdout or ''}\n{res.stderr or ''}"), 200)
+            restore_files(workspace, originals)
+            self._cleanup_branch(work_dir, branch, base_branch, timeout)
             return self._fail(alias, "브랜치 푸시 실패", f"exit {res.returncode}" + (f" · {tail}" if tail else ""))
 
         files_note = f"파일 {len(edited_paths)}개 수정 · 테스트 {test_note} 통과"
@@ -1019,12 +1403,21 @@ class MiniCoder:
                 f"브랜치 {branch} 푸시 완료 · {files_note} · Draft PR 생략(open_draft_pr=false)",
             )
 
-        # 9) 항상 Draft PR 만 (본문 ≤ 1,500 B)
+        # 9) 항상 Draft PR 만 (본문 ≤ 1,500 B) — 생성 전 최종 Secret Leak 스캔
         title = self.redact(_short(f"[s21-task] {summary} ({alias})", MAX_TITLE_CHARS))
         body = build_pr_body(
             repo=repo, alias=alias, instruction=instruction, summary=summary,
             edited_paths=edited_paths, profile=profile, branch=branch)
         body = truncate_utf8(self.redact(body), MAX_PR_BODY_BYTES)
+        output_findings = scan_outputs_for_secrets({
+            "pr_body": body, "pr_title": title, "commit_message": commit_msg,
+            "llm_output": self.redact(raw),
+        })
+        if output_findings:
+            restore_files(workspace, originals)
+            self._cleanup_branch(work_dir, branch, base_branch, timeout)
+            self.log(f"[mini_coder] security block: {alias}: stage=output")
+            return security_block_message(output_findings)
         try:
             pr = self.github_client.create_draft_pr(
                 repo=repo, head=branch, base=base_branch, title=title, body=body)

@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -26,13 +27,19 @@ FALLBACK_MODEL = DEFAULT_MODELS["openai"]
 ENV_KEYS = ("LLM_PROVIDER", "LLM_MODEL", "LLM_API_KEY")
 MAX_KEY_LENGTH = 512
 MAX_MODEL_LENGTH = 128
+ENV_PERMISSION_MODE = 0o600
+BACKUP_SUFFIX = ".bak"
+PROVIDER_LABELS = (("Gemini", "gemini"), ("OpenAI", "openai"),
+                   ("OpenAI-compatible", "openai-compatible"))
+INSECURE_ENV_WARNING = "WARNING: .env permissions are not secure"
+DELETE_FAILED_LOG = "setkey: source message deletion failed"
 # API 키·모델 이름은 공백/개행/제어문자/따옴표 없이 이 문자들만 허용한다.
 API_KEY_PATTERN = re.compile(r"^[A-Za-z0-9._+\-=/]+$")
 MODEL_PATTERN = re.compile(r"^[A-Za-z0-9._:/\-]+$")
 
 USAGE_TEXT = (
     "사용법: /setkey <provider> <api_key> [model]\n"
-    "/setkey off — LLM 키 비활성화 (provider: gemini, openai, openai-compatible)"
+    "/setkey off — LLM 키 비활성화 · /setkey status — 설정 상태 (provider: gemini, openai, openai-compatible)"
 )
 
 
@@ -46,6 +53,45 @@ class SetKeyRequest:
     provider: str = ""
     api_key: str = ""
     model: Optional[str] = None
+
+
+def mask_key(api_key: Any) -> str:
+    """API 키를 끝 4자리만 남기고 가린다 — 전체 키·앞자리 절대 비노출.
+
+    길이가 8자 미만이면 끝자리도 노출하지 않고 `****` 만 돌려준다.
+    """
+    text = str(api_key or "").strip()
+    if not text:
+        return ""
+    if len(text) >= 8:
+        return "****" + text[-4:]
+    return "****"
+
+
+def normalize_provider(value: Any) -> str:
+    """LLM_PROVIDER 원문(openai-compatible / google / 대문자 등)을 표시용 3종 중 하나로 정규화."""
+    raw = str(value or "").strip().lower()
+    if raw in ("openai-compatible", "openai_compatible", "compatible"):
+        return "openai-compatible"
+    if raw in ("google", "gemini"):
+        return "gemini"
+    if raw == "openai":
+        return "openai"
+    return ""
+
+
+def setkey_status_text(env: Optional[Dict[str, Any]] = None) -> str:
+    """`/setkey status` 응답 — provider 별 configured 여부와 마스킹된 끝 4자리만 (전체 키 금지)."""
+    source = env if isinstance(env, dict) else {}
+    api_key = str(source.get("LLM_API_KEY") or "").strip()
+    provider = normalize_provider(source.get("LLM_PROVIDER") or "openai") or "openai"
+    lines = ["LLM keys", ""]
+    for label, name in PROVIDER_LABELS:
+        if api_key and provider == name:
+            lines.append(f"{label}: configured {mask_key(api_key)}")
+        else:
+            lines.append(f"{label}: not configured")
+    return "\n".join(lines)
 
 
 def _has_control_chars(value: str) -> bool:
@@ -70,6 +116,8 @@ def parse_setkey_args(arg: Any) -> SetKeyRequest:
         if len(parts) != 1:
             raise SetKeyError("사용법이 올바르지 않습니다.\n" + USAGE_TEXT)
         return SetKeyRequest(action="off")
+    if len(parts) == 1 and first == "status":
+        return SetKeyRequest(action="status")
     if len(parts) == 1:
         if first in ALLOWED_PROVIDERS:
             raise SetKeyError("API 키가 비어 있습니다.")
@@ -161,18 +209,16 @@ def read_env_text(path: Any) -> str:
         raise SetKeyError(f".env 읽기 실패: {type(exc).__name__}") from None
 
 
-def atomic_write_env(path: Any, content: str) -> None:
-    """같은 디렉터리 임시 파일(O_EXCL, 0o600)에 쓰고 os.replace 로 교체한다."""
-    target = Path(path)
-    parent = target.parent if str(target.parent) not in ("", ".") else Path(".")
-    try:
-        parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise SetKeyError(f".env 디렉터리 생성 실패: {type(exc).__name__}") from None
+def _write_private_file(parent: Path, name: str, content: str) -> Path:
+    """같은 디렉터리 임시 파일(O_EXCL·0o600) 작성 → chmod 0o600 → fsync → os.replace.
+
+    예외 시 임시 파일을 지우고 SetKeyError 로 바꾼다(키 내용은 메시지에 담지 않는다).
+    """
+    target = parent / name
     tmp: Optional[Path] = None
     fd = -1
     for _ in range(8):
-        candidate = parent / f".{target.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+        candidate = parent / f".{name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
         try:
             fd = os.open(str(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             tmp = candidate
@@ -190,10 +236,14 @@ def atomic_write_env(path: Any, content: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         try:
-            os.chmod(tmp, 0o600)
+            os.chmod(tmp, ENV_PERMISSION_MODE)
         except OSError:
             pass
         os.replace(tmp, target)
+        try:
+            os.chmod(target, ENV_PERMISSION_MODE)
+        except OSError:
+            pass
     except OSError as exc:
         try:
             if tmp.exists():
@@ -201,6 +251,63 @@ def atomic_write_env(path: Any, content: str) -> None:
         except OSError:
             pass
         raise SetKeyError(f".env 저장 실패: {type(exc).__name__}") from None
+    return target
+
+
+def _backup_env(target: Path) -> None:
+    """교체 전 `.env` 를 `.env.bak`(0o600) 으로 best-effort 백업한다(실패해도 저장은 계속)."""
+    try:
+        if not target.is_file():
+            return
+        previous = target.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return
+    try:
+        _write_private_file(target.parent, target.name + BACKUP_SUFFIX, previous)
+    except SetKeyError:
+        pass
+
+
+def atomic_write_env(path: Any, content: str, *, backup: bool = True) -> None:
+    """같은 디렉터리 임시 파일(O_EXCL, 0o600)에 쓰고 os.replace 로 교체한다.
+
+    1) 백업(0o600) → 2) 임시 파일 작성 → 3) chmod 0o600 → 4) fsync → 5) atomic rename.
+    """
+    target = Path(path)
+    parent = target.parent if str(target.parent) not in ("", ".") else Path(".")
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise SetKeyError(f".env 디렉터리 생성 실패: {type(exc).__name__}") from None
+    if backup:
+        _backup_env(target)
+    _write_private_file(parent, target.name, content)
+
+
+def check_env_permissions(path: Any, *, fix: bool = True) -> Dict[str, Any]:
+    """`.env` 권한 검사 — != 0600 이면 자동으로 0600 으로 고치고 결과를 돌려준다.
+
+    반환: {"exists": bool, "mode": int|None, "secure": bool, "fixed": bool}
+    파일 내용은 읽지 않는다(키 절대 비노출).
+    """
+    target = Path(path)
+    try:
+        st = target.stat()
+    except OSError:
+        return {"exists": False, "mode": None, "secure": True, "fixed": False}
+    if not target.is_file():
+        return {"exists": False, "mode": None, "secure": True, "fixed": False}
+    mode = stat.S_IMODE(st.st_mode)
+    if mode == ENV_PERMISSION_MODE:
+        return {"exists": True, "mode": mode, "secure": True, "fixed": False}
+    fixed = False
+    if fix:
+        try:
+            os.chmod(target, ENV_PERMISSION_MODE)
+            fixed = stat.S_IMODE(target.stat().st_mode) == ENV_PERMISSION_MODE
+        except OSError:
+            fixed = False
+    return {"exists": True, "mode": mode, "secure": fixed, "fixed": fixed}
 
 
 def save_llm_config(env_path: Any, provider: str, api_key: str, model: str) -> None:

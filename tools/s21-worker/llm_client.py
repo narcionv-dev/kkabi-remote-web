@@ -18,11 +18,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib import parse as urlparse
 
 from security import (
@@ -30,12 +32,28 @@ from security import (
     validate_public_url,
 )
 
-VERSION = "2.0.0"
+VERSION = "2.1.1"
 OPENAI_DEFAULT_BASE = "https://api.openai.com/v1"
 GEMINI_DEFAULT_BASE = "https://generativelanguage.googleapis.com"
 DEFAULT_MODELS = {"openai": "gpt-4o-mini", "gemini": "gemini-1.5-flash"}
 HARD_MAX_TOKENS = 2048
 MAX_PROMPT_CHARS = 12000
+
+# §9 LLM Token Saver — 요청 목적별 입력 글자수 / 출력 토큰 예산 (기본값, config.log→llm 로 재정의 가능)
+TASK_BUDGETS: Dict[str, Dict[str, int]] = {
+    "ask": {"max_input_chars": 6000, "max_output_tokens": 300},
+    "coding": {"max_input_chars": 12000, "max_output_tokens": 800},
+}
+MIN_TASK_INPUT_CHARS = 100
+DEFAULT_CACHE_TTL_SECONDS = 900      # 15분 (10~30분)
+DEFAULT_CACHE_MAX_ENTRIES = 200
+MAX_CACHE_TTL_SECONDS = 86400
+MAX_CACHE_ENTRIES = 2000
+# 민감 프롬프트 판정 — 비밀값 패턴/키워드가 있으면 캐시하지 않는다.
+_SENSITIVE_PROMPT_RE = re.compile(
+    r"(?i)(api[_-]?key|access[_-]?token|secret|password|passwd|bearer\s|authorization\s*[:=]|"
+    r"private\s+key|gh[pousr]_|github_pat_|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,})"
+)
 
 
 class LLMError(Exception):
@@ -48,6 +66,81 @@ class LLMDisabled(LLMError):
 
 class LLMConfigError(LLMError):
     """LLM 설정 오류."""
+
+
+def _clamp_int(value: Any, default: int, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, num))
+
+
+def normalize_budgets(raw: Any = None) -> Dict[str, Dict[str, int]]:
+    """요청별 budget 설정을 검증·기본값과 합친다 (기본 ask/coding, 불량 값은 기본값 폴백)."""
+    out: Dict[str, Dict[str, int]] = {key: dict(spec) for key, spec in TASK_BUDGETS.items()}
+    if not isinstance(raw, dict):
+        return out
+    for task in ("ask", "coding"):
+        spec = raw.get(task)
+        if not isinstance(spec, dict):
+            continue
+        out[task] = {
+            "max_input_chars": _clamp_int(spec.get("max_input_chars"), out[task]["max_input_chars"],
+                                          MIN_TASK_INPUT_CHARS, MAX_PROMPT_CHARS),
+            "max_output_tokens": _clamp_int(spec.get("max_output_tokens"), out[task]["max_output_tokens"],
+                                            1, HARD_MAX_TOKENS),
+        }
+    return out
+
+
+def normalize_cache_settings(raw: Any = None) -> Dict[str, Any]:
+    """반복 질문 캐시 설정 — 기본 enabled=True, TTL 900초, 상한 200건."""
+    cfg: Dict[str, Any] = {"enabled": True, "ttl_seconds": DEFAULT_CACHE_TTL_SECONDS,
+                           "max_entries": DEFAULT_CACHE_MAX_ENTRIES}
+    if isinstance(raw, dict):
+        if isinstance(raw.get("enabled"), bool):
+            cfg["enabled"] = raw["enabled"]
+        cfg["ttl_seconds"] = _clamp_int(raw.get("ttl_seconds"), DEFAULT_CACHE_TTL_SECONDS,
+                                        1, MAX_CACHE_TTL_SECONDS)
+        cfg["max_entries"] = _clamp_int(raw.get("max_entries"), DEFAULT_CACHE_MAX_ENTRIES,
+                                        1, MAX_CACHE_ENTRIES)
+    return cfg
+
+
+def compact_prompt(text: Any, *, dedupe_lines: bool = False) -> str:
+    """불필요한 context 정리 — 줄 끝 공백 제거, 2줄 이상 빈 줄 축소, (선택) 연속 중복 줄 제거."""
+    raw = str(text if text is not None else "")
+    out: List[str] = []
+    prev: Optional[str] = None
+    blank_run = 0
+    for line in raw.splitlines():
+        line = line.rstrip()
+        if not line:
+            blank_run += 1
+            if blank_run > 1:
+                continue
+        else:
+            if dedupe_lines and line == prev:
+                continue
+            blank_run = 0
+        out.append(line)
+        prev = line
+    return "\n".join(out).strip()
+
+
+def is_sensitive_prompt(text: Any, redactor: Optional[SecretRedactor] = None) -> bool:
+    """API 키·토큰·비밀번호 같은 민감 내용이 있는 프롬프트인지 (그러면 캐시 금지)."""
+    raw = str(text if text is not None else "")
+    if not raw:
+        return False
+    if _SENSITIVE_PROMPT_RE.search(raw):
+        return True
+    if redactor is not None and redactor.redact(raw) != raw:
+        return True
+    return False
 
 
 @dataclass
@@ -107,19 +200,81 @@ class LLMClient:
     """OpenAI 호환 / Gemini REST 를 호출하는 최소 클라이언트."""
 
     def __init__(self, config: LLMConfig, *, transport: Any = None,
-                 resolver: Any = None, log: Optional[Callable[[str], None]] = None) -> None:
+                 resolver: Any = None, log: Optional[Callable[[str], None]] = None,
+                 budgets: Any = None, cache: Any = None,
+                 clock: Optional[Callable[[], float]] = None) -> None:
         self.config = config
         self.transport = transport or UrllibTransport()
         self.resolver = resolver
         self.log = log or (lambda msg: None)
         self.redactor = SecretRedactor([config.api_key])
+        self.budgets = normalize_budgets(budgets)
+        self.cache_settings = normalize_cache_settings(cache)
+        self._clock = clock or time.time
+        self._cache: Dict[str, Tuple[float, str]] = {}
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.last_usage: Dict[str, Any] = {}
 
     @property
     def enabled(self) -> bool:
         return self.config.enabled
 
+    def budget_for(self, task: Any) -> Dict[str, int]:
+        """요청 목적(ask/coding)의 budget — 미지정·미상이면 가장 작은 ask budget 으로 보수적 적용."""
+        key = str(task or "ask").strip().lower()
+        return dict(self.budgets.get(key) or self.budgets["ask"])
+
+    def complete_with_task(self, task: str, prompt: str, *, system: Optional[str] = None) -> str:
+        """§9 목적별 budget(입력 글자수·출력 토큰) + 반복 질문 TTL 캐시를 적용해 호출한다.
+
+        민감 프롬프트(API 키·토큰 포함)는 캐시하지 않는다. 반환값은 평문 답변.
+        """
+        if not self.enabled:
+            raise LLMDisabled("LLM_API_KEY is blank (LLM bridge disabled)")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise LLMError("prompt is empty")
+        task_key = str(task or "ask").strip().lower() or "ask"
+        budget = self.budget_for(task_key)
+        dedupe_lines = task_key == "ask"
+        prompt_text = compact_prompt(prompt, dedupe_lines=dedupe_lines)
+        max_chars = int(budget["max_input_chars"])
+        if len(prompt_text) > max_chars:
+            prompt_text = prompt_text[:max_chars]
+        self.last_usage = {"task": task_key, "input_chars": len(prompt_text),
+                           "max_output_tokens": int(budget["max_output_tokens"]),
+                           "cached": False}
+        cache_key: Optional[str] = None
+        ttl = int(self.cache_settings["ttl_seconds"])
+        max_entries = int(self.cache_settings["max_entries"])
+        if (self.cache_settings["enabled"] and not is_sensitive_prompt(prompt_text, self.redactor)):
+            cache_key = hashlib.sha256(
+                f"{task_key}\n{system or ''}\n{prompt_text}".encode("utf-8")).hexdigest()
+            now = float(self._clock())
+            hit = self._cache.get(cache_key)
+            if isinstance(hit, tuple) and len(hit) == 2 and now < float(hit[0]):
+                self.cache_hits += 1
+                self.last_usage["cached"] = True
+                return str(hit[1])
+            if cache_key in self._cache:
+                self._cache.pop(cache_key, None)
+        self.cache_misses += 1
+        answer = self.complete(prompt_text, system=system,
+                               max_tokens=int(budget["max_output_tokens"]),
+                               respect_config_limit=False)
+        if cache_key is not None:
+            now = float(self._clock())
+            self._cache[cache_key] = (now + float(ttl), answer)
+            if len(self._cache) > max_entries:
+                for key in sorted(self._cache, key=lambda k: self._cache[k][0])[: len(self._cache) - max_entries]:
+                    self._cache.pop(key, None)
+        return answer
+
+    def clear_cache(self) -> None:
+        self._cache.clear()
+
     def complete(self, prompt: str, *, system: Optional[str] = None,
-                 max_tokens: Optional[int] = None) -> str:
+                 max_tokens: Optional[int] = None, respect_config_limit: bool = True) -> str:
         if not self.enabled:
             raise LLMDisabled("LLM_API_KEY is blank (LLM bridge disabled)")
         if not isinstance(prompt, str) or not prompt.strip():
@@ -130,7 +285,10 @@ class LLMClient:
         if max_tokens is not None:
             if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
                 raise LLMError("max_tokens must be a positive integer")
-            tokens = min(max_tokens, self.config.max_tokens, HARD_MAX_TOKENS)
+            if respect_config_limit:
+                tokens = min(max_tokens, self.config.max_tokens, HARD_MAX_TOKENS)
+            else:
+                tokens = min(max_tokens, HARD_MAX_TOKENS)
 
         host = urlparse.urlsplit(self.config.base_url).hostname or ""
         try:

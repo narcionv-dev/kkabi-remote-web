@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from security import SecretRedactor, UrllibTransport
 
-VERSION = "2.0.0"
+VERSION = "2.1.1"
 TELEGRAM_MAX_CHARS = 4096
 MAX_POLL_TIMEOUT_SECONDS = 50
 
@@ -136,7 +136,11 @@ class TelegramCommandBot:
             return False
         data = self._post("deleteMessage", {"chat_id": self._chat_id, "message_id": mid},
                           timeout=min(self.timeout, 10))
-        return data is not None
+        if data is None:
+            # 메시지 원문은 절대 로그로 남기지 않는다.
+            self.log("setkey: source message deletion failed")
+            return False
+        return True
 
     def is_authorized_chat(self, chat_id: Any) -> bool:
         """허용된 TELEGRAM_CHAT_ID 인지 (핸들러 내부 재검증용)."""
@@ -160,7 +164,7 @@ class TelegramCommandBot:
         return (
             "허용 명령: /status · /digest · /ddalkak · /check <url> · /pause · /resume · "
             "/ask <질문> · /handoff <메시지> · /toggle <module> on|off · "
-            "/setkey <provider> <api_key> [model] | off · /task <repo_alias> <지시문> | status"
+            "/setkey <provider> <api_key> [model] | status | off · /task <repo_alias> <지시문> | status"
         )
 
     def dispatch(self, message: Dict[str, Any], dispatchers: Dict[str, Callable[..., str]]) -> Tuple[bool, str]:
