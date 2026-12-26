@@ -51,7 +51,7 @@ from modules.notion_watcher import NotionWatcherModule
 from modules.site_health import SiteHealthModule, check_single_url
 from modules.web_qa import WebQaModule
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 KST = timezone(timedelta(hours=9))
 
 EXIT_OK = 0
@@ -92,6 +92,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_update": {"enabled": False},
     "handoff": {"enabled": False},
     "remote_config": {"enabled": False},
+    # §9 LLM Token Saver — 목적별 budget(ask/coding) + 반복 질문 TTL 캐시
+    "llm": {
+        "budgets": {
+            "ask": {"max_input_chars": 6000, "max_output_tokens": 300},
+            "coding": {"max_input_chars": 12000, "max_output_tokens": 800},
+        },
+        "cache": {"enabled": True, "ttl_seconds": 900, "max_entries": 200},
+    },
     # 미니 코더 모드 — 기본 비활성(opt-in). 텔레그램 /task 로만 동작.
     "mini_coder": {
         "enabled": False,
@@ -103,6 +111,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "open_draft_pr": True,
         "branch_prefix": "bot/s21-task-",
         "timeout_seconds": 120,
+        "max_changed_files": 5,
+        "max_changed_lines": 300,
+        "allowed_url_hosts": ["github.com", "raw.githubusercontent.com", "api.github.com",
+                              "narcion-spec.github.io", "narcionv-dev.github.io"],
     },
     "alerts": {
         "format_mode": "default",
@@ -137,6 +149,10 @@ def default_worker_state() -> Dict[str, Any]:
         "dedupe": {"keys": {}},
         "unchanged": {},
         "mini_coder": {"daily_count": {"date": None, "count": 0}, "last_task": None},
+        # v2.1.1 /status — 업타임·마지막 사이클·최근 24h 오류 기록
+        "started_at": None,
+        "last_cycle_at": None,
+        "error_log": [],
     }
 
 
@@ -194,6 +210,8 @@ class Worker:
         self.redactor_log = make_safe_logger(log, env)
         self.log = self.redactor_log
         self.redactor = SecretRedactor(collect_env_secrets(self.env))
+        # P0 — 시작 시 .env 권한 검사(!=0600 이면 경고 + 자동 0600 시도, 키 내용은 절대 출력 안 함)
+        self._enforce_env_permissions()
         self.restart_required = False
         self.emitted: List[str] = []
         self.dedupe_skipped = 0
@@ -269,6 +287,39 @@ class Worker:
             self.state["mini_coder"] = mc_state
         if not isinstance(mc_state.get("daily_count"), dict):
             mc_state["daily_count"] = {"date": None, "count": 0}
+        if not isinstance(self.state.get("started_at"), (int, float)):
+            self.state["started_at"] = None
+        if not isinstance(self.state.get("last_cycle_at"), (int, float)):
+            self.state["last_cycle_at"] = None
+        if not isinstance(self.state.get("error_log"), list):
+            self.state["error_log"] = []
+
+    def _enforce_env_permissions(self) -> None:
+        """`.env` 권한이 0600 이 아니면 경고하고 자동 수정한다 — 실패 시 고정 경고문만."""
+        try:
+            result = setkey.check_env_permissions(self.env_path)
+        except Exception:
+            return
+        if not result.get("exists"):
+            return
+        if result.get("mode") == setkey.ENV_PERMISSION_MODE:
+            return
+        if result.get("fixed"):
+            mode = result.get("mode")
+            mode_text = f"{int(mode):04o}" if isinstance(mode, int) else "?"
+            self.log(f"[WARN] .env permissions were {mode_text} — fixed to 0600")
+        else:
+            self.log(setkey.INSECURE_ENV_WARNING)
+
+    def _record_error(self, module: str = "worker") -> None:
+        """최근 오류 타임스탬프 기록 (상태 상한 200건) — /status 의 Errors (Last 24h) 용."""
+        log = self.state.get("error_log")
+        if not isinstance(log, list):
+            log = []
+            self.state["error_log"] = log
+        log.append(self.now())
+        if len(log) > 200:
+            del log[: len(log) - 200]
 
     def _build_modules(self) -> Dict[str, Any]:
         common = dict(transport=self.transport, now_fn=self.now_fn, log=self.log,
@@ -289,8 +340,11 @@ class Worker:
             return None
         if not cfg.enabled:
             return None
-        return llm_client.LLMClient(cfg, transport=self.transport,
-                                    resolver=self.resolver, log=self.log)
+        llm_cfg = self.config.get("llm") if isinstance(self.config.get("llm"), dict) else {}
+        return llm_client.LLMClient(
+            cfg, transport=self.transport, resolver=self.resolver, log=self.log,
+            budgets=llm_cfg.get("budgets"), cache=llm_cfg.get("cache"), clock=self.now_fn,
+        )
 
     # ---------------------------------------------------------------- 선택 AI 브리지
 
@@ -308,7 +362,11 @@ class Worker:
         if not question:
             return False, "질문이 비어 있어요."
         try:
-            answer = self.llm_client.complete(question, system=LLM_SYSTEM_PROMPT)
+            completer = getattr(self.llm_client, "complete_with_task", None)
+            if callable(completer):
+                answer = completer("ask", question, system=LLM_SYSTEM_PROMPT)
+            else:
+                answer = self.llm_client.complete(question, system=LLM_SYSTEM_PROMPT)
         except llm_client.LLMError as exc:
             return False, f"LLM 호출 실패: {exc}"
         return True, answer or "(빈 응답)"
@@ -340,6 +398,10 @@ class Worker:
         if bot is not None:
             bot.log = self.log
         self.llm_client = self._build_llm_client()
+        mc = getattr(self, "mini_coder", None)
+        sync = getattr(mc, "sync_context", None)
+        if callable(sync):
+            sync(env=self.env, log=self.log, llm_client=self.llm_client)
 
     def apply_setkey(self, arg: str) -> Tuple[bool, str, Optional[str]]:
         """텔레그램 /setkey 처리 — (.env 원자적 갱신 + 메모리 즉시 반영).
@@ -353,6 +415,8 @@ class Worker:
             return False, f"❌ {exc}", None
         if request.action == "usage":
             return True, setkey.USAGE_TEXT, None
+        if request.action == "status":
+            return True, setkey.setkey_status_text(self.env), None
         if request.action == "off":
             try:
                 setkey.disable_llm_key(self.env_path)
@@ -387,6 +451,9 @@ class Worker:
         if has_payload:
             # 키가 섞여 있을 수 있는 메시지는 처리 즉시 best-effort 삭제한다.
             deleted = self.bot.delete_message(msg.get("message_id"))
+            if not deleted:
+                # 원문은 절대 로그로 남기지 않는다.
+                self.log(setkey.DELETE_FAILED_LOG)
         _ok, reply, detail = self.apply_setkey(arg)
         if has_payload:
             deletion = "원본 메시지 삭제 완료" if deleted else "메시지 삭제 실패 — 직접 삭제 권장"
@@ -397,6 +464,9 @@ class Worker:
     def handle_task(self, arg: str) -> str:
         """텔레그램 /task — 미니 코더 모드 (기본 비활성 · 가드 fail-closed)."""
         self.mini_coder.llm_client = self.llm_client
+        sync = getattr(self.mini_coder, "sync_context", None)
+        if callable(sync):
+            sync(env=self.env, log=self.log, llm_client=self.llm_client)
         return self.mini_coder.handle_command(arg)
 
     def now(self) -> float:
@@ -565,7 +635,11 @@ class Worker:
         prompt = ("다음 감시 알림을 한국어 한 줄로 요약해줘. 비밀값은 *** 로 표시:\n"
                   + compact_text)
         try:
-            answer = self.llm_client.complete(prompt, system=LLM_SYSTEM_PROMPT)
+            completer = getattr(self.llm_client, "complete_with_task", None)
+            if callable(completer):
+                answer = completer("ask", prompt, system=LLM_SYSTEM_PROMPT)
+            else:
+                answer = self.llm_client.complete(prompt, system=LLM_SYSTEM_PROMPT)
         except llm_client.LLMError as exc:
             self.log(f"[WARN] ai summary failed: {module_name}: {exc}")
             return None
@@ -588,9 +662,11 @@ class Worker:
             alerts, new_state = module.check(cfg, prev_state)
         except ModuleError as exc:
             self.log(f"[ERROR] module {name}: {exc}")
+            self._record_error(name)
             return {"module": name, "ok": False, "error": str(exc), "alerts": 0, "delivered": 0}
         except Exception as exc:
             self.log(f"[ERROR] module {name}: {type(exc).__name__}")
+            self._record_error(name)
             return {"module": name, "ok": False, "error": type(exc).__name__,
                     "alerts": 0, "delivered": 0}
 
@@ -976,12 +1052,24 @@ class Worker:
         rc_state["last_check_at"] = now
         allowed_modules = tuple(self.modules.keys())
         try:
-            raw = remote_config.fetch_remote_config(
+            raw_bytes = remote_config.fetch_remote_document(
                 settings["url"], self.transport, settings["allow_hosts"],
                 timeout=float(settings["request_timeout_seconds"]),
                 max_redirects=int(settings["max_redirects"]),
                 max_bytes=int(settings["max_bytes"]), resolver=self.resolver,
             )
+            raw = remote_config.parse_remote_config_bytes(raw_bytes)
+            if remote_config.signature_configured(settings):
+                public_key = settings.get("public_key") or remote_config.EMBEDDED_PUBLIC_KEY
+                sig_url = settings.get("signature_url") or (settings["url"] + remote_config.DEFAULT_SIGNATURE_SUFFIX)
+                sig_text = remote_config.fetch_remote_signature(
+                    sig_url, self.transport, settings["allow_hosts"],
+                    timeout=float(settings["request_timeout_seconds"]),
+                    max_redirects=int(settings["max_redirects"]), resolver=self.resolver,
+                )
+                if not remote_config.verify_remote_signature(raw_bytes, sig_text, public_key):
+                    raise remote_config.RemoteConfigSignatureError(
+                        "remote-config signature verification failed")
             overrides = remote_config.validate_remote_payload(
                 raw, allowed_modules=allowed_modules)
         except remote_config.RemoteConfigError as exc:
@@ -989,6 +1077,7 @@ class Worker:
             rc_state["last_status"] = "error"
             rc_state["last_error"] = message
             self.log(f"[WARN] remote_config: {message}")
+            self._record_error("remote_config")
             self.save()
             return {"status": "error", "message": message}
         self._remote_overrides = overrides
@@ -1021,6 +1110,9 @@ class Worker:
         summary: Dict[str, Any] = {"modules": {}, "commands": [], "paused": False,
                                    "auto_update": None, "remote_config": None}
         self.state["control"] = self.state.get("control", {"paused": False, "paused_until": None})
+        if not isinstance(self.state.get("started_at"), (int, float)):
+            self.state["started_at"] = now_ts
+        self.state["last_cycle_at"] = now_ts
 
         if self.commands_enabled:
             try:
@@ -1028,6 +1120,7 @@ class Worker:
                 summary["commands"] = [r.status for r in results]
             except Exception as exc:
                 self.log(f"[ERROR] commands: {type(exc).__name__}: {exc}")
+                self._record_error("commands")
 
         try:
             rc_result = self.maybe_refresh_remote_config(now_ts)
@@ -1035,6 +1128,7 @@ class Worker:
                 summary["remote_config"] = rc_result.get("status")
         except Exception as exc:
             self.log(f"[ERROR] remote_config: {type(exc).__name__}: {exc}")
+            self._record_error("remote_config")
 
         paused = self._is_paused(now_ts)
         summary["paused"] = paused
@@ -1081,15 +1175,130 @@ class Worker:
 
     # ---------------------------------------------------------------- 상태 텍스트
 
+    # ---------------------------------------------------------------- /status v2.1.1
+
+    def _format_uptime(self, now: float, started: Any) -> str:
+        if not isinstance(started, (int, float)) or isinstance(started, bool):
+            return "-"
+        seconds = max(0, int(now - float(started)))
+        days, rem = divmod(seconds, 86400)
+        hours, rem = divmod(rem, 3600)
+        minutes, secs = divmod(rem, 60)
+        if days:
+            return f"{days}d {hours}h"
+        if hours:
+            return f"{hours}h {minutes}m"
+        if minutes:
+            return f"{minutes}m {secs}s"
+        return f"{secs}s"
+
+    def _format_clock(self, ts: Any) -> str:
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            return "-"
+        return datetime.fromtimestamp(float(ts), KST).strftime("%H:%M:%S")
+
+    @staticmethod
+    def _format_memory() -> str:
+        try:
+            for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmRSS:"):
+                    kb = int(line.split()[1])
+                    return f"{max(1, round(kb / 1024))} MB"
+        except Exception:
+            pass
+        try:
+            import resource
+            usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            return f"{max(1, round(float(usage) / 1024))} MB"
+        except Exception:
+            return "n/a"
+
+    def _llm_status_label(self) -> str:
+        if not self.llm_enabled():
+            return "○ OFF"
+        config_provider = ""
+        try:
+            config_provider = str(self.llm_client.config.provider or "")
+        except Exception:
+            config_provider = ""
+        raw = self.env.get("LLM_PROVIDER") or config_provider or "openai"
+        provider = setkey.normalize_provider(raw) or config_provider or "openai"
+        name = {"gemini": "Gemini", "openai": "OpenAI",
+                "openai-compatible": "OpenAI-compatible"}.get(provider, "LLM")
+        return f"● {name}"
+
+    def _web_qa_summary(self) -> Tuple[int, int]:
+        modules_state = self.state.get("modules")
+        mod_state = modules_state.get("web_qa") if isinstance(modules_state, dict) else None
+        targets_state = mod_state.get("targets") if isinstance(mod_state, dict) else None
+        cfg = self.module_cfg("web_qa")
+        cfg_targets = cfg.get("targets") if isinstance(cfg.get("targets"), list) else []
+        targets = len(targets_state) if isinstance(targets_state, dict) and targets_state else len(cfg_targets)
+        issues = 0
+        if isinstance(targets_state, dict):
+            for item in targets_state.values():
+                if isinstance(item, dict):
+                    try:
+                        issues += int(item.get("last_issue_count") or 0)
+                    except (TypeError, ValueError):
+                        pass
+        return targets, issues
+
+    def _errors_last_24h(self, now: float) -> int:
+        log = self.state.get("error_log")
+        if not isinstance(log, list):
+            return 0
+        cutoff = now - 86400
+        return sum(1 for ts in log
+                   if isinstance(ts, (int, float)) and not isinstance(ts, bool) and float(ts) >= cutoff)
+
     def status_text(self) -> str:
         now = self.now()
         control = self.state.get("control", {})
         paused = bool(control.get("paused"))
-        lines = [f"🤖 s21-worker v{VERSION}",
-                 f"상태: {'일시정지' if paused else '실행 중'}" +
-                 (f" (~{now_utc_iso(control.get('paused_until'))})"
-                  if paused and isinstance(control.get("paused_until"), (int, float)) else "")]
         enabled = set(self.enabled_module_names())
+        try:
+            upd = auto_update.load_auto_update_config(self.config)
+            upd_text = ("활성" if upd["enabled"] and upd["manifest_url"] else "비활성")
+        except auto_update.UpdateConfigError:
+            upd_text = "설정 오류"
+        try:
+            rc = remote_config.load_remote_config_settings(self._base_config)
+            rc_on = bool(rc["enabled"] and rc["url"])
+            rc_text = "활성" if rc_on else "비활성"
+        except remote_config.RemoteConfigConfigError:
+            rc_on = False
+            rc_text = "설정 오류"
+        web_qa_on = "web_qa" in enabled
+        mini_on = bool(self.mini_coder.is_enabled())
+        targets, issues = self._web_qa_summary()
+        lines = [
+            f"🤖 S21 Worker v{VERSION} (s21-worker v{VERSION})",
+            "",
+            f"Worker       {'○ PAUSED' if paused else '● RUNNING'}",
+            f"Uptime       {self._format_uptime(now, self.state.get('started_at'))}",
+            f"Last cycle   {self._format_clock(self.state.get('last_cycle_at'))}",
+            f"Memory       {self._format_memory()}",
+            "",
+            "Modules",
+            "────────────────",
+            f"web_qa       {'● ON' if web_qa_on else '○ OFF'}",
+            f"remote       {'● ON' if rc_on else '○ OFF'}",
+            f"mini_coder   {'● ON' if mini_on else '○ OFF'}",
+            f"LLM          {self._llm_status_label()}",
+            "",
+            "Last Web QA",
+            "────────────────",
+            f"Targets: {targets}",
+            f"Issues: {issues}",
+            "",
+            "Errors",
+            "────────────────",
+            f"Last 24h: {self._errors_last_24h(now)}",
+            "",
+            f"상태: {'일시정지' if paused else '실행 중'}" +
+            (f" (~{now_utc_iso(control.get('paused_until'))})"
+             if paused and isinstance(control.get("paused_until"), (int, float)) else "")]
         lines.append("모듈:")
         for name in self.modules:
             flag = "활성" if name in enabled else "비활성"
@@ -1100,21 +1309,11 @@ class Worker:
             else:
                 last_text = "아직 실행 안 함"
             lines.append(f" - {name}: {flag} · {self.interval_for(name)}s · {last_text}")
-        try:
-            upd = auto_update.load_auto_update_config(self.config)
-            upd_text = ("활성" if upd["enabled"] and upd["manifest_url"] else "비활성")
-        except auto_update.UpdateConfigError:
-            upd_text = "설정 오류"
         lines.append(f"자동 업데이트: {upd_text}")
-        try:
-            rc = remote_config.load_remote_config_settings(self._base_config)
-            rc_text = "활성" if rc["enabled"] and rc["url"] else "비활성"
-        except remote_config.RemoteConfigConfigError:
-            rc_text = "설정 오류"
         lines.append(f"원격 설정: {rc_text}")
         lines.append(f"AI 브리지(LLM): {'활성' if self.llm_enabled() else '비활성'}")
         lines.append(f"AI 핸드오프([S21일꾼]): {'활성' if self.handoff_enabled() else '비활성'}")
-        lines.append(f"미니 코더: {'활성' if self.mini_coder.is_enabled() else '비활성'}")
+        lines.append(f"미니 코더: {'활성' if mini_on else '비활성'}")
         return "\n".join(lines)
 
 
@@ -1173,7 +1372,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             worker.run_once(poll_telegram=False)
         except Exception as exc:
-            print(f"[ERROR] {type(exc).__name__}: {exc}", flush=True)
+            safe_message = worker.redactor.redact(str(exc))
+            print(f"[ERROR] {type(exc).__name__}: {safe_message}", flush=True)
             return EXIT_RUNTIME
         return EXIT_RESTART_REQUIRED if worker.restart_required else EXIT_OK
 

@@ -61,14 +61,15 @@ python3 worker.py                   # 상시 실행
 | `modules/web_qa.py` | **정적 웹 QA (기본 비활성, 0토큰)** — 페이지 GET · 같은 allow_hosts 의 `href`/`src` HEAD 점검(405/403 시 소량 GET 폴백) · 과대 이미지(`Content-Length` > `max_image_bytes`, 기본 1.5MB) · `forbidden_patterns`(보이는 텍스트 노드만, `<script>`·`<style>`·주석·속성 제외) · 안정 `dedupe_key` · compact 2줄 |
 | `security.py` | `SecretRedactor`, SSRF 가드(HTTPS/allow_hosts/IP·사설망 차단/DNS/리다이렉트 매 홉 검증), 안전 HTTP 전송 |
 | `auto_update.py` | 하드닝 자동 업데이트 (기본 비활성, `ref` 항상 필수, 다운그레이드 차단, 1시간 쿨다운, SHA-256, zip `VERSION` 대조, 스테이징 테스트, 원자적 교체·롤백) |
-| `remote_config.py` | 원격 스위치 — 공개 HTTPS `remote-config.json` 에서 **허용 키 화이트리스트만** 검증·적용 (기본 비활성, `allow_hosts` + SSRF 가드, 금지 키는 문서 전체 거부) |
+| `remote_config.py` | 원격 스위치 — 공개 HTTPS `remote-config.json` 에서 **허용 키 화이트리스트만** 검증·적용 (기본 비활성, `allow_hosts` + SSRF 가드, 금지 키는 문서 전체 거부). v2.1.1: `remote-config.sig` RSA(PKCS#1 v1.5/SHA-256, 표준 라이브러리) 서명 검증 hook — 미설정 시 기존 검증만으로 fallback |
 | `command_runner.py` | 공유 제어판 허용 명령 실행기 (화이트리스트 + idempotent 처리 기록) |
-| `telegram_bot.py` | 선택적 텔레그램 long-polling 2-way 명령 (`/status` `/digest` `/ddalkak` `/check` `/pause` `/resume` `/ask` `/handoff` `/toggle`). `poll_timeout_seconds` 를 getUpdates 에 전달(0~50초 클램프) |
-| `llm_client.py` | 선택 AI 브리지 — OpenAI 호환 / Gemini REST (키 없으면 비활성). `worker.py` 의 `ask_llm` 경로(텔레그램 `/ask`, commands.json `ask_llm`)로만 호출 |
+| `telegram_bot.py` | 선택적 텔레그램 long-polling 2-way 명령 (`/status` `/digest` `/ddalkak` `/check` `/pause` `/resume` `/ask` `/handoff` `/toggle` `/setkey` `/task`). `poll_timeout_seconds` 를 getUpdates 에 전달(0~50초 클램프) |
+| `llm_client.py` | 선택 AI 브리지 — OpenAI 호환 / Gemini REST (키 없으면 비활성). v2.1.1: `complete_with_task(task, …)` — `ask`(6000자/300토큰)·`coding`(12000자/800토큰) budget + 반복 질문 TTL 캐시(기본 900초·200건, 민감 프롬프트 비캐시) |
 | `ai_handoff.py` | 선택 `[S21일꾼]` 핸드오프 포스터 — Notion 댓글 / GitHub 이슈·PR 댓글 (기본 비활성). `worker.py` 의 `post_handoff` 경로(텔레그램 `/handoff`, commands.json `handoff`)로만 호출 |
 | `storage.py` | `.env` 파싱, 원자적 JSON 상태 저장(`tmp` → `fsync` → `os.replace`) |
-| `setkey.py` | 텔레그램 `/setkey` 용 `.env` 원자적 갱신(임시 파일 `O_EXCL`·`0o600` → `os.replace`, `LLM_PROVIDER`·`LLM_MODEL`·`LLM_API_KEY` 만 수정, 나머지 줄 원문 보존) |
-| `modules/mini_coder.py` | 미니 코더 모드 — 텔레그램 `/task <repo_alias> <지시문>` (기본 비활성·opt-in). LLM JSON 계획의 정확 문자열 치환만 적용 → 하드코딩 테스트 게이트 → 새 브랜치 → Draft PR 만. 차단 경로·상한·일일 카운트·비밀값 마스킹 |
+| `setkey.py` | 텔레그램 `/setkey` 용 `.env` 원자적 갱신(임시 파일 `O_EXCL`·`0o600` → `chmod` → `fsync` → `os.replace`, 백업 `.env.bak` 도 `0o600`, `LLM_PROVIDER`·`LLM_MODEL`·`LLM_API_KEY` 만 수정, 나머지 줄 원문 보존). v2.1.1: `mask_key`(`****ABCD`)·`/setkey status`·시작 시 `.env` 권한 검사/자동 0600 |
+| `modules/mini_coder.py` | 미니 코더 모드 — 텔레그램 `/task <repo_alias> <지시문>` (기본 비활성·opt-in). LLM JSON 계획의 정확 문자열 치환만 적용 → **최종 DIFF 보안 게이트(secret·위험코드·외부 URL·변경량)** → 하드코딩 테스트 게이트 → **2차 스캔** → 새 브랜치 → Draft PR 만. 자기 수정(worker·telegram_bot·mini_coder) 차단·출력 256KB 상한·실패 시 원복+브랜치 정리 |
+| `run_watchdog.py` | worker 감시기 — 종료 시 5초 뒤 재시작, 연속 실패 3회 시 중지 + 텔레그램 알림(`⚠️ S21 Worker stopped repeatedly.`) |
 | `config.example.json` / `.env.example` / `manifest.example.json` / `commands.example.json` / `remote-config.example.json` | 예시 설정 |
 | `test_*.py` | 오프라인 `unittest` 모음 |
 
@@ -177,7 +178,7 @@ python3 worker.py                   # 상시 실행
 | `/ask <질문>` | (선택 AI 브리지) `LLM_API_KEY` 가 있을 때만 LLM 호출. 없으면 비활성 안내 |
 | `/handoff <메시지>` | (선택 핸드오프) `HANDOFF_ENABLED=true` + 대상·토큰이 있을 때만 게시. 없으면 비활성 안내 |
 | `/toggle <module> on|off` | 허용된 모듈의 `enabled` 즉시 켜기/끄기 (`state.json → module_toggles`, 재시작에도 유지) |
-| `/setkey <provider> <api_key> [model]` · `/setkey off` | (허용된 `TELEGRAM_CHAT_ID` 전용) LLM 키를 `.env` 에 원자적 저장(0o600)하고 재시작 없이 즉시 반영 · 원본 메시지 자동 삭제 |
+| `/setkey <provider> <api_key> [model]` · `/setkey off` · `/setkey status` | (허용된 `TELEGRAM_CHAT_ID` 전용) LLM 키를 `.env` 에 원자적 저장(0o600+백업)하고 재시작 없이 즉시 반영 · 원본 메시지 자동 삭제 · `status` 는 `****ABCD` 마스킹된 키 상태만 표시 |
 | `/task <repo_alias> <지시문>` · `/task status` | (미니 코더 — 기본 비활성) 허용 저장소의 작은 수정 1건 → 테스트 통과 시 새 브랜치 + Draft PR 만 (§11) |
 
 - ⚠️ `/setkey` 의 키는 텔레그램 대화방에 **평문으로 전송**되므로 원본 메시지 삭제 실패·기기/계정 노출에 주의하고, 노출이 의심되면 발급처에서 키를 바로 폐기·재발급하세요.
@@ -356,7 +357,7 @@ ISSUE→RECOVERED→재발 cycle 키·부분 상태 유실·worker dedupe, `<scr
 SSRF/리다이렉트 차단, 안정 dedupe_key·재시도·복구, compact 2줄, worker 통합)을 포함합니다.
 원격 스위치(허용 키 화이트리스트·금지 키 문서 전체 거부·HTTPS/allow_hosts/SSRF 가드·상태 저장·재시작 이어받기·
 /toggle 허용 목록·`--status` 원격 설정 줄·`web_qa` 공존)을 포함합니다.
-현재 테스트 수: 기존 193 + PR-T3 41 + 웹 QA 44 + 웹 QA 리뷰 반영 25 + 웹 QA 차단결함 회귀 4 + 웹 QA 2차 리뷰 반영 4 + 웹 QA 3차 리뷰 반영 2 + 웹 QA 최종 리뷰 반영 2 + 원격 스위치 25 + `/setkey` 19 + 미니 코더 36 = **395**.
+현재 테스트 수: 기존 193 + PR-T3 41 + 웹 QA 44 + 웹 QA 리뷰 반영 25 + 웹 QA 차단결함 회귀 4 + 웹 QA 2차 리뷰 반영 4 + 웹 QA 3차 리뷰 반영 2 + 웹 QA 최종 리뷰 반영 2 + 원격 스위치 25 + `/setkey` 19 + 미니 코더 36 = **395** + v2.1.1 신규 97(`test_setkey_security`·`test_env_permissions`·`test_secret_redaction`·`test_mini_coder_diff_security`·`test_mini_coder_large_diff`·`test_mini_coder_external_url`·`test_remote_config_signature`·`test_web_qa_required_selector`·`test_web_qa_response_time`·`test_llm_token_budget`·`test_llm_cache`·`test_watchdog`) = **497** (PR #35 차단결함 회귀 4건 포함).
 `/setkey`(기본 모델·커스텀 모델·`openai-compatible` 기존 모델 유지·`off` 해제·2줄 사용법·주입 거부·미지원 provider·비인가 chat_id·`deleteMessage` 실패 시에도 저장/비노출·쓰기 실패 비노출·0o600 원자 저장·CRLF/주석 보존·즉시 반영)을 포함합니다.
 미니 코더(비활성 기본·LLM_API_KEY 미설정 안내·미등록 alias 거부·정상 흐름 Draft PR/브랜치 prefix/main 보호·테스트 실패 시 커밋/푸시/PR 0회·원복·차단 경로 7종 포함 29개 경로·prefix 경계·max_files/max_patch_bytes/max_tasks_per_day 초과·날짜별 리셋·search 불일치/다중 일치·심링크·LLM 셸 명령 필드 거부·Draft 강제·본문 1,500 B·비밀값 비노출·worker/telegram `/task` 연결)을 포함합니다.
 
@@ -375,9 +376,14 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
   "check_interval_seconds": 300,
   "request_timeout_seconds": 15,
   "max_redirects": 3,
-  "max_bytes": 32768
+  "max_bytes": 32768,
+  "signature_url": "",
+  "public_key": "",
+  "require_signature": false
 }
 ```
+
+**무결성 강화 (v2.1.1)**: `signature_url`(기본 `url + ".sig"`)·`public_key`(PEM 또는 `rsa:<n_b64>:<e_b64>`)·`require_signature` 를 설정하면 문서 원문 bytes 에 대한 RSA PKCS#1 v1.5/SHA-256 서명(`remote-config.sig`, base64)을 검증해 **valid → apply / invalid·누락 → reject** 합니다. 서명 설정이 없으면 기존 보안 검증만으로 fallback.
 
 허용 키 (ONLY — 그 밖의 키가 하나라도 있으면 문서 전체 거부): `modules.<name>.enabled`,
 `modules.<name>.interval_seconds`(10..86400), `modules.<name>.format_mode`, `alerts.format_mode`,
@@ -399,7 +405,10 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
 
 - **명령**: `/task <repo_alias> <지시문>` · `/task status` — 인자 없으면 2줄 사용법.
 - **LLM 계약**: 기존 `LLMClient` 로 `{"summary": "…", "edits": [{"path", "search", "replace"}]}` JSON 만. 허용 외 필드(예: `commands`)는 거부하고 **LLM 응답의 셸 명령은 절대 실행하지 않음**. 오직 `search` 가 파일에서 정확히 1회 일치할 때만 `replace` 로 치환(0회/다중 일치 거부). `edits ≤ max_files`, `search+replace ≤ max_patch_bytes`.
-- **차단 경로(하드코딩 — 설정으로 우회 불가)**: `.env`, `.env.*`, `.git/`, `.github/workflows/`, `AndroidManifest.xml`, `signing/`, `*.keystore`, `*.jks`, `*.pem`, `*.key`, `security.py`, `setkey.py`, `secrets`, 절대 경로, `..`, 심링크. `allowed_path_prefixes` 가 비어 있지 않으면 그 prefix 안만 허용.
+- **차단 경로(하드코딩 — 설정으로 우회 불가)**: `.env`, `.env.*`, `.git/`, `.github/workflows/`, `AndroidManifest.xml`, `signing/`, `*.keystore`, `*.jks`, `*.pem`, `*.key`, `security.py`, `setkey.py`, `mini_coder.py`, `worker.py`, `telegram_bot.py`, `secrets`, 절대 경로, `..`, 심링크. `allowed_path_prefixes` 가 비어 있지 않으면 그 prefix 안만 허용.
+- **최종 DIFF 보안 게이트 (v2.1.1)**: `LLM proposal → path validation → file modification → git diff → FINAL SECURITY SCAN → tests → SECOND SECURITY SCAN → Draft PR`
+  - 민감정보(`API_KEY`·`SECRET`·`TOKEN`·`PASSWORD`·`PRIVATE_KEY`·`ACCESS_TOKEN`·`AUTHORIZATION`·`BEARER`·`BEGIN … PRIVATE KEY`·`AWS_ACCESS_KEY`·`GITHUB_TOKEN`·`TELEGRAM_BOT_TOKEN`) · 위험 코드(`eval(`·`exec(`·`os.system(`·`subprocess`·`shell=True`·`chmod`·`curl`·`wget`·`powershell`·base64 decode·동적 import) · 신규 외부 URL(`allowed_url_hosts` 화이트리스트) · 변경량(`max_changed_files` 기본 5 · `max_changed_lines` 기본 300)을 검사
+  - 탐지 시 **값 미출력**으로 차단: `SECURITY BLOCK` / 사유 1줄 / `PR creation cancelled.` (파일 원복, 커밋·푸시·PR 0회)
 - **브랜치/PR**: `main`/`master` 직접 커밋·푸시 금지. 항상 `branch_prefix + slug + timestamp` 새 브랜치 → **항상 Draft PR(`draft: true`)만**. PR 본문 ≤ 1,500 B, 모든 응답·본문·로그는 `SecretRedactor` 마스킹.
 - **검증 게이트**: 하드코딩 프로파일 `python_unittest` / `py_compile` 만 `shell=False`(argv, `git`·`python3` 외 실행 금지)로 실행. 실패 시 커밋·푸시·PR 0회, 수정 원복, 2줄 실패 요약.
 - **일일 상한**: `state.json → mini_coder.daily_count` 에 날짜별 기록(KST 기준 날짜가 바뀌면 리셋), `max_tasks_per_day` 초과 시 거부.
@@ -422,3 +431,12 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
 ```
 
 `allowed_repos` 항목은 `repo`·`test_profile`(하드코딩된 2종만) 외에 선택 `base_branch`(기본 `main`)·`work_dir`(기본 `base_dir/mini_coder_work/<alias>`)을 받습니다. `work_dir` 가 없으면 `https://github.com/<repo>.git` 을 `git clone` 합니다(공개 저장소 또는 이미 인증된 git 설정 기준 — 비공개 저장소는 미리 clone 해 둔 `work_dir` 를 지정). `open_draft_pr: false` 면 브랜치 푸시까지만 하고 PR 은 생략합니다(비-Draft PR 은 만들지 않음).
+
+---
+
+## 12. v2.1.1 통합 개선 요약
+
+- **`/setkey` 보안**: 전체 키 출력 금지(`****ABCD` 끝 4자리만)·`/setkey status`·삭제 실패 시 `setkey: source message deletion failed` 로그만·`.env` 백업(0o600)·시작 시 `.env` 권한 자동 0600(실패 시 `WARNING: .env permissions are not secure`)
+- **Secret redaction**: Bearer·Authorization(Basic 포함)·Telegram·GitHub·cookie·password·private key → `***`/`[REDACTED]`, 예외 traceback 마스킹
+- **Remote config 서명 검증** (§10), **Web QA v2** (`required_text`·`required_selectors`·`forbidden_script_patterns`·`max_response_time_ms`·content-type·timeout·title/empty page·redirect 기록), **LLM Token Saver** (`llm.budgets`·`llm.cache`), **Watchdog** (`run_watchdog.py`), **`/status` v2** (Uptime·Last cycle·Memory·Modules·Last Web QA·Errors 24h — 기존 줄도 유지)
+- 기존 `config.json`·`.env`·`state.json` 구조와 395개 테스트 100% 호환 (새 설정 키는 전부 기본값 폴백)

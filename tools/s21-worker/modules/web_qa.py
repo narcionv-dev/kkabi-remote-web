@@ -57,13 +57,19 @@ except ImportError:  # pragma: no cover
         two_line_alert,
     )
 
-VERSION = "1.1.0"
+VERSION = "2.1.1"
 
 # 공개 호스트 한정 — 사설/내부/임의 호스트는 기본 allow_hosts 에 넣지 않는다.
 DEFAULT_ALLOW_HOSTS: List[str] = ["narcion-spec.github.io", "narcionv-dev.github.io"]
 DEFAULT_MAX_IMAGE_BYTES = 1_500_000          # ≈ 1.5 MB
 DEFAULT_MAX_HTML_BYTES = 2 * 1024 * 1024     # 2 MB
 DEFAULT_MAX_LINKS = 20
+DEFAULT_MAX_RESPONSE_TIME_MS = 5000          # 5초
+MAX_RESPONSE_TIME_LIMIT_MS = 600_000
+MAX_REQUIRED_TEXT_ITEMS = 50
+MAX_REQUIRED_TEXT_LENGTH = 200
+MAX_REQUIRED_SELECTORS = 50
+MAX_SELECTOR_LENGTH = 100
 MAX_LINKS_CAP = 100
 MIN_HTML_BYTES = 1024
 MAX_HTML_BYTES_CAP = 10 * 1024 * 1024
@@ -110,7 +116,19 @@ DEFAULTS: Dict[str, Any] = {
     "allow_hosts": list(DEFAULT_ALLOW_HOSTS),
     "targets": [],
     "dedupe_bucket_seconds": 3600,
+    # §7 Web QA v2 — HTTP/HTML 보강 (기본값은 기존 페이지에 오탐 0)
+    "max_response_time_ms": DEFAULT_MAX_RESPONSE_TIME_MS,
+    "check_html": True,          # empty-page 검사
+    "require_title": False,      # title 필수 검사 (opt-in — 대상 별로도 지정 가능)
+    "forbid_redirect": False,    # 리다이렉트 발생 시 alert (opt-in; 항상 state 에 기록)
 }
+# §8 target 필수 요소 셀렉터 — 지원 문법: `tag`, `#id`, `.class`, `tag.class`, `tag#id`, `[attr]`, `[attr=value]`
+SELECTOR_PATTERN = re.compile(
+    r"^(?P<tag>[A-Za-z][A-Za-z0-9-]*)?"
+    r"(?P<id>#[A-Za-z0-9_-]+)?"
+    r"(?P<cls>\.[A-Za-z0-9_-]+)?"
+    r"(?:\[(?P<attr>[A-Za-z_:][-A-Za-z0-9_:.]*)(?:=(?P<val>[^\]\s]+))?\])?$"
+)
 
 # 보이는 본문 텍스트가 아닌 태그 — script/style(코드), title(탭 제목), textarea(입력값),
 # template(미렌더), noscript(JS 활성 시 비표시). 하위 참조도 요청하지 않는다(script/style 제외).
@@ -161,6 +179,62 @@ def _normalize_patterns(raw: Any, target_name: str) -> List[str]:
             raise ModuleConfigError(f"forbidden pattern matches empty string: {target_name}: {text!r}")
         out.append(text)
     return out
+
+
+def _normalize_required_text(raw: Any, target_name: str) -> List[str]:
+    """`required_text` — 보이는 텍스트에 반드시 있어야 하는 문구 목록."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ModuleConfigError(f"required_text must be a list of strings: {target_name}")
+    if len(raw) > MAX_REQUIRED_TEXT_ITEMS:
+        raise ModuleConfigError(f"required_text has too many items: {target_name}")
+    out: List[str] = []
+    for item in raw:
+        text = " ".join(item.split())
+        if not text:
+            raise ModuleConfigError(f"required_text contains an empty string: {target_name}")
+        if len(text) > MAX_REQUIRED_TEXT_LENGTH:
+            raise ModuleConfigError(f"required_text item is too long: {target_name}")
+        if text not in out:
+            out.append(text)
+    return out
+
+
+def _normalize_selectors(raw: Any, target_name: str) -> List[str]:
+    """`required_selectors` — 경량 CSS 셀렉터 목록 (`tag`·`#id`·`.class`·`[attr]`·`[attr=value]`)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ModuleConfigError(f"required_selectors must be a list of strings: {target_name}")
+    if len(raw) > MAX_REQUIRED_SELECTORS:
+        raise ModuleConfigError(f"required_selectors has too many items: {target_name}")
+    out: List[str] = []
+    for item in raw:
+        selector = item.strip()
+        if not selector or len(selector) > MAX_SELECTOR_LENGTH:
+            raise ModuleConfigError(f"required_selectors item is empty or too long: {target_name}")
+        if SELECTOR_PATTERN.match(selector) is None or selector in ("", "["):
+            raise ModuleConfigError(
+                f"unsupported selector syntax for {target_name}: {selector!r}")
+        if selector not in out:
+            out.append(selector)
+    return out
+
+
+def parse_selector(selector: str) -> Optional[Dict[str, Optional[str]]]:
+    """경량 셀렉터를 tag/id/cls/attr/val 로 쪼갠다 (문법 밖이면 None)."""
+    match = SELECTOR_PATTERN.match(str(selector or "").strip())
+    if match is None:
+        return None
+    parts = match.groupdict()
+    if not any((parts.get("tag"), parts.get("id"), parts.get("cls"), parts.get("attr"))):
+        return None
+    return {"tag": parts.get("tag", "").lower() if parts.get("tag") else None,
+            "id": parts.get("id", "")[1:] if parts.get("id") else None,
+            "cls": parts.get("cls", "")[1:] if parts.get("cls") else None,
+            "attr": parts.get("attr").lower() if parts.get("attr") else None,
+            "val": parts.get("val")}
 
 
 def _is_unbounded_quantifier(quant: str) -> bool:
@@ -496,8 +570,12 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     _require_int(cfg, "max_links", 1, MAX_LINKS_CAP)
     _require_int(cfg, "max_image_bytes", 1)
     _require_int(cfg, "max_html_bytes", MIN_HTML_BYTES, MAX_HTML_BYTES_CAP)
+    _require_int(cfg, "max_response_time_ms", 0, MAX_RESPONSE_TIME_LIMIT_MS)
     if not isinstance(cfg.get("check_assets"), bool):
         raise ModuleConfigError("config value must be true/false: check_assets")
+    for flag in ("check_html", "require_title", "forbid_redirect"):
+        if not isinstance(cfg.get(flag), bool):
+            raise ModuleConfigError(f"config value must be true/false: {flag}")
 
     allow = cfg.get("allow_hosts")
     if not isinstance(allow, list) or not allow or not all(isinstance(h, str) for h in allow):
@@ -526,9 +604,18 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             "name": name,
             "url": url.strip(),
             "forbidden_patterns": _normalize_patterns(item.get("forbidden_patterns"), name),
+            "required_text": _normalize_required_text(item.get("required_text"), name),
+            "required_selectors": _normalize_selectors(item.get("required_selectors"), name),
+            "forbidden_script_patterns": _normalize_patterns(
+                item.get("forbidden_script_patterns"), name),
+            "require_title": None,
             "max_image_bytes": None,
             "check_assets": None,
         }
+        if item.get("require_title") is not None:
+            if not isinstance(item.get("require_title"), bool):
+                raise ModuleConfigError(f"target require_title must be true/false: {name}")
+            entry["require_title"] = bool(item.get("require_title"))
         if item.get("max_image_bytes") is not None:
             value = item.get("max_image_bytes")
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -548,7 +635,11 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 class _PageParser(HTMLParser):
-    """`<script>`·`<style>`·주석을 제외한 보이는 텍스트와 href/src 참조를 모은다."""
+    """`<script>`·`<style>`·주석을 제외한 보이는 텍스트와 href/src 참조를 모은다.
+
+    Web QA v2: `<title>` 텍스트, 태그·id·class·속성(required_selectors 검사용),
+    인라인 `<script>` 본문(forbidden_script_patterns 검사용)도 함께 수집한다.
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -556,6 +647,11 @@ class _PageParser(HTMLParser):
         self.refs: List[Tuple[str, str]] = []  # (raw_value, role) — role: image | link
         self.base_href: Optional[str] = None
         self._skip_stack: List[str] = []
+        self.title_chunks: List[str] = []
+        self.script_chunks: List[str] = []
+        self._script_buf: List[str] = []
+        self.elements: List[Dict[str, Any]] = []  # {tag, id, classes, attrs}
+        self._in_head = False
 
     # HTMLParser 는 <script>/<style> 안을 raw text 로 넘긴다(태그로 해석하지 않음).
     def _handle_attrs(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
@@ -574,12 +670,21 @@ class _PageParser(HTMLParser):
                 parts = candidate.strip().split()
                 if parts:
                     self.refs.append((parts[0].strip(), "image" if tag == "img" else "link"))
+        # 셀렉터 검사용 구조 기록
+        self.elements.append({
+            "tag": tag,
+            "id": attr_map.get("id", ""),
+            "classes": [c for c in attr_map.get("class", "").split() if c],
+            "attrs": attr_map,
+        })
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         tag = tag.lower()
         suppress_refs = bool(self._skip_stack) and self._skip_stack[-1] in _HIDDEN_REF_TAGS
         if tag in _SKIP_TEXT_TAGS:
             self._skip_stack.append(tag)
+            if tag == "script":
+                self._script_buf = []
         if not suppress_refs:
             self._handle_attrs(tag, attrs)
 
@@ -592,6 +697,11 @@ class _PageParser(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
         if tag in _SKIP_TEXT_TAGS:
+            if tag == "script" and self._skip_stack and self._skip_stack[-1] == "script":
+                text = "".join(self._script_buf).strip()
+                if text:
+                    self.script_chunks.append(text[:MAX_VISIBLE_TEXT_CHARS])
+                self._script_buf = []
             while self._skip_stack:
                 top = self._skip_stack.pop()
                 if top == tag:
@@ -599,6 +709,12 @@ class _PageParser(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         if self._skip_stack:
+            top = self._skip_stack[-1]
+            if top == "script":
+                self._script_buf.append(data or "")
+            elif top == "title":
+                if data and data.strip():
+                    self.title_chunks.append(data)
             return
         if data and data.strip():
             self.text_chunks.append(data)
@@ -609,6 +725,33 @@ class _PageParser(HTMLParser):
     def visible_text(self) -> str:
         text = " ".join(" ".join(self.text_chunks).split())
         return text[:MAX_VISIBLE_TEXT_CHARS]
+
+    def title_text(self) -> str:
+        return " ".join(" ".join(self.title_chunks).split())[:300]
+
+    def inline_scripts(self) -> List[str]:
+        return list(self.script_chunks)
+
+    def matches_selector(self, selector: str) -> bool:
+        """경량 셀렉터 매칭 — 요소 목록에서 하나라도 맞으면 True."""
+        parsed = parse_selector(selector)
+        if parsed is None:
+            return False
+        for element in self.elements:
+            if parsed["tag"] and element["tag"] != parsed["tag"]:
+                continue
+            if parsed["id"] is not None and element["id"] != parsed["id"]:
+                continue
+            if parsed["cls"] is not None and parsed["cls"] not in element["classes"]:
+                continue
+            if parsed["attr"] is not None:
+                attrs = element["attrs"]
+                if parsed["attr"] not in attrs:
+                    continue
+                if parsed["val"] is not None and attrs.get(parsed["attr"]) != parsed["val"]:
+                    continue
+            return True
+        return False
 
 
 def resolve_refs(parser: _PageParser, page_url: str,
@@ -677,6 +820,25 @@ def issue_signature(issue: Dict[str, Any]) -> str:
                 f"{issue.get('limit')}:{bool(issue.get('bytes_are_lower_bound'))}")
     if kind == "forbidden_pattern":
         return f"forbidden_pattern:{issue.get('pattern')}:{issue.get('match')}"
+    # --- Web QA v2 (HTTP · HTML · JS 패턴) ---
+    if kind == "timeout":
+        return "timeout"
+    if kind == "slow_response":
+        return f"slow_response:>{issue.get('limit')}"
+    if kind == "content_type_mismatch":
+        return f"content_type_mismatch:{issue.get('content_type')}"
+    if kind == "empty_page":
+        return "empty_page"
+    if kind == "missing_title":
+        return "missing_title"
+    if kind == "missing_required_text":
+        return f"missing_required_text:{issue.get('text')}"
+    if kind == "missing_required_selector":
+        return f"missing_required_selector:{issue.get('selector')}"
+    if kind == "script_pattern":
+        return f"script_pattern:{issue.get('pattern')}:{issue.get('match')}"
+    if kind == "unexpected_redirect":
+        return f"unexpected_redirect:{issue.get('url')}"
     return repr(sorted(issue.items()))
 
 
@@ -727,6 +889,25 @@ def issue_label(issue: Dict[str, Any]) -> str:
                 f"{int(issue.get('limit') or 0):,}B: {shown}")
     if kind == "forbidden_pattern":
         return f"금지 패턴 /{issue.get('pattern')}/ → \"{issue.get('excerpt')}\""
+    if kind == "timeout":
+        return "응답 시간 초과(timeout)"
+    if kind == "slow_response":
+        return (f"응답 느림 {int(issue.get('ms') or 0):,}ms > "
+                f"{int(issue.get('limit') or 0):,}ms")
+    if kind == "content_type_mismatch":
+        return f"Content-Type 이상: {issue.get('content_type')}"
+    if kind == "empty_page":
+        return "빈 페이지(보이는 텍스트·title 없음)"
+    if kind == "missing_title":
+        return "<title> 누락"
+    if kind == "missing_required_text":
+        return f"필수 문구 누락: \"{issue.get('text')}\""
+    if kind == "missing_required_selector":
+        return f"필수 요소 누락: {issue.get('selector')}"
+    if kind == "script_pattern":
+        return f"스크립트 금지 패턴 /{issue.get('pattern')}/ → \"{issue.get('excerpt')}\""
+    if kind == "unexpected_redirect":
+        return f"예상치 못한 리다이렉트: {sanitize_url_for_alert(issue.get('url'))}"
     return str(issue)[:120]
 
 
@@ -831,6 +1012,10 @@ class _BoundedUrllibTransport(UrllibTransport):
             return _BoundedHttpResponse(exc.code, resp_headers, payload,
                                         bytes_received=received, body_truncated=truncated)
         except (urlerror.URLError, TimeoutError, OSError) as exc:
+            # urllib 은 socket timeout 을 URLError(reason=TimeoutError) 로 감싸 올린다.
+            # 이때 type 이름은 URLError 라서 timeout 분류("timeout" 문자열 검사)에 빠지므로 TimeoutError 로 남긴다.
+            if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+                raise NetworkError("network error: TimeoutError") from None
             raise NetworkError(f"network error: {type(exc).__name__}") from None
 
 
@@ -985,18 +1170,59 @@ class WebQaModule(BaseModule):
 
     def _inspect_html(self, target: Dict[str, Any], cfg: Dict[str, Any],
                       final_url: str, html_text: str, status: int,
-                      issues: List[Dict[str, Any]]) -> int:
+                      issues: List[Dict[str, Any]]) -> Tuple[int, Dict[str, Any]]:
         parser = _PageParser()
         try:
             parser.feed(html_text)
             parser.close()
         except Exception as exc:  # HTMLParser 는 거의 던지지 않지만 부분 파싱 결과는 살린다
             issues.append({"kind": "parse_error", "error": type(exc).__name__})
+        visible = parser.visible_text()
+        title = parser.title_text()
+
+        # 7-2 HTML 기본 검사 — empty page (기본 on) · title 필수 (opt-in)
+        if cfg.get("check_html", True):
+            if not html_text.strip() or (not visible and not title):
+                issues.append({"kind": "empty_page"})
+        require_title = target.get("require_title")
+        if require_title is None:
+            require_title = bool(cfg.get("require_title", False))
+        if require_title and not title:
+            issues.append({"kind": "missing_title"})
+
+        # 8) target 별 필수 문구·필수 요소
+        for text in target.get("required_text") or []:
+            if text not in visible:
+                issues.append({"kind": "missing_required_text", "text": text})
+        for selector in target.get("required_selectors") or []:
+            if not parser.matches_selector(selector):
+                issues.append({"kind": "missing_required_selector", "selector": selector})
+
+        # 7-3 경량 JS 검사 — 인라인 <script> 금지 패턴(오류/칭입 패턴). 브라우저 없이 정적 검사만
+        script_patterns = target.get("forbidden_script_patterns") or []
+        if script_patterns:
+            for script_text in parser.inline_scripts():
+                script_hits = 0
+                for pattern in script_patterns:
+                    try:
+                        compiled = re.compile(pattern)
+                    except re.error:
+                        continue
+                    for found in compiled.finditer(script_text):
+                        token = " ".join((found.group(0) or "").split())[:60]
+                        start, end = found.span()
+                        excerpt = script_text[max(0, start - 40):min(len(script_text), end + 40)].strip()
+                        issues.append({"kind": "script_pattern", "pattern": pattern,
+                                       "match": token, "excerpt": excerpt[:140]})
+                        script_hits += 1
+                        if script_hits >= MAX_FORBIDDEN_MATCHES:
+                            break
+                    if script_hits >= MAX_FORBIDDEN_MATCHES:
+                        break
 
         # 4) forbidden_patterns — 보이는 텍스트 노드에서만 검사
         patterns = target.get("forbidden_patterns") or []
         if patterns:
-            visible = parser.visible_text()
             match_count = 0
             for pattern in patterns:
                 try:
@@ -1025,11 +1251,13 @@ class WebQaModule(BaseModule):
             for ref in refs[: int(cfg["max_links"])]:
                 self._probe_asset(ref, target, cfg, issues)
                 checked += 1
-        return checked
+        info = {"title_present": bool(title), "title": title[:120]}
+        return checked, info
 
     def _inspect_target(self, target: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
         issues: List[Dict[str, Any]] = []
         status: Optional[int] = None
+        started = time.perf_counter()
         try:
             final_url, resp = follow_safe_request(
                 target["url"], allow_hosts=cfg["allow_hosts"],
@@ -1042,23 +1270,43 @@ class WebQaModule(BaseModule):
         except SSRFBlocked as exc:
             issues.append({"kind": "ssrf_blocked", "error": str(exc)[:160]})
             self.log(f"[WARN] web_qa {target['name']}: ssrf_blocked")
-            return {"issues": issues, "status": None, "assets_checked": 0}
+            return {"issues": issues, "status": None, "assets_checked": 0,
+                    "response_time_ms": self._elapsed_ms(started)}
         except NetworkError as exc:
             message = str(exc)
             if "larger than allowed" in message:
                 issues.append({"kind": "page_too_large", "limit": int(cfg["max_html_bytes"])})
+            elif "timeout" in message.lower() or "timed out" in message.lower():
+                issues.append({"kind": "timeout"})
             else:
                 issues.append({"kind": "network_error", "error": message[:120]})
             self.log(f"[WARN] web_qa {target['name']}: {issues[-1].get('kind')}")
-            return {"issues": issues, "status": None, "assets_checked": 0}
+            return {"issues": issues, "status": None, "assets_checked": 0,
+                    "response_time_ms": self._elapsed_ms(started)}
         except Exception as exc:
             issues.append({"kind": "network_error", "error": type(exc).__name__})
             self.log(f"[WARN] web_qa {target['name']}: network_error")
-            return {"issues": issues, "status": None, "assets_checked": 0}
+            return {"issues": issues, "status": None, "assets_checked": 0,
+                    "response_time_ms": self._elapsed_ms(started)}
+        response_time_ms = self._elapsed_ms(started)
 
         if not (200 <= status < 300):
             issues.append({"kind": "http_error", "status": status})
-            return {"issues": issues, "status": status, "assets_checked": 0}
+            return {"issues": issues, "status": status, "assets_checked": 0,
+                    "response_time_ms": response_time_ms}
+
+        # 7-1 HTTP 검사 — content-type · response time · redirect
+        headers = getattr(resp, "headers", None) or {}
+        content_type = str(headers.get("content-type") or headers.get("Content-Type") or "").strip()
+        content_type_low = content_type.lower()
+        if content_type_low and not any(t in content_type_low for t in ("text/html", "application/xhtml")):
+            issues.append({"kind": "content_type_mismatch", "content_type": content_type[:80]})
+        max_ms = int(cfg.get("max_response_time_ms") or 0)
+        if max_ms > 0 and response_time_ms > max_ms:
+            issues.append({"kind": "slow_response", "ms": response_time_ms, "limit": max_ms})
+        redirected = bool(final_url and final_url != target["url"])
+        if redirected and bool(cfg.get("forbid_redirect", False)):
+            issues.append({"kind": "unexpected_redirect", "url": final_url})
 
         if getattr(resp, "body_truncated", False) or len(resp.body or b"") > int(cfg["max_html_bytes"]):
             # Content-Length 헤더만으로 상한 초과를 판정한 경우 body 는 0B·body_truncated=True 로
@@ -1066,14 +1314,22 @@ class WebQaModule(BaseModule):
             # (2xx 응답에만 적용 — 404 등 오류 응답은 HTTP 오류로 보고한다.)
             issues.append({"kind": "page_too_large", "limit": int(cfg["max_html_bytes"])})
             self.log(f"[WARN] web_qa {target['name']}: page_too_large")
-            return {"issues": issues, "status": status, "assets_checked": 0}
+            return {"issues": issues, "status": status, "assets_checked": 0,
+                    "response_time_ms": response_time_ms, "redirected": redirected,
+                    "content_type": content_type}
 
         try:
             html_text = resp.text()
         except Exception:
             html_text = ""
-        checked = self._inspect_html(target, cfg, final_url, html_text, status, issues)
-        return {"issues": issues, "status": status, "assets_checked": checked}
+        checked, info = self._inspect_html(target, cfg, final_url, html_text, status, issues)
+        return {"issues": issues, "status": status, "assets_checked": checked,
+                "response_time_ms": response_time_ms, "redirected": redirected,
+                "content_type": content_type, "title_present": info.get("title_present")}
+
+    @staticmethod
+    def _elapsed_ms(started: float) -> float:
+        return round((time.perf_counter() - started) * 1000.0, 1)
 
     # ------------------------------------------------------------------ 알림 문구
 
@@ -1168,6 +1424,11 @@ class WebQaModule(BaseModule):
             ts["last_http_status"] = status
             ts["assets_checked"] = int(result["assets_checked"])
             ts["last_issue_count"] = len(issues)
+            if result.get("content_type") is not None:
+                ts["content_type"] = str(result.get("content_type"))[:80]
+            if result.get("title_present") is not None:
+                ts["title_present"] = bool(result.get("title_present"))
+            ts["redirected"] = bool(result.get("redirected"))
 
             if issues:
                 sig = issues_signature(issues)
