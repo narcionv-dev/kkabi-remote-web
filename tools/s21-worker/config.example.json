@@ -142,6 +142,18 @@
       "dry_run": true,
       "auto_merge": false,
       "blocked_terms": []
+    },
+    "gitbap_digest": {
+      "enabled": false,
+      "interval_seconds": 300,
+      "url": "https://www.gitbap.com/?depth=mild",
+      "allow_hosts": ["www.gitbap.com", "gitbap.com"],
+      "schedule_time_kst": "08:00",
+      "max_items": 3,
+      "max_one_liner_chars": 90,
+      "request_timeout_seconds": 15,
+      "max_redirects": 3,
+      "max_response_bytes": 2000000
     }
   },
   "security": {
