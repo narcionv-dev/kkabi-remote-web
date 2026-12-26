@@ -3,7 +3,7 @@
 
 - 활성 모듈을 주기(interval_seconds)에 맞춰 실행하고, 알림은 텔레그램으로 보낸다.
 - 공유 제어판 commands.json 의 허용 명령을 처리한다 (command_runner.py).
-- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /place · /task · /update).
+- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /place · /memo · /task · /update).
 - 선택적 안전 자동 업데이트 (기본 비활성, auto_update.py).
 - 선택적 텔레그램 자체 업데이트 (/update [check|apply] — 기본 비활성, modules/self_update.py).
   ff-only pull → unittest 통과 시 `os.execv` 로 같은 인자·환경에서 스스로 재시작.
@@ -55,6 +55,7 @@ from modules.formatting import (
 )
 from modules.gitbap_digest import GitbapDigestModule
 from modules.github_watcher import GitHubWatcherModule
+from modules.kakao_memo import KakaoMemoModule
 from modules.kakao_place import KakaoPlaceModule
 from modules.mark_diff import MarkDiffModule
 from modules.mark_watch import MarkWatchModule
@@ -379,6 +380,7 @@ class Worker:
             "mark_watch": MarkWatchModule(self.env, **common),
             "mark_diff": MarkDiffModule(self.env, **common),
             "kakao_place": KakaoPlaceModule(self.env, **common),
+            "kakao_memo": KakaoMemoModule(self.env, save_env=self._save_memo_env, **common),
             "worker_health": WorkerHealthModule(self.env, base_dir=self.base_dir, **common),
         }
 
@@ -463,6 +465,17 @@ class Worker:
         if callable(sync):
             sync(env=self.env, log=self.log, llm_client=self.llm_client)
 
+    def _save_memo_env(self, updates: Dict[str, str]) -> None:
+        """카카오 메모 토큰 자동 갱신 결과를 메모리와 `.env`(0600)에 반영한다(재시작 불필요).
+
+        메모리(env)는 먼저 갱신하고 `.env` 저장 실패(SetKeyError)는 호출자(토큰 저장 훅)가
+        프로세스 중단 없이 삼킨다 — 이번 전송은 새 토큰으로 계속 진행된다.
+        """
+        for key, value in updates.items():
+            self.env[key] = value
+        setkey.save_service_values(self.env_path, dict(updates))
+        self._reload_after_setkey()
+
     def apply_setkey(self, arg: str) -> Tuple[bool, str, Optional[str]]:
         """텔레그램 /setkey 처리 — (.env 원자적 갱신 + 메모리 즉시 반영).
 
@@ -494,8 +507,8 @@ class Worker:
                 return False, f"❌ {exc}", None
             self.env[setkey.SERVICE_ENV_KEYS[provider]] = request.api_key
             self._reload_after_setkey()
-            label = "Kakao REST API" if provider == setkey.KAKAO_PROVIDER else provider
-            return True, f"✅ {label} 키 설정 완료 — /place 사용 가능", f"키 길이 {len(request.api_key)}자"
+            label, usage = setkey.SERVICE_REPLY.get(provider, (provider, "/place 사용 가능"))
+            return True, f"✅ {label} 키 설정 완료 — {usage}", f"키 길이 {len(request.api_key)}자"
         model = setkey.resolve_model(provider, request.model, self.env)
         try:
             setkey.save_llm_config(self.env_path, provider, request.api_key, model)
@@ -1049,13 +1062,26 @@ class Worker:
                 module.env = dict(self.env)
             return module.handle_command(arg, self.module_cfg("kakao_place"))
 
+        def memo(arg: str) -> str:
+            # 온디맨드 카카오톡 '나에게 보내기' — 빈 인자면 사용법 1줄, 401 이면 1회 자동 토큰 갱신.
+            module = self.modules.get("kakao_memo")
+            if module is None or not callable(getattr(module, "handle_command", None)):
+                module = KakaoMemoModule(self.env, transport=self.transport, now_fn=self.now_fn,
+                                         log=self.log, resolver=self.resolver,
+                                         save_env=self._save_memo_env)
+            else:
+                # /setkey kakao_memo · 자동 갱신 직후 재시작 없이 새 토큰을 쓰도록 env 사본을 최신화한다.
+                module.env = dict(self.env)
+                module.save_env = self._save_memo_env
+            return module.handle_command(arg, self.module_cfg("kakao_memo"))
+
         def task(arg: str) -> str:
             return self.handle_task(arg)
 
         return {"status": status, "digest": digest, "ddalkak": ddalkak,
                 "check": check, "pause": pause, "resume": resume,
                 "ask": ask, "handoff": handoff, "toggle": toggle,
-                "setkey": setkey_cmd, "place": place, "task": task, "update": self.handle_update,
+                "setkey": setkey_cmd, "place": place, "memo": memo, "task": task, "update": self.handle_update,
                 "task_status": task_status, "setkey_status": setkey_status}
 
     # ---------------------------------------------------------------- /update 자체 업데이트
