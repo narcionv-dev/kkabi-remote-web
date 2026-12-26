@@ -458,10 +458,47 @@ class SubprocessRunner(Runner):
             return CommandResult(-1, "", type(exc).__name__)
 
 
-def build_profile_command(profile: str, edited_paths: Sequence[str]) -> Optional[List[str]]:
+def _pick_unittest_start_dir(edited_paths: Sequence[str], work_dir: Any) -> str:
+    """편집 경로의 상위 디렉터리 중 `test_*.py` 가 있는 곳을 `unittest discover -s` 시작점으로.
+
+    예: `tools/s21-worker/modules/rate_watch.py` 를 고쳤고 `tools/s21-worker/test_*.py` 가 있으면
+    `tools/s21-worker` 를 돌려준다(레포 루트에서 `-s .` 로 돌리면 `Ran 0 tests` exit 5 로 거부되던 것 보완).
+    기본은 `.` (기존 동작 유지). 상대 경로만 계산하고 `work_dir` 밖(심볼릭 링크 포함)은 거부한다.
+    """
+    if work_dir is None:
+        return "."
+    try:
+        root = Path(work_dir).resolve()
+    except OSError:
+        return "."
+    for raw in edited_paths or ():
+        if not isinstance(raw, str):
+            continue
+        parts = [part for part in raw.strip().replace("\\", "/").split("/") if part and part != "."]
+        if not parts or ".." in parts:
+            continue
+        # 파일이 있는 폴더부터 루트 쪽으로 올라가며 test_*.py 가 있는 가장 가까운 디렉터리.
+        for depth in range(len(parts) - 1, 0, -1):
+            rel_dir = "/".join(parts[:depth])
+            try:
+                candidate = (root / rel_dir).resolve()
+                candidate.relative_to(root)
+            except (OSError, ValueError):
+                continue
+            try:
+                if candidate.is_dir() and any(candidate.glob("test_*.py")):
+                    return rel_dir
+            except OSError:
+                continue
+    return "."
+
+
+def build_profile_command(profile: str, edited_paths: Sequence[str], *,
+                          work_dir: Any = None) -> Optional[List[str]]:
     """하드코딩된 안전 프로파일의 argv 를 만든다 (알 수 없으면 거부, 실행할 것 없으면 None)."""
     if profile == "python_unittest":
-        return ["python3", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"]
+        start_dir = _pick_unittest_start_dir(edited_paths, work_dir)
+        return ["python3", "-m", "unittest", "discover", "-s", start_dir, "-p", "test_*.py"]
     if profile == "py_compile":
         py_files = [p for p in edited_paths if p.endswith(".py")]
         if not py_files:
@@ -1342,7 +1379,7 @@ class MiniCoder:
             return _block(final_findings, "final")
 
         # 7) 검증 게이트 (하드코딩 프로파일만, shell=False)
-        argv = build_profile_command(profile, edited_paths)
+        argv = build_profile_command(profile, edited_paths, work_dir=work_dir)
         test_note = profile if argv is not None else "py_compile(대상 없음)"
         if argv is not None:
             result = self.runner.run(argv, cwd=str(work_dir), timeout=timeout)

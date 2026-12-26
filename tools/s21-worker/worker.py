@@ -7,6 +7,10 @@
 - 선택적 안전 자동 업데이트 (기본 비활성, auto_update.py).
 - 선택적 텔레그램 자체 업데이트 (/update [check|apply] — 기본 비활성, modules/self_update.py).
   ff-only pull → unittest 통과 시 `os.execv` 로 같은 인자·환경에서 스스로 재시작.
+- 단일 실행 락 (instance_lock.py) — base_dir/worker.lock 에 flock(LOCK_EX|LOCK_NB).
+  이미 다른 인스턴스가 실행 중이면 안내 로그만 남기고 즉시 exit 0. `--status` 는 락 없이 조회.
+- 선택적 워커 건강·로그 정리 (modules/worker_health.py, 기본 비활성) — worker.log copytruncate 회전,
+  디스크 여유·메모리 RSS 경고(쿨다운 6시간 · 0토큰 · 네트워크 0회).
 - 선택적 원격 스위치 (기본 비활성, remote_config.py) — 공개 remote-config.json 의 허용 키만 반영.
 - 선택적 AI 브리지 경로: `ask_llm` / `handoff` (기본 비활성 — LLM_API_KEY·HANDOFF_ENABLED 설정 시에만).
 - 상태는 state.json 에 atomic write. `WORKER_TRIGGER_ENABLED=false` 는 건드리지 않는다
@@ -58,6 +62,8 @@ from modules.self_update import SelfUpdate
 from modules.site_health import SiteHealthModule, check_single_url
 from modules.junior_news import JuniorNewsModule
 from modules.web_qa import WebQaModule
+from modules.worker_health import WorkerHealthModule
+from instance_lock import InstanceLock, busy_message, lock_path_for
 
 VERSION = "2.1.1"
 KST = timezone(timedelta(hours=9))
@@ -207,8 +213,10 @@ class Worker:
                  sleep_fn: Optional[Callable[[float], None]] = None,
                  resolver: Any = None,
                  log: Optional[Callable[[str], None]] = None,
-                 dry_run: bool = False) -> None:
+                 dry_run: bool = False,
+                 instance_lock: Any = None) -> None:
         self.config = config
+        self.instance_lock = instance_lock
         self.env = env
         self.base_dir = Path(base_dir)
         self.state_path = Path(state_path) if state_path else self.base_dir / "state.json"
@@ -365,6 +373,7 @@ class Worker:
             "web_qa": WebQaModule(self.env, **common),
             "rate_watch": RateWatchModule(self.env, **common),
             "mark_watch": MarkWatchModule(self.env, **common),
+            "worker_health": WorkerHealthModule(self.env, base_dir=self.base_dir, **common),
         }
 
     def _build_llm_client(self) -> Optional[llm_client.LLMClient]:
@@ -1052,14 +1061,29 @@ class Worker:
         argv = self.restart_argv()
         script = Path(argv[1]).name if len(argv) > 1 else ""
         self.log(f"[INFO] self-update: restarting worker (execv {Path(argv[0]).name} {script})")
+        lock = getattr(self, "instance_lock", None)
+        if lock is not None:
+            # os.execv 는 프로세스 이미지를 바꾸며 CLOEXEC FD 를 커널이 닫는다 —
+            # 명시적으로 먼저 해제해 두고, 새 프로세스가 main() 에서 같은 worker.lock 을
+            # 바로 재획득한다(자기 자신과 데드락 없음).
+            lock.release()
         try:
             self.execv_fn(argv[0], argv)
         except OSError as exc:
             self.log(f"[ERROR] self-update restart failed: {type(exc).__name__}")
             self._emit_out("⚠️ 업데이트는 적용됐어요 · 자동 재시작 실패 — Termux에서 python3 worker.py 를 한 번만 다시 실행해 주세요.")
             self.restart_required = True
+            self._reacquire_instance_lock(lock)
             return EXIT_RESTART_REQUIRED
-        return EXIT_OK  # execv 성공 시 도달하지 않음(테스트용 fake 만 여기 도달)
+        # execv 성공 시에는 돌아오지 않는다(테스트용 fake 만 여기 도달) — 상태 일관성을 위해 재획득.
+        self._reacquire_instance_lock(lock)
+        return EXIT_OK
+
+    def _reacquire_instance_lock(self, lock: Any) -> None:
+        if lock is None:
+            return
+        if not lock.acquire():
+            self.log(f"[WARN] instance_lock reacquire failed (pid={lock.owner_pid})")
 
     def _finish_restart_marker(self) -> None:
         """재시작 직후 첫 루프에서 성공 로그를 남기고 restart_pending 을 지운다."""
@@ -1488,53 +1512,66 @@ def main(argv: Optional[List[str]] = None) -> int:
     state_path = Path(args.state) if args.state else base_dir / "state.json"
     commands_path = Path(args.commands) if args.commands else None
 
-    try:
-        env = parse_env_file(env_path)
-        env.update({str(k): str(v) for k, v in __import__("os").environ.items() if v is not None})
-        config = load_worker_config(config_path)
-    except (StorageError, ConfigError) as exc:
-        print(f"[ERROR] {exc}", flush=True)
-        return EXIT_CONFIG
-
     def log(msg: str) -> None:
         print(msg, flush=True)
 
+    # 단일 실행 락 — `--status`(읽기 전용 조회)는 락 없이도 동작한다.
+    # 이미 다른 인스턴스가 락을 잡고 있으면 안내 로그만 남기고 즉시 exit 0
+    # (텔레그램 알림 X · getUpdates 409/중복 응답 영구 차단 · state.json 동시 쓰기 0).
+    lock: Optional[InstanceLock] = None
+    if not args.status:
+        lock = InstanceLock(lock_path_for(base_dir))
+        if not lock.acquire():
+            log(busy_message(lock.owner_pid))
+            return EXIT_OK
     try:
-        worker = Worker(
-            config, env, base_dir, state_path=state_path, commands_path=commands_path,
-            env_path=env_path, log=log, dry_run=args.dry_run,
-        )
-    except Exception as exc:
-        # 자체 업데이트 재시작 직후 새 코드가 시작에 실패한 경우 — 안내 로그 남기고 종료.
-        redactor = SecretRedactor(collect_env_secrets(env))
-        print(f"[ERROR] startup failed: {type(exc).__name__}: {redactor.redact(str(exc))}", flush=True)
-        print("[ERROR] worker 를 시작하지 못했어요 — worker.log 확인 후 Termux에서 python3 worker.py 로 다시 실행해 주세요.", flush=True)
-        return EXIT_RUNTIME
-
-    if args.status:
-        print(worker.status_text())
-        return EXIT_OK
-
-    if args.once:
         try:
-            worker.run_once(poll_telegram=False)
+            env = parse_env_file(env_path)
+            env.update({str(k): str(v) for k, v in __import__("os").environ.items() if v is not None})
+            config = load_worker_config(config_path)
+        except (StorageError, ConfigError) as exc:
+            print(f"[ERROR] {exc}", flush=True)
+            return EXIT_CONFIG
+
+        try:
+            worker = Worker(
+                config, env, base_dir, state_path=state_path, commands_path=commands_path,
+                env_path=env_path, log=log, dry_run=args.dry_run, instance_lock=lock,
+            )
         except Exception as exc:
-            safe_message = worker.redactor.redact(str(exc))
-            print(f"[ERROR] {type(exc).__name__}: {safe_message}", flush=True)
+            # 자체 업데이트 재시작 직후 새 코드가 시작에 실패한 경우 — 안내 로그 남기고 종료.
+            redactor = SecretRedactor(collect_env_secrets(env))
+            print(f"[ERROR] startup failed: {type(exc).__name__}: {redactor.redact(str(exc))}", flush=True)
+            print("[ERROR] worker 를 시작하지 못했어요 — worker.log 확인 후 Termux에서 python3 worker.py 로 다시 실행해 주세요.", flush=True)
             return EXIT_RUNTIME
-        return EXIT_RESTART_REQUIRED if (worker.restart_required or worker.restart_requested) else EXIT_OK
 
-    stop = {"flag": False}
+        if args.status:
+            print(worker.status_text())
+            return EXIT_OK
 
-    def _handle_signal(signum, _frame):  # noqa: ANN001
-        stop["flag"] = True
+        if args.once:
+            try:
+                worker.run_once(poll_telegram=False)
+            except Exception as exc:
+                safe_message = worker.redactor.redact(str(exc))
+                print(f"[ERROR] {type(exc).__name__}: {safe_message}", flush=True)
+                return EXIT_RUNTIME
+            return EXIT_RESTART_REQUIRED if (worker.restart_required or worker.restart_requested) else EXIT_OK
 
-    try:
-        signal.signal(signal.SIGTERM, _handle_signal)
-        signal.signal(signal.SIGINT, _handle_signal)
-    except (ValueError, OSError):
-        pass
-    return worker.run_forever(stop_flag=lambda: stop["flag"])
+        stop = {"flag": False}
+
+        def _handle_signal(signum, _frame):  # noqa: ANN001
+            stop["flag"] = True
+
+        try:
+            signal.signal(signal.SIGTERM, _handle_signal)
+            signal.signal(signal.SIGINT, _handle_signal)
+        except (ValueError, OSError):
+            pass
+        return worker.run_forever(stop_flag=lambda: stop["flag"])
+    finally:
+        if lock is not None:
+            lock.release()
 
 
 if __name__ == "__main__":

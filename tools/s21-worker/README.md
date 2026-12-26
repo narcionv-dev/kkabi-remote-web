@@ -472,3 +472,28 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
 - **`update.sh`** (Termux 1회 실행으로 첫 `git` 클론과 `~/s21-worker` 를 연결):
   `bash tools/s21-worker/update.sh [--repo-dir DIR] [--worker-dir DIR] [--no-restart]` — fetch → ff-only pull → 코드 복사(보호 파일 제외) → unittest(실패 시 reset --hard + 원복, 재시작 안 함) → 기존 worker PID(SIGTERM→최대 30s→SIGKILL) 확인 후 `nohup python3 worker.py` 1개 기동. `run_watchdog.py` 가 보이면 watchdog 재기동을 기다립니다.
 - 테스트: `test_self_update.py` 41개 추가 → 전체 **625**개.
+
+---
+
+## 14. 워커 건강·로그 정리 + 단일 실행 락 (`modules/worker_health.py` · `instance_lock.py`)
+
+**단일 실행 락(항상 켜짐)**: `worker.py` 를 시작하면 `base_dir/worker.lock` 에 `fcntl.flock(LOCK_EX | LOCK_NB)` 를 잡습니다. 이미 다른 인스턴스가 실행 중이면 `[WARN] another s21-worker instance is running (pid=...) — exiting` 로그만 남기고 **즉시 exit 0**(텔레그램 알림 없음 · `getUpdates` 409/중복 응답 · state.json 동시 쓰기 차단). `--status` 는 락 없이 조회 가능합니다. `/update` 자기 재시작(`os.execv`) 때는 락 FD 를 먼저 닫아 새 프로세스가 바로 재획득합니다(자기 데드락 없음). `fcntl` 이 없는 환경에서는 PID 파일 fallback 으로 동작합니다.
+
+**워커 건강 모듈(기본 비활성 · 0토큰 · 외부 네트워크 0회)**:
+
+```json
+"worker_health": {
+  "enabled": false,
+  "interval_seconds": 3600,
+  "log_max_bytes": 5242880,
+  "log_keep_backups": 3,
+  "disk_min_free_mb": 500,
+  "mem_max_mb": 200,
+  "cooldown_seconds": 21600
+}
+```
+
+- `worker.log` 가 `log_max_bytes`(기본 5 MB)를 초과하면 **copytruncate** 회전(내용을 `worker.log.1` 로 복사 후 원본 truncate) — `nohup python3 worker.py >> worker.log` 열린 append 핸들과 호환. 백업은 `log_keep_backups`(기본 3)개까지 유지합니다.
+- 디스크 여유(`shutil.disk_usage`) < `disk_min_free_mb`(기본 500 MB) 또는 현재 프로세스 RSS(`/proc/self/status` VmRSS) > `mem_max_mb`(기본 200 MB) 이면 텔레그램 경고. 종류별 `cooldown_seconds`(기본 6시간) 동안 중복 알림을 억제합니다.
+- 미니 코더 `python_unittest` 프로파일은 편집 경로 아래 `test_*.py` 가 있는 디렉터리를 `unittest discover -s` 시작점으로 자동 선택합니다(예: `tools/s21-worker/modules/x.py` 수정 → `-s tools/s21-worker`; 없으면 기존 `.`).
+- 테스트: `test_worker_health.py` 37개 + `test_mini_coder.py` 회귀 1개 추가 → 전체 **687**개.

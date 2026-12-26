@@ -176,6 +176,15 @@
       "request_timeout_seconds": 15,
       "max_redirects": 3,
       "max_alerts_per_poll": 10
+    },
+    "worker_health": {
+      "enabled": false,
+      "interval_seconds": 3600,
+      "log_max_bytes": 5242880,
+      "log_keep_backups": 3,
+      "disk_min_free_mb": 500,
+      "mem_max_mb": 200,
+      "cooldown_seconds": 21600
     }
   },
   "security": {

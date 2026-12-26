@@ -92,7 +92,8 @@ echo "🔀 HEAD: ${PREV_HEAD:0:7} → ${NEW_HEAD:0:7}"
 is_protected() {
   local rel="$1" name="${1##*/}"
   case "$name" in
-    .env|config.json|state.json|state.json.corrupt|commands.json|auto_update_state.json|worker.log|worker.pid|remote-config.json) return 0 ;;
+    .env|config.json|state.json|state.json.corrupt|commands.json|auto_update_state.json|worker.log|worker.pid|worker.lock|remote-config.json) return 0 ;;
+    worker.log.*) return 0 ;;
     .env.*) if [ "$name" = ".env.example" ]; then return 1; else return 0; fi ;;
     *.log|*.pyc) return 0 ;;
   esac

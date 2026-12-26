@@ -53,6 +53,7 @@ PROTECTED_NAMES = frozenset({
     "auto_update_state.json",
     "worker.log",
     "worker.pid",
+    "worker.lock",
     "remote-config.json",
 })
 PROTECTED_SUFFIXES = (".log", ".pyc")
@@ -171,6 +172,9 @@ def is_protected_relative(rel_posix: str) -> bool:
     if name.startswith(".env.") and name != ".env.example":
         return True
     if name.endswith(PROTECTED_SUFFIXES):
+        return True
+    # worker.log.1 · worker.log.2 … (워커 건강 모듈의 copytruncate 백업)
+    if name.startswith("worker.log.") and name[len("worker.log."):].isdigit():
         return True
     if any(part == "__pycache__" or part.startswith(".update-") for part in parts):
         return True
