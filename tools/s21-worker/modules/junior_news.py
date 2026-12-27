@@ -4,7 +4,7 @@
 매일 07:00 KST 1회(1일 1회):
   ① 공개 RSS 수집 — allow_hosts 화이트리스트 + security.validate_public_url SSRF 가드
   ② 내장 정적 역사 샘플 + 수집 기사로 일간 이슈 JSON(issues/YYYY-MM-DD.json) 초안 생성
-     (answer_key 는 문제와 분리된 최상위 키 — 날짜별 조회·재채점용)
+     (정답 answer_key 는 공개 산출물과 분리 — 비공개 로컬 state.answer_keys 에만 날짜별 보관해 재채점용)
   ③ 경량 SVG 카드(<=200KB, XML 이스케이프) 생성
   ④ Draft PR 페이로드 빌더 — 실제 git/PR 제출은 주입된 어댑터만 수행, 기본 dry-run
 
@@ -78,9 +78,11 @@ RECENT_ISSUES_MAX = 14
 REVIEW_IMPORTANT_KEYWORDS = ("최초", "발사", "발견", "발표", "개발", "세계", "역사", "우주",
                              "수상", "신기록", "오픈", "공개", "계약", "돌파")
 REVIEW_FALLBACK_DISTRACTORS = ("오늘의 날씨와 기온 안내", "이번 주 점심 급식 메뉴", "주말 숙제와 준비물 목록")
+MAX_STORED_ANSWER_KEYS = 30  # 비공개 로컬 state 에 보관하는 날짜별 정답지 상한(최근 30회)
 
-# 학교명 패턴 — '학교'·'초/중/고' 같은 일반어는 건드리지 않아 오탐을 줄인다.
-SCHOOL_TERM_PATTERN = re.compile(r"(?:초등학교|중학교|고등학교|유치원|어린이집)")
+# 학교명 패턴 — '초등학교' 같은 일반어 단독은 막지 않고(수집률 보호), 앞에 이름이 붙은
+# 실제 학교명(예: '햇살초등학교')만 차단한다. 특정 학교명은 config.blocked_terms 로도 막는다.
+SCHOOL_TERM_PATTERN = re.compile(r"[가-힣]{2,}(?:초등학교|중학교|고등학교|유치원|어린이집)")
 
 DEFAULT_START = (7, 0)      # 07:00 KST
 DEFAULT_DEADLINE = (7, 25)  # 07:25 KST
@@ -1541,6 +1543,39 @@ def get_answer_key(issue: Dict[str, Any], date_str: Optional[str] = None) -> Dic
     return key
 
 
+def store_answer_key(state: Dict[str, Any], answer_key: Any) -> Dict[str, Any]:
+    """정답지를 공개 산출물(HTML·JSON·PR·텔레그램) 밖, 비공개 로컬 state 에만 보관한다.
+
+    `state["answer_keys"] = {date: answer_key}` — 날짜별 재채점용으로 최근
+    MAX_STORED_ANSWER_KEYS(30)건만 남기고 오래된 날짜부터 버린다.
+    """
+    if not isinstance(answer_key, dict) or not isinstance(answer_key.get("answers"), dict):
+        raise AnswerKeyError("answer_key 형식이 올바르지 않습니다")
+    date_str = answer_key.get("date")
+    if not isinstance(date_str, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+        raise AnswerKeyError("answer_key.date 가 YYYY-MM-DD 가 아닙니다")
+    keys = state.get("answer_keys")
+    if not isinstance(keys, dict):
+        keys = {}
+    keys[date_str] = copy.deepcopy(answer_key)
+    for old_date in sorted(keys)[:-MAX_STORED_ANSWER_KEYS]:
+        keys.pop(old_date, None)
+    state["answer_keys"] = keys
+    return state
+
+
+def get_stored_answer_key(state: Dict[str, Any], date_str: str) -> Dict[str, Any]:
+    """비공개 로컬 state 에 보관한 날짜별 정답지 조회 — 재채점 전용(공개 출력에 넣지 않는다)."""
+    _validate_date(date_str)
+    keys = state.get("answer_keys") if isinstance(state, dict) else None
+    key = keys.get(date_str) if isinstance(keys, dict) else None
+    if not isinstance(key, dict) or not isinstance(key.get("answers"), dict):
+        raise AnswerKeyError("answer_key 가 없습니다")
+    if key.get("date") != date_str:
+        raise AnswerKeyError("answer_key 날짜가 이슈 날짜와 다릅니다")
+    return copy.deepcopy(key)
+
+
 def grade_answer(issue: Dict[str, Any], question_id: str, response: Any, *,
                  date_str: Optional[str] = None) -> Dict[str, Any]:
     """서버 재채점용 — 객관식(index 또는 보기 텍스트)·OX(bool 또는 'O'/'X') 채점."""
@@ -1702,7 +1737,7 @@ def _build_pr_body(issue: Dict[str, Any], *, max_bytes: int = PR_BODY_MAX_BYTES)
         joke_line,
         f"- 수집 출처: {source_names}",
         f"- image_mode: `{issue.get('image_mode')}` (자체 경량 SVG 카드 ≤200KB, 외부 이미지 URL 없음)",
-        f"- 정답지: Worker KV 전용(공개 저장소 JSON·PR에는 미포함)",
+        f"- 정답지: 비공개 Worker 상태 전용(공개 저장소 JSON·PR에는 미포함)",
         "",
         "⚠️ 초안입니다. 검수 후 병합해 주세요. `main` 직접 푸시 없음(Draft PR 전용).",
     ])
@@ -1717,7 +1752,7 @@ def build_pr_payload(issue: Dict[str, Any], *, repo: str, base_branch: str = "ma
     """Draft PR 페이로드(순수 dict) — 네트워크/ git 호출 없음.
 
     공개 파일(`issues/*.json`)에는 정답 없는 공개 이슈만 넣고, 정답지는
-    `answer_key` 키로만 별도 전달한다(Worker KV 저장용 — files/PR 본문 미포함).
+    `answer_key` 키로만 별도 전달한다(비공개 로컬 state 저장용 — files/PR 본문 미포함).
     """
     date_str = _validate_date(issue.get("date"))
     head = head_branch if head_branch is not None else f"{head_prefix}{date_str}"
@@ -1751,7 +1786,7 @@ def build_pr_payload(issue: Dict[str, Any], *, repo: str, base_branch: str = "ma
         "public_issue": copy.deepcopy(public_issue),  # 2단계 HTML 렌더링용 공개 사본(정답 없음)
         "answer_key": copy.deepcopy(issue.get("answer_key")),
         "meta": {"date": date_str, "issue_no": issue.get("issue_no"),
-                 "image_mode": issue.get("image_mode"), "answer_key_target": "worker_kv"},
+                 "image_mode": issue.get("image_mode"), "answer_key_target": "local_state"},
     }
 
 
@@ -1912,6 +1947,25 @@ class GitHubPrAdapter:
         if "answer_key" in text.lower():
             raise IssueValidationError(f"공개 금지 키(answer_key)가 {rel_path} 에 있어 Draft PR 을 중단합니다")
 
+    def _cleanup_failed_attempt(self, repo_dir: Path) -> None:
+        """실패·건너뜀 뒤 작업 트리를 되돌리고 base 브랜치로 복귀한다(best-effort).
+
+        `git status --porcelain` 게이트가 미커밋 변경으로 다음 날 실행까지 영구 거부하지 않도록
+        추적 파일의 변경·스테이징을 되돌리고, 이번 시도에서 새로 만든 추적되지 않은 파일을
+        지운다(시작 전 깨끗한 작업 트리를 이미 확인했다). 정리 실패가 원래 오류를 가리지
+        않도록 각 명령의 실패는 삼킨다.
+        """
+        for args in (
+            self._git(repo_dir, "checkout", "--", "."),
+            self._git(repo_dir, "reset", "--hard", "HEAD"),
+            self._git(repo_dir, "clean", "-fd"),
+            self._git(repo_dir, "checkout", self.base_branch),
+        ):
+            try:
+                self._run(args)
+            except Exception:  # noqa: BLE001 — 정리 실패가 원래 오류를 가리지 않는다
+                pass
+
     # -- 제출 -----------------------------------------------------------------
 
     def open_draft_pr(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1955,54 +2009,60 @@ class GitHubPrAdapter:
         # 2) 브랜치 생성/체크아웃
         self._run_checked("git checkout", self._git(self.repo_dir, "checkout", "-B", branch))
 
-        # 3) HTML 렌더링 + 전날 호 아카이브 이동
-        issue_no = meta.get("issue_no")
-        if isinstance(issue_no, bool) or not isinstance(issue_no, int):
-            issue_no = None
-        result = apply_issue_to_repo_dir(
-            self.repo_dir, public_issue, issue_number=issue_no,
-            max_archive_links=self.max_archive_links, blocked_terms=self.blocked_terms)
-        files = [str(f) for f in (result.get("files") or [])]
-        if not result.get("changed") or not files:
-            return {"dry_run": False, "draft": True, "skipped": result.get("status"),
-                    "url": None, "pr_url": None, "branch": branch, "head": branch,
-                    "files": [], "issue_date": date_str, "issue_number": result.get("issue_number")}
+        try:
+            # 3) HTML 렌더링 + 전날 호 아카이브 이동
+            issue_no = meta.get("issue_no")
+            if isinstance(issue_no, bool) or not isinstance(issue_no, int):
+                issue_no = None
+            result = apply_issue_to_repo_dir(
+                self.repo_dir, public_issue, issue_number=issue_no,
+                max_archive_links=self.max_archive_links, blocked_terms=self.blocked_terms)
+            files = [str(f) for f in (result.get("files") or [])]
+            if not result.get("changed") or not files:
+                self._cleanup_failed_attempt(self.repo_dir)
+                return {"dry_run": False, "draft": True, "skipped": result.get("status"),
+                        "url": None, "pr_url": None, "branch": branch, "head": branch,
+                        "files": [], "issue_date": date_str, "issue_number": result.get("issue_number")}
 
-        # 4) 변경 파일에 공개 금지 키(answer_key) 미포함 검증
-        for rel in files:
-            path = (self.repo_dir / rel).resolve()
-            if self.repo_dir.resolve() not in path.parents:
-                raise JuniorNewsError("변경 파일 경로가 저장소 밖입니다")
-            text = path.read_text(encoding="utf-8")
-            self._assert_no_answer_key(text, rel)
-            if rel == "index.html":
-                html_problems = check_public_html(text, blocked_terms=self.blocked_terms)
-                if html_problems:
-                    raise IssueValidationError("; ".join(html_problems[:3]))
+            # 4) 변경 파일에 공개 금지 키(answer_key) 미포함 검증
+            for rel in files:
+                path = (self.repo_dir / rel).resolve()
+                if self.repo_dir.resolve() not in path.parents:
+                    raise JuniorNewsError("변경 파일 경로가 저장소 밖입니다")
+                text = path.read_text(encoding="utf-8")
+                self._assert_no_answer_key(text, rel)
+                if rel == "index.html":
+                    html_problems = check_public_html(text, blocked_terms=self.blocked_terms)
+                    if html_problems:
+                        raise IssueValidationError("; ".join(html_problems[:3]))
 
-        # 5) add → commit → push
-        self._run_checked("git add", self._git(self.repo_dir, "add", "--", *files))
-        archived = result.get("archived") if isinstance(result.get("archived"), dict) else None
-        archived_note = f" + {archived.get('date')} 호 아카이브" if archived and archived.get("created") else ""
-        commit_msg = f"feat: 주니어 오늘 신문 {date_str} 제{result.get('issue_number')}호 발행{archived_note}"
-        self._run_checked("git commit", self._git(self.repo_dir, "commit", "-m", commit_msg))
-        self._run_checked("git push", self._git(self.repo_dir, "push", "-u", "origin", branch))
+            # 5) add → commit → push
+            self._run_checked("git add", self._git(self.repo_dir, "add", "--", *files))
+            archived = result.get("archived") if isinstance(result.get("archived"), dict) else None
+            archived_note = f" + {archived.get('date')} 호 아카이브" if archived and archived.get("created") else ""
+            commit_msg = f"feat: 주니어 오늘 신문 {date_str} 제{result.get('issue_number')}호 발행{archived_note}"
+            self._run_checked("git commit", self._git(self.repo_dir, "commit", "-m", commit_msg))
+            self._run_checked("git push", self._git(self.repo_dir, "push", "-u", "origin", branch))
 
-        # 6) gh pr create --draft (merge 명령은 절대 만들지 않는다)
-        title = str(payload.get("title") or f"📰 주니어 오늘 신문 {date_str}")[:120]
-        body = self._build_body(payload, result)
-        gh_args = [self.gh_bin, "pr", "create", "--repo", self.target_repo,
-                   "--base", self.base_branch, "--head", branch, "--draft",
-                   "--title", title, "--body", body]
-        output = self._run_checked("gh pr create", gh_args)
-        match = PR_URL_RE.search(output)
-        if not match:
-            raise JuniorNewsError(self._redact("gh pr create 출력에서 PR URL 을 찾지 못했습니다"))
-        url = match.group(0)
-        return {"dry_run": False, "draft": True, "url": url, "pr_url": url,
-                "branch": branch, "head": branch, "files": files,
-                "issue_date": date_str, "issue_number": result.get("issue_number"),
-                "archived": archived}
+            # 6) gh pr create --draft (merge 명령은 절대 만들지 않는다)
+            title = str(payload.get("title") or f"📰 주니어 오늘 신문 {date_str}")[:120]
+            body = self._build_body(payload, result)
+            gh_args = [self.gh_bin, "pr", "create", "--repo", self.target_repo,
+                       "--base", self.base_branch, "--head", branch, "--draft",
+                       "--title", title, "--body", body]
+            output = self._run_checked("gh pr create", gh_args)
+            match = PR_URL_RE.search(output)
+            if not match:
+                raise JuniorNewsError(self._redact("gh pr create 출력에서 PR URL 을 찾지 못했습니다"))
+            url = match.group(0)
+            return {"dry_run": False, "draft": True, "url": url, "pr_url": url,
+                    "branch": branch, "head": branch, "files": files,
+                    "issue_date": date_str, "issue_number": result.get("issue_number"),
+                    "archived": archived}
+        except Exception:
+            # 검증·커밋·푸시·PR 생성 실패 시 변경·생성 파일을 정리하고 base 로 복귀한다.
+            self._cleanup_failed_attempt(self.repo_dir)
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -2150,7 +2210,7 @@ class JuniorNewsModule(BaseModule):
             "dry_run": dry_run,
             "url": result.get("url") or result.get("pr_url"),
             "generated_at": issue["generated_at"],
-            "answer_key_kv": True,
+            "answer_key_stored": False,
             "summary": (issue.get("summary_lines") or [""])[0],
             "daily_joke": copy.deepcopy(issue.get("daily_joke")),
             "source_url": _first_source_url(issue),
@@ -2158,6 +2218,12 @@ class JuniorNewsModule(BaseModule):
             "sunday_review": bool(issue.get("sunday_review")),
             "no_new_articles": bool(no_new_articles),
         }
+        # 정답지는 공개 HTML·JSON·PR·텔레그램 어디에도 넣지 않고 비공개 로컬 state 에만 보관한다.
+        try:
+            store_answer_key(state, payload.get("answer_key"))
+            state["last_issue"]["answer_key_stored"] = True
+        except AnswerKeyError as exc:
+            self.log(f"[WARN] junior_news answer_key not stored: {exc}")
         recent = [e for e in (state.get("recent_issues") or [])
                   if isinstance(e, dict) and e.get("date") != today]
         recent.append(_bare_recent_issue(issue))

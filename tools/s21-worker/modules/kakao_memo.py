@@ -131,14 +131,31 @@ def _clean_button_title(value: Any) -> str:
     return " ".join(raw.split())
 
 
-def public_https_url(value: Any, *, resolver: Optional[Callable[[str, int], List[str]]] = None) -> str:
-    """공개 `https://` URL 만 통과시킨다 — http·javascript·비공개 IP·localhost·userinfo·타 포트 차단."""
+def public_https_url(value: Any, *, resolver: Optional[Callable[[str, int], List[str]]] = None,
+                     check_dns: bool = True) -> str:
+    """공개 `https://` URL 만 통과시킨다 — http·javascript·비공개 IP·localhost·userinfo·타 포트 차단.
+
+    - `check_dns=False`: 설정 상수 링크용 정적 검증만(오프라인에서도 DNS 조회로 막히지 않는다).
+      IP 리터럴·localhost·userinfo·비https·443 외 포트 차단은 그대로 유지한다.
+    - `check_dns=True`: DNS 해석 결과까지 검사하고, 해석 실패(빈 목록)는 링크 오류(BAD_LINK)가
+      아니라 네트워크 오류(NETWORK)로 안내한다.
+    """
     raw = str(value if value is not None else "").strip()
     try:
-        return validate_public_url(
-            raw, None, resolver=resolver, require_allowlist=False, check_dns=True,
+        normalized = validate_public_url(
+            raw, None, resolver=resolver, require_allowlist=False, check_dns=False,
         )
     except SSRFBlocked:
+        raise KakaoMemoError("BAD_LINK", _MSG_BAD_LINK) from None
+    if not check_dns:
+        return normalized
+    try:
+        return validate_public_url(
+            normalized, None, resolver=resolver, require_allowlist=False, check_dns=True,
+        )
+    except SSRFBlocked as exc:
+        if str(exc).startswith("could not resolve host"):
+            raise KakaoMemoError("NETWORK", _MSG_NETWORK) from None
         raise KakaoMemoError("BAD_LINK", _MSG_BAD_LINK) from None
 
 
@@ -146,12 +163,21 @@ def build_text_template(text: Any, *, web_url: Optional[str] = None,
                         button_title: Any = DEFAULT_BUTTON_TITLE,
                         resolver: Optional[Callable[[str, int], List[str]]] = None,
                         default_web_url: Any = DEFAULT_WEB_URL) -> Dict[str, Any]:
-    """카카오 기본 템플릿의 `text` 객체 — text 200자 안전 절단(줄바꿈 보존) · link 공개 https 만."""
+    """카카오 기본 템플릿의 `text` 객체 — text 200자 안전 절단(줄바꿈 보존) · link 공개 https 만.
+
+    호출자가 준 `web_url` 은 DNS 결과까지 검증하고, 설정 상수 링크(default_web_url·
+    DEFAULT_WEB_URL)는 정적 검증만 한다 — 매 `/memo` 마다 developers.kakao.com DNS 를
+    조회해 오프라인에서 BAD_LINK 로 오안내되지 않도록.
+    """
     cleaned = _clean_text(text)
     if not cleaned:
         raise KakaoMemoError("EMPTY_TEXT", USAGE_TEXT)
-    candidate = str(web_url or "").strip() or str(default_web_url or "").strip() or DEFAULT_WEB_URL
-    link_url = public_https_url(candidate, resolver=resolver)
+    explicit = str(web_url or "").strip()
+    if explicit:
+        link_url = public_https_url(explicit, resolver=resolver)
+    else:
+        configured = str(default_web_url or "").strip() or DEFAULT_WEB_URL
+        link_url = public_https_url(configured, resolver=resolver, check_dns=False)
     template: Dict[str, Any] = {
         "object_type": "text",
         "text": truncate_codepoints(cleaned, MAX_TEXT_CHARS),
@@ -183,7 +209,9 @@ def _post_form(url: str, *, headers: Dict[str, str], form: Dict[str, str],
             max_bytes=MAX_RESPONSE_BYTES,
             resolver=resolver,
         )
-    except SSRFBlocked:
+    except SSRFBlocked as exc:
+        if str(exc).startswith("could not resolve host"):
+            raise KakaoMemoError("NETWORK", _MSG_NETWORK) from None
         raise KakaoMemoError("NETWORK", "카카오 API 주소 검증을 통과하지 못해 요청하지 않았어요.") from None
     except NetworkError as exc:
         lowered = str(exc).lower()

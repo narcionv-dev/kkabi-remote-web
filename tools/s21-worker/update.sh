@@ -31,12 +31,32 @@ KILL_WAIT_SECONDS=30
 usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "❌ $*" >&2; exit 1; }
 
+# self_update.py 의 _REF_RE 와 같은 수준의 git ref 검증.
+# '-' 로 시작하는 값을 git 옵션으로 삼키지 못하게 막는다(인자 주입 방지).
+is_valid_ref() {
+  local value="$1"
+  case "$value" in
+    -*) return 1 ;;
+  esac
+  [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$ ]] || return 1
+  case "$value" in
+    *..*|*/|*//*) return 1 ;;
+  esac
+  return 0
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --repo-dir) [ "$#" -ge 2 ] || die "--repo-dir 값이 필요해요"; REPO_DIR="$2"; shift 2 ;;
     --worker-dir) [ "$#" -ge 2 ] || die "--worker-dir 값이 필요해요"; WORKER_DIR="$2"; shift 2 ;;
-    --branch) [ "$#" -ge 2 ] || die "--branch 값이 필요해요"; BRANCH="$2"; shift 2 ;;
-    --remote) [ "$#" -ge 2 ] || die "--remote 값이 필요해요"; REMOTE="$2"; shift 2 ;;
+    --branch)
+      [ "$#" -ge 2 ] || die "--branch 값이 필요해요"
+      is_valid_ref "$2" || die "잘못된 --branch 값: $2 (영문·숫자로 시작하는 64자 이내 ref 만 허용)"
+      BRANCH="$2"; shift 2 ;;
+    --remote)
+      [ "$#" -ge 2 ] || die "--remote 값이 필요해요"
+      is_valid_ref "$2" || die "잘못된 --remote 값: $2 (영문·숫자로 시작하는 64자 이내 ref 만 허용)"
+      REMOTE="$2"; shift 2 ;;
     --no-restart) RESTART=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "알 수 없는 인자: $1 (도움말: --help)" ;;

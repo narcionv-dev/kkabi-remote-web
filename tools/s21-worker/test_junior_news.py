@@ -14,14 +14,15 @@ from modules.base import ModuleConfigError
 from modules.junior_news import (
     AnswerKeyError, DAILY_JOKES, DEFAULT_ALLOW_HOSTS, DEFAULT_FEEDS, DirectMainPushError,
     DISPATCH_PENDING_TEXT, FeedFormatError, HISTORY_SAMPLES, HISTORY_SOURCE_URL, IMAGE_MODE,
-    KST, MAX_SEEN_ARTICLES, JuniorNewsError, JuniorNewsModule, SUNDAY_REVIEW_EDITION,
-    SvgSizeError, XmlSafetyError, build_draft_issue, build_pr_payload, build_sunday_review_quiz,
-    collect_feeds, dispatch_decision, filter_unseen_items, find_blocked_content,
-    find_history_sample, format_dispatch_message, format_dispatch_status, format_live_issue,
-    get_answer_key, grade_answer, is_promotional_title, is_sunday, is_valid_public_url,
-    issue_public_url, load_module_config, normalize_article_title, parse_rss, pick_daily_joke,
-    record_seen_articles, render_svg_card, resolve_dispatch_chat_id, schedule_decision,
-    select_live_items, split_public_issue, sunday_review_window, validate_issue,
+    KST, MAX_SEEN_ARTICLES, MAX_STORED_ANSWER_KEYS, JuniorNewsError, JuniorNewsModule,
+    SUNDAY_REVIEW_EDITION, SvgSizeError, XmlSafetyError, build_draft_issue, build_pr_payload,
+    build_sunday_review_quiz, collect_feeds, dispatch_decision, filter_unseen_items,
+    find_blocked_content, find_history_sample, format_dispatch_message, format_dispatch_status,
+    format_live_issue, get_answer_key, get_stored_answer_key, grade_answer,
+    is_promotional_title, is_sunday, is_valid_public_url, issue_public_url, load_module_config,
+    normalize_article_title, parse_rss, pick_daily_joke, record_seen_articles, render_svg_card,
+    resolve_dispatch_chat_id, schedule_decision, select_live_items, split_public_issue,
+    store_answer_key, sunday_review_window, validate_issue,
 )
 import telegram_bot
 from security import SecurityError
@@ -215,6 +216,57 @@ class JuniorNewsTests(unittest.TestCase):
         self.assertEqual(alerts, [])
         self.assertEqual([r["url"] for r in transport.requests], [FEED_URL])
         self.assertEqual(state["last_issue_date"], TODAY)
+
+    def test_answer_key_stored_only_in_private_state_and_reusable_for_grading(self):
+        world = FeedWorld({FEED_URL: rss_xml(NASA_ITEMS)})
+        now = [kst_ts(hour=7, minute=5)]
+        module, transport, cfg = self._module(world, now)
+        alerts, state = module.check(cfg, {})
+        self.assertEqual(len(alerts), 1)
+        self.assertTrue(state["last_issue"]["answer_key_stored"])
+        self.assertNotIn("answer_key_kv", state["last_issue"])
+        stored = get_stored_answer_key(state, TODAY)
+        self.assertEqual(stored["date"], TODAY)
+        self.assertEqual(sorted(stored["answers"]), ["q1", "q2", "q3", "q4", "q5"])
+        # 공개 산출물(알림·last_issue·recent_issues)에는 정답·해설이 섞이지 않는다
+        public_blob = "\n".join([
+            alerts[0].text,
+            json.dumps(state["last_issue"], ensure_ascii=False),
+            json.dumps(state["recent_issues"], ensure_ascii=False),
+        ])
+        for leaked in ("explanation", "answer_index"):
+            self.assertNotIn(leaked, public_blob)
+        for item in stored["answers"].values():
+            explanation = str(item.get("explanation") or "")
+            if len(explanation) >= 8:
+                self.assertNotIn(explanation, public_blob)
+        # 저장된 정답지로 같은 날 이슈를 재채점할 수 있다
+        issue = build_draft_issue(TODAY, [], sources=[], generated_at=now[0])
+        doc = {"date": TODAY, "quiz": issue["quiz"], "answer_key": stored}
+        q1_answer = stored["answers"]["q1"]
+        self.assertTrue(grade_answer(doc, "q1", q1_answer["answer_index"])["correct"])
+        self.assertFalse(grade_answer(doc, "q1", (q1_answer["answer_index"] + 1) % 4)["correct"])
+        with self.assertRaises(AnswerKeyError):
+            get_stored_answer_key(state, "2026-12-25")
+
+    def test_store_answer_key_validates_and_caps_old_dates(self):
+        state = {}
+        base_day = datetime(2027, 1, 1)
+        for offset in range(MAX_STORED_ANSWER_KEYS + 8):
+            date_str = (base_day + timedelta(days=offset)).strftime("%Y-%m-%d")
+            store_answer_key(state, {"date": date_str, "answers": {"q1": {"answer": offset}}})
+        self.assertEqual(len(state["answer_keys"]), MAX_STORED_ANSWER_KEYS)
+        self.assertNotIn("2027-01-01", state["answer_keys"])
+        newest = (base_day + timedelta(days=MAX_STORED_ANSWER_KEYS + 7)).strftime("%Y-%m-%d")
+        self.assertIn(newest, state["answer_keys"])
+        self.assertEqual(get_stored_answer_key(state, newest)["answers"]["q1"]["answer"],
+                         MAX_STORED_ANSWER_KEYS + 7)
+        with self.assertRaises(AnswerKeyError):
+            store_answer_key(state, {"date": "2027-01-01"})
+        with self.assertRaises(AnswerKeyError):
+            store_answer_key(state, {"date": "bad", "answers": {}})
+        with self.assertRaises(AnswerKeyError):
+            get_stored_answer_key({}, "2027-01-01")
 
     def test_failure_backoff_10_20_then_cutoff_at_0725(self):
         world = FeedWorld({})  # 전부 503
@@ -503,7 +555,7 @@ class JuniorNewsTests(unittest.TestCase):
         self.assertNotIn("explanation", raw_issue)
         self.assertEqual(payload["answer_key"]["date"], DATE)
         self.assertEqual(sorted(payload["answer_key"]["answers"]), ["q1", "q2", "q3", "q4", "q5"])
-        self.assertEqual(payload["meta"]["answer_key_target"], "worker_kv")
+        self.assertEqual(payload["meta"]["answer_key_target"], "local_state")
         index = json.loads(payload["files"]["issues/index.json"])
         self.assertEqual([e["date"] for e in index], [DATE, "2026-12-25"])
         self.assertIn(f"?issue={DATE}", index[0]["url"])
@@ -601,6 +653,23 @@ class JuniorNewsTests(unittest.TestCase):
         self.assertEqual(validate_issue(joke_issue, blocked_terms=["하늘이"]), [])
         # 일반어 '학교'는 차단하지 않는다(오탐 최소화)
         self.assertEqual(find_blocked_content("우리 학교 친구들", ["하늘이"]), [])
+
+    def test_school_name_pattern_blocks_named_schools_not_generic_terms(self):
+        # '초등학교' 같은 일반어 단독은 막지 않는다(수집률 보호)
+        for text in ("초등학교 3학년이 읽기 좋은 과학 뉴스",
+                     "중학교 과학 수업을 공개했어요",
+                     "고등학교 진학 안내",
+                     "유치원과 어린이집 돌봄 소식",
+                     "우리 학교 친구들"):
+            self.assertEqual(find_blocked_content(text), [], text)
+        # 실제 학교명은 계속 차단한다
+        for text in ("햇살초등학교 우주 수업", "서울중학교 급식", "한국고등학교 입학",
+                     "꿈나무유치원 소풍", "무지개어린이집"):
+            hits = find_blocked_content(text)
+            self.assertTrue(any("school name pattern" in h for h in hits), text)
+        # 특정 학교명은 blocked_terms 로도 차단(띄어쓰기 우회 포함, 정규화 비교)
+        hits = find_blocked_content("햇살 초등학교 친구들", ["햇살초등학교"])
+        self.assertTrue(any(h == "blocked term: 햇살초등학교" for h in hits), hits)
 
     def test_blocked_terms_config_validated(self):
         self.assertEqual(load_module_config({})["blocked_terms"], [])
@@ -1140,7 +1209,7 @@ class JuniorNewsTests(unittest.TestCase):
         self.assertEqual(payload["answer_key"]["date"], SUNDAY)
         self.assertEqual(sorted(payload["answer_key"]["answers"]),
                          [q["id"] for q in issue["quiz"]["questions"]])
-        self.assertEqual(payload["meta"]["answer_key_target"], "worker_kv")
+        self.assertEqual(payload["meta"]["answer_key_target"], "local_state")
 
         text = format_dispatch_message(SUNDAY, published=True, url=SUNDAY_PUBLIC_URL,
                                        summary=issue["summary_lines"][0], daily_joke=issue["daily_joke"],
