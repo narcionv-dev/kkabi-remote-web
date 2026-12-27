@@ -127,9 +127,15 @@
       "max_attempts": 3,
       "backoff_seconds": [600, 1200],
       "feeds": [
-        {"id": "nasa", "name": "NASA", "category": "science", "url": "https://www.nasa.gov/feed/"}
+        {"id": "nasa", "name": "NASA", "category": "science", "url": "https://www.nasa.gov/feed/"},
+        {"id": "snexplores", "name": "Science News Explores", "category": "science", "url": "https://www.snexplores.org/feed"},
+        {"id": "kids_donga", "name": "어린이동아", "category": "society", "url": "https://cdn.kids.donga.com/rss/gns_allArticle.xml"},
+        {"id": "kids_hankook", "name": "소년한국일보", "category": "society", "url": "https://www.kidshankook.kr/rss/allArticle.xml"},
+        {"id": "newsforkids", "name": "NewsForKids", "category": "society", "url": "https://newsforkids.net/feed/"},
+        {"id": "esa", "name": "ESA 우주과학", "category": "science", "url": "https://www.esa.int/rssfeed/Our_Activities/Space_Science"},
+        {"id": "sciencedaily", "name": "ScienceDaily", "category": "science", "url": "https://www.sciencedaily.com/rss/top/science.xml"}
       ],
-      "allow_hosts": ["www.nasa.gov", "www.korea.kr", "www.weather.go.kr", "www.kasa.go.kr"],
+      "allow_hosts": ["www.nasa.gov", "science.nasa.gov", "www.snexplores.org", "cdn.kids.donga.com", "kids.donga.com", "www.kidshankook.kr", "newsforkids.net", "www.esa.int", "www.sciencedaily.com", "www.korea.kr", "www.weather.go.kr", "www.kasa.go.kr"],
       "timeout_seconds": 15,
       "max_feed_bytes": 524288,
       "max_items_per_feed": 5,
