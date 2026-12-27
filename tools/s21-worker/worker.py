@@ -746,10 +746,15 @@ class Worker:
         except ModuleError as exc:
             self.log(f"[ERROR] module {name}: {exc}")
             self._record_error(name)
+            # 실패해도 last_run 갱신·저장 — 다음 루프마다 재시도하지 않고 interval 쿨다운 적용.
+            self.state.setdefault("last_run", {})[name] = self.now()
+            self.save()
             return {"module": name, "ok": False, "error": str(exc), "alerts": 0, "delivered": 0}
         except Exception as exc:
             self.log(f"[ERROR] module {name}: {type(exc).__name__}")
             self._record_error(name)
+            self.state.setdefault("last_run", {})[name] = self.now()
+            self.save()
             return {"module": name, "ok": False, "error": type(exc).__name__,
                     "alerts": 0, "delivered": 0}
 
