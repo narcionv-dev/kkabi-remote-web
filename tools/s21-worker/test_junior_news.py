@@ -12,13 +12,14 @@ from xml.etree import ElementTree as ET
 import fakes
 from modules.base import ModuleConfigError
 from modules.junior_news import (
-    AnswerKeyError, DAILY_JOKES, DirectMainPushError, DISPATCH_PENDING_TEXT, FeedFormatError,
-    HISTORY_SAMPLES, HISTORY_SOURCE_URL, IMAGE_MODE, KST, JuniorNewsError, JuniorNewsModule,
-    SUNDAY_REVIEW_EDITION, SvgSizeError, XmlSafetyError, build_draft_issue, build_pr_payload,
-    build_sunday_review_quiz, collect_feeds,
-    dispatch_decision, find_blocked_content, find_history_sample, format_dispatch_message,
-    format_dispatch_status, get_answer_key, grade_answer, is_sunday, is_valid_public_url,
-    issue_public_url, load_module_config, parse_rss, pick_daily_joke, render_svg_card,
+    AnswerKeyError, DAILY_JOKES, DEFAULT_ALLOW_HOSTS, DEFAULT_FEEDS, DirectMainPushError,
+    DISPATCH_PENDING_TEXT, FeedFormatError, HISTORY_SAMPLES, HISTORY_SOURCE_URL, IMAGE_MODE,
+    KST, MAX_SEEN_ARTICLES, JuniorNewsError, JuniorNewsModule, SUNDAY_REVIEW_EDITION,
+    SvgSizeError, XmlSafetyError, build_draft_issue, build_pr_payload, build_sunday_review_quiz,
+    collect_feeds, dispatch_decision, filter_unseen_items, find_blocked_content,
+    find_history_sample, format_dispatch_message, format_dispatch_status, get_answer_key,
+    grade_answer, is_sunday, is_valid_public_url, issue_public_url, load_module_config,
+    normalize_article_title, parse_rss, pick_daily_joke, record_seen_articles, render_svg_card,
     resolve_dispatch_chat_id, schedule_decision, split_public_issue, sunday_review_window,
     validate_issue,
 )
@@ -46,6 +47,28 @@ NASA_ITEMS = [
 GAME_ITEM = {"feed_id": "game", "category": "game", "source_name": "게임 공식",
              "title": "새 시즌 패치노트 공개", "link": "https://www.nasa.gov/game-patch/",
              "summary": "새 시즌이 시작된다."}
+
+DONGA_FEED_URL = "https://cdn.kids.donga.com/rss/gns_allArticle.xml"
+DONGA_FEED = {"id": "kids_donga", "name": "어린이동아", "category": "society", "url": DONGA_FEED_URL}
+DONGA_ALLOW = ["www.nasa.gov", "science.nasa.gov", "cdn.kids.donga.com", "kids.donga.com"]
+DONGA_ITEMS = [
+    {"title": "초등학생이 만든 태양광 자동차", "link": "https://kids.donga.com/news/articleView.html?idxno=170001",
+     "summary": "초등학생들이 태양광 자동차를 직접 만들었다."},
+    {"title": "겨울방학 별자리 관측 안내", "link": "https://kids.donga.com/news/articleView.html?idxno=170002",
+     "summary": "겨울방학 동안 볼 수 있는 별자리를 소개한다."},
+]
+
+
+class RaisingAdapter:
+    """제출 실패 시뮬레이션 — open_draft_pr 이 예외를 던진다."""
+
+    def __init__(self, exc_type=RuntimeError):
+        self.calls = 0
+        self.exc_type = exc_type
+
+    def open_draft_pr(self, payload):
+        self.calls += 1
+        raise self.exc_type("submit failed")
 
 
 def sunday_recent_issues():
@@ -1235,6 +1258,170 @@ class JuniorNewsTests(unittest.TestCase):
         live_after = (live_lock.exists(),
                       live_lock.read_text(encoding="utf-8") if live_lock.exists() else None)
         self.assertEqual(live_before, live_after)
+    # ------------------------------------------------------------- 날짜 간 중복 차단·피드 확장
+
+    def _dedup_module(self, world, now_box, adapter, cfg_extra=None):
+        transport = fakes.FakeTransport(world.handler)
+        module = JuniorNewsModule({}, transport=transport, now_fn=lambda: now_box[0],
+                                  log=lambda m: None, resolver=fakes.public_resolver,
+                                  pr_adapter=adapter)
+        cfg = {"enabled": True, "feeds": [FEEDS[0], DONGA_FEED], "allow_hosts": DONGA_ALLOW,
+               "dry_run": False}
+        if cfg_extra:
+            cfg.update(cfg_extra)
+        return module, cfg
+
+    def _issue_from_adapter(self, adapter, date_str=TODAY):
+        return json.loads(adapter.calls[-1]["files"][f"issues/{date_str}.json"])
+
+    def test_seen_url_and_title_dedup_skips_nasa_and_fills_from_next_feed(self):
+        # NASA 1번 기사는 어제 그대로(URL 일치), 2번 기사는 링크만 다르고 제목이 같은 재전송(제목 일치)
+        nasa_feed = rss_xml([
+            NASA_ITEMS[0],
+            {"title": "  화성 로버가,  아침 온도를 쟀다! ", "link": "https://www.nasa.gov/mars-weather/?utm=1",
+             "summary": NASA_ITEMS[1]["summary"]},
+        ])
+        world = FeedWorld({FEED_URL: nasa_feed, DONGA_FEED_URL: rss_xml(DONGA_ITEMS)})
+        now = [kst_ts(hour=7, minute=5)]
+        adapter = FakeAdapter()
+        module, cfg = self._dedup_module(world, now, adapter)
+        state = {
+            "seen_article_urls": [NASA_ITEMS[0]["link"]],
+            "seen_article_titles": [normalize_article_title(NASA_ITEMS[1]["title"])],
+        }
+        alerts, state = module.check(cfg, state)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(len(adapter.calls), 1)
+        issue = self._issue_from_adapter(adapter)
+        self.assertNotIn("no_new_articles", issue)
+        sections = {s["id"]: s["articles"] for s in issue["sections"]}
+        self.assertEqual(sections["science"], [])  # 어제 나간 NASA 기사는 재탕하지 않는다
+        self.assertEqual([a["source_urls"][0] for a in sections["society"]],
+                         [i["link"] for i in DONGA_ITEMS])  # 2번 어린이 피드로 오늘 호를 채움
+        self.assertEqual([s["id"] for s in issue["sources"]], ["kids_donga"])
+        self.assertNotIn("nasa.gov", json.dumps(issue, ensure_ascii=False))
+        # 발행 성공 후 오늘 채택한 기사만 seen 에 추가(기존 기록 유지)
+        self.assertEqual(state["seen_article_urls"],
+                         [NASA_ITEMS[0]["link"]] + [i["link"] for i in DONGA_ITEMS])
+        self.assertEqual(state["seen_article_titles"],
+                         [normalize_article_title(NASA_ITEMS[1]["title"])]
+                         + [normalize_article_title(i["title"]) for i in DONGA_ITEMS])
+        self.assertIs(state["last_issue"]["no_new_articles"], False)
+        self.assertIs(state["history"][-1]["no_new_articles"], False)
+
+    def test_partial_new_articles_keep_feed_order_and_fill_from_next_feed(self):
+        world = FeedWorld({FEED_URL: rss_xml(NASA_ITEMS), DONGA_FEED_URL: rss_xml(DONGA_ITEMS)})
+        now = [kst_ts(hour=7, minute=5)]
+        adapter = FakeAdapter()
+        module, cfg = self._dedup_module(world, now, adapter)
+        state = {"seen_article_urls": [NASA_ITEMS[0]["link"]],
+                 "seen_article_titles": [normalize_article_title(NASA_ITEMS[0]["title"])]}
+        alerts, state = module.check(cfg, state)
+        self.assertEqual(len(alerts), 1)
+        issue = self._issue_from_adapter(adapter)
+        sections = {s["id"]: s["articles"] for s in issue["sections"]}
+        self.assertEqual([a["source_urls"][0] for a in sections["science"]], [NASA_ITEMS[1]["link"]])
+        self.assertEqual([a["source_urls"][0] for a in sections["society"]],
+                         [i["link"] for i in DONGA_ITEMS])
+        self.assertEqual([s["id"] for s in issue["sources"]], ["nasa", "kids_donga"])
+        # seen 기록은 공개 이슈 섹션 순서(사회→과학)를 따른다
+        self.assertEqual(state["seen_article_urls"][-3:],
+                         [i["link"] for i in DONGA_ITEMS] + [NASA_ITEMS[1]["link"]])
+
+    def test_seen_article_urls_and_titles_cap_at_200(self):
+        items = [{"feed_id": "nasa", "category": "science", "source_name": "NASA",
+                  "title": f"우주 기사 {i}", "link": f"https://www.nasa.gov/news/{i}/",
+                  "summary": "내용"} for i in range(250)]
+        state = {}
+        record_seen_articles(state, build_draft_issue(DATE, items[:120], sources=[]))
+        self.assertEqual(len(state["seen_article_urls"]), 120)
+        record_seen_articles(state, build_draft_issue(DATE, items[120:], sources=[]))
+        self.assertEqual(len(state["seen_article_urls"]), MAX_SEEN_ARTICLES)
+        self.assertEqual(len(state["seen_article_titles"]), MAX_SEEN_ARTICLES)
+        self.assertEqual(MAX_SEEN_ARTICLES, 200)
+        self.assertEqual(state["seen_article_urls"][0], "https://www.nasa.gov/news/50/")  # 오래된 것부터 버림
+        self.assertEqual(state["seen_article_urls"][-1], "https://www.nasa.gov/news/249/")
+        self.assertEqual(len(set(state["seen_article_urls"])), 200)  # 중복 없음
+        self.assertNotIn(normalize_article_title("우주 기사 0"), state["seen_article_titles"])
+        self.assertIn(normalize_article_title("우주 기사 249"), state["seen_article_titles"])
+        self.assertNotIn(HISTORY_SOURCE_URL, state["seen_article_urls"])  # 내장 역사 샘플은 미기록
+
+    def test_seen_not_recorded_on_publish_failure_then_retry_records(self):
+        world = FeedWorld({FEED_URL: rss_xml(NASA_ITEMS)})
+        now = [kst_ts(hour=7, minute=0)]
+        raising = RaisingAdapter()
+        module, cfg = self._dedup_module(world, now, raising,
+                                         cfg_extra={"feeds": [FEEDS[0]], "allow_hosts": ALLOW})
+        before = {"seen_article_urls": ["https://www.nasa.gov/old/"],
+                  "seen_article_titles": [normalize_article_title("예전 기사")]}
+        alerts, state = module.check(cfg, dict(before))
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("발행 실패", alerts[0].text)
+        self.assertEqual(raising.calls, 1)
+        self.assertNotIn("last_issue_date", state)
+        self.assertEqual(state["seen_article_urls"], before["seen_article_urls"])
+        self.assertEqual(state["seen_article_titles"], before["seen_article_titles"])
+        # 백오프 뒤 재시도 성공 → 이제야 오늘 채택 기사를 seen 에 기록
+        adapter = FakeAdapter()
+        module.pr_adapter = adapter
+        now[0] = kst_ts(hour=7, minute=10)
+        alerts, state = module.check(cfg, state)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("초안 준비 완료", alerts[0].text)
+        self.assertEqual(len(adapter.calls), 1)
+        self.assertEqual(state["seen_article_urls"],
+                         ["https://www.nasa.gov/old/"] + [i["link"] for i in NASA_ITEMS])
+        self.assertIn(normalize_article_title("예전 기사"), state["seen_article_titles"])
+        self.assertEqual(state["last_issue_date"], TODAY)
+
+    def test_all_feeds_seen_falls_back_with_no_new_articles_without_reprint(self):
+        world = FeedWorld({FEED_URL: rss_xml(NASA_ITEMS), DONGA_FEED_URL: rss_xml(DONGA_ITEMS)})
+        now = [kst_ts(hour=7, minute=5)]
+        adapter = FakeAdapter()
+        module, cfg = self._dedup_module(world, now, adapter)
+        all_items = NASA_ITEMS + DONGA_ITEMS
+        state = {
+            "seen_article_urls": [i["link"] for i in all_items],
+            "seen_article_titles": [normalize_article_title(i["title"]) for i in all_items],
+        }
+        alerts, state = module.check(cfg, state)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("새 기사 없음", alerts[0].text)
+        self.assertIs(alerts[0].meta["no_new_articles"], True)
+        issue = self._issue_from_adapter(adapter)
+        self.assertIs(issue["no_new_articles"], True)
+        sections = {s["id"]: s["articles"] for s in issue["sections"]}
+        self.assertEqual(sections["science"], [])
+        self.assertEqual(sections["society"], [])
+        self.assertEqual(len(sections["history"]), 1)  # 역사·상식 코너는 유지
+        self.assertTrue(issue["daily_joke"]["question"])  # 아재개그도 유지
+        self.assertEqual(len(issue["quiz"]["questions"]), 5)
+        self.assertEqual(issue["sources"], [])
+        self.assertEqual(validate_issue(issue, include_answer_key=False), [])
+        self.assertIs(state["last_issue"]["no_new_articles"], True)
+        self.assertEqual(state["seen_article_urls"], [i["link"] for i in all_items])  # seen 불변
+        self.assertEqual(len(state["seen_article_titles"]), len(all_items))
+        self.assertEqual(state["last_issue_date"], TODAY)
+
+    def test_default_feeds_are_probed_and_cover_nasa_item_hosts(self):
+        ids = [f["id"] for f in DEFAULT_FEEDS]
+        self.assertEqual(ids[0], "nasa")  # 1순위 NASA
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertGreaterEqual(len(DEFAULT_FEEDS), 4)  # 어린이·과학 피드 확장
+        for feed in DEFAULT_FEEDS:
+            self.assertIn(feed["url"].split("/")[2], DEFAULT_ALLOW_HOSTS)
+        self.assertIn("science.nasa.gov", DEFAULT_ALLOW_HOSTS)  # NASA 피드 item 링크 호스트
+        cfg = load_module_config({"enabled": True})
+        self.assertEqual([f["id"] for f in cfg["feeds"]], ids)
+        # NASA 기사 링크가 science.nasa.gov 라서 허용 호스트에 없으면 0건이 된다
+        parsed = parse_rss(rss_xml([{"title": "NASA 기사", "link": "https://science.nasa.gov/mission/x/",
+                                    "summary": "요약"}]),
+                           allow_hosts=DEFAULT_ALLOW_HOSTS)
+        self.assertEqual([p["link"] for p in parsed], ["https://science.nasa.gov/mission/x/"])
+        # filter_unseen_items 는 제목이 같으면 링크가 달라도 새 기사로 세지 않는다
+        self.assertEqual(filter_unseen_items(
+            [{"title": "NASA 기사!", "link": "https://www.nasa.gov/new/"}],
+            seen_urls=[], seen_titles=[normalize_article_title("nasa 기사")]), [])
 
 
 if __name__ == "__main__":

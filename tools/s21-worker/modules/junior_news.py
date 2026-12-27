@@ -11,11 +11,15 @@
 초안 범위: 무료 Gemini 가공·실제 PR 생성·텔레그램 가족방 발송은 후속 단계(어댑터/훅).
 `main` 직접 푸시는 구조적으로 거부한다(헤드 브랜치가 main/master 면 DirectMainPushError).
 
-RSS 소스 메모(2026-12-26 확인):
-  - nasa.gov 피드만 현재 살아 있음(200 application/rss+xml).
+RSS 소스 메모(2026-12-27 실측 1회 GET 확인):
+  - 1순위 NASA(www.nasa.gov/feed/, 기사 링크는 science.nasa.gov) + 어린이·과학 피드 6곳:
+      Science News Explores, 어린이동아(cdn.kids.donga.com RSS), 소년한국일보(kidshankook.kr RSS),
+      NewsForKids, ESA Space Science, ScienceDaily — 모두 200 + RSS/Atom + items>=1, 로그인 불필요.
+  - 제외: kid.chosun.com RSS(200 이지만 2020-08 이후 갱신 중단·http 링크), dongascience.com(RSS 404,
+    robots Disallow: /), dogonews.com/feed(404), esa Top_News(404).
   - korea.kr RSS 는 2026-07-01 중단, 기상청 날씨누리 RSS 는 2025-02 중단 공지.
-    → allow_hosts 는 유지하되, 활성화 전에 대체 공개 소스(정책브리핑 목록 페이지,
-      기상청 API허브 등)를 config.feeds 로 넣어야 한다.
+  - 날짜 간 중복 차단: 발행 성공한 기사의 URL·정규화 제목을 state.seen_article_urls /
+    seen_article_titles(각 최대 200건)에 남기고, 다음 날 이미 본 기사는 건너뛰어 새 기사로만 채운다.
 """
 
 from __future__ import annotations
@@ -48,6 +52,7 @@ MAX_FEED_BYTES = 512 * 1024
 MAX_ITEMS_PER_FEED = 5
 MAX_TEXT = 400
 MAX_HISTORY_ENTRIES = 30
+MAX_SEEN_ARTICLES = 200  # seen_article_urls / seen_article_titles 각 상한(하루 ~5건 × 30일 이상)
 PUBLIC_PAGE_URL = "https://narcionv-dev.github.io/junior-news-web/"
 HISTORY_SOURCE_URL = "https://ko.wikipedia.org/"  # 내장 역사 샘플의 공개 출처 링크
 PR_BODY_MAX_BYTES = 1500
@@ -78,14 +83,34 @@ DEFAULT_MAX_ATTEMPTS = 3               # 최초 1 + 재시도 2
 
 DEFAULT_ALLOW_HOSTS = [
     "www.nasa.gov",
+    "science.nasa.gov",  # NASA 피드 item 링크 호스트
+    "www.snexplores.org",
+    "cdn.kids.donga.com",  # 어린이동아 RSS 호스트
+    "kids.donga.com",
+    "www.kidshankook.kr",
+    "newsforkids.net",
+    "www.esa.int",
+    "www.sciencedaily.com",
     "www.korea.kr",
     "www.weather.go.kr",
     "www.kasa.go.kr",
 ]
 
-# 2026-12-26 확인: 현재 살아 있는 기본 피드. 나머지 소스는 활성화 전 config.feeds 로 추가한다.
+# 2026-12-27 실측 검증된 기본 피드 — 1순위 NASA, 새 기사가 없으면 다음 피드에서 끌어와 채운다.
 DEFAULT_FEEDS: List[Dict[str, str]] = [
     {"id": "nasa", "name": "NASA", "category": "science", "url": "https://www.nasa.gov/feed/"},
+    {"id": "snexplores", "name": "Science News Explores", "category": "science",
+     "url": "https://www.snexplores.org/feed"},
+    {"id": "kids_donga", "name": "어린이동아", "category": "society",
+     "url": "https://cdn.kids.donga.com/rss/gns_allArticle.xml"},
+    {"id": "kids_hankook", "name": "소년한국일보", "category": "society",
+     "url": "https://www.kidshankook.kr/rss/allArticle.xml"},
+    {"id": "newsforkids", "name": "NewsForKids", "category": "society",
+     "url": "https://newsforkids.net/feed/"},
+    {"id": "esa", "name": "ESA 우주과학", "category": "science",
+     "url": "https://www.esa.int/rssfeed/Our_Activities/Space_Science"},
+    {"id": "sciencedaily", "name": "ScienceDaily", "category": "science",
+     "url": "https://www.sciencedaily.com/rss/top/science.xml"},
 ]
 
 SECTION_DEFS: Tuple[Tuple[str, str], ...] = (
@@ -725,6 +750,95 @@ def collect_feeds(feeds: Sequence[Dict[str, str]], *, allow_hosts: Sequence[str]
 
 
 # ---------------------------------------------------------------------------
+# 날짜 간 기사 중복 차단 (seen_article_urls / seen_article_titles)
+# ---------------------------------------------------------------------------
+
+def normalize_article_title(value: Any) -> str:
+    """제목 비교용 정규화 — 소문자 + 공백·구두점·기호 제거."""
+    if not isinstance(value, str):
+        return ""
+    return _NON_WORD_RE.sub("", value.casefold())
+
+
+def _clean_seen_list(value: Any) -> List[str]:
+    """state 에 저장된 seen 목록을 문자열 전용·중복 없음으로 정리한다."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    out: List[str] = []
+    for entry in value:
+        if isinstance(entry, str) and entry.strip():
+            text = entry.strip()
+            if text not in out:
+                out.append(text)
+    return out
+
+
+def filter_unseen_items(items: Sequence[Dict[str, Any]], seen_urls: Sequence[str] = (),
+                        seen_titles: Sequence[str] = ()) -> List[Dict[str, Any]]:
+    """이미 발행에 쓴 적 있는 URL·정규화 제목을 뺀 '새 기사'만 순서 그대로 돌려준다."""
+    urls = set(_clean_seen_list(seen_urls))
+    titles = set(_clean_seen_list(seen_titles))
+    fresh: List[Dict[str, Any]] = []
+    batch_urls, batch_titles = set(), set()
+    for item in items:
+        link = str(item.get("link") or "").strip()
+        norm_title = normalize_article_title(item.get("title"))
+        if not link or link in urls or link in batch_urls:
+            continue
+        if norm_title and (norm_title in titles or norm_title in batch_titles):
+            continue
+        batch_urls.add(link)
+        if norm_title:
+            batch_titles.add(norm_title)
+        fresh.append(item)
+    return fresh
+
+
+def _append_seen(state: Dict[str, Any], key: str, values: Sequence[str]) -> None:
+    merged = _clean_seen_list(state.get(key))
+    for value in values:
+        if value not in merged:
+            merged.append(value)
+    state[key] = merged[-MAX_SEEN_ARTICLES:]
+
+
+def record_seen_articles(state: Dict[str, Any], issue: Dict[str, Any]) -> Dict[str, Any]:
+    """발행 성공한 이슈에 실린 피드 기사(내장 역사 샘플 제외)의 URL·정규화 제목을 seen 에 남긴다.
+
+    각 목록은 MAX_SEEN_ARTICLES(200)건 상한을 넘기면 오래된 것부터 버린다.
+    """
+    urls: List[str] = []
+    titles: List[str] = []
+    for sec in issue.get("sections") or []:
+        if not isinstance(sec, dict):
+            continue
+        for art in sec.get("articles") or []:
+            if not isinstance(art, dict):
+                continue
+            source_urls = [str(u).strip() for u in (art.get("source_urls") or [])
+                           if isinstance(u, str) and u.strip()]
+            if source_urls and all(u == HISTORY_SOURCE_URL for u in source_urls):
+                continue  # 내장 역사 샘플은 피드 기사가 아니므로 기록하지 않는다
+            urls.extend(source_urls)
+            norm_title = normalize_article_title(art.get("headline"))
+            if norm_title:
+                titles.append(norm_title)
+    game = issue.get("game_news") if isinstance(issue.get("game_news"), dict) else {}
+    for item in game.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        source_url = str(item.get("source_url") or "").strip()
+        if source_url:
+            urls.append(source_url)
+        norm_title = normalize_article_title(item.get("headline"))
+        if norm_title:
+            titles.append(norm_title)
+    _append_seen(state, "seen_article_urls", urls)
+    _append_seen(state, "seen_article_titles", titles)
+    return state
+
+
+# ---------------------------------------------------------------------------
 # 역사 샘플 · 초안 퀴즈
 # ---------------------------------------------------------------------------
 
@@ -1000,7 +1114,8 @@ def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources
                       issue_no: Optional[int] = None, generated_at: Optional[float] = None,
                       history_samples: Optional[Sequence[Dict[str, Any]]] = None,
                       blocked_terms: Sequence[str] = (),
-                      recent_issues: Optional[Sequence[Dict[str, Any]]] = None) -> Dict[str, Any]:
+                      recent_issues: Optional[Sequence[Dict[str, Any]]] = None,
+                      no_new_articles: bool = False) -> Dict[str, Any]:
     """수집 기사 + 역사 샘플로 일간 이슈 JSON 초안을 만든다(answer_key 포함).
 
     공개 이슈 생성 경로에서도 금칙어·학교명 패턴을 검사해 걸린 기사는 싣지 않는다.
@@ -1080,6 +1195,8 @@ def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources
     if sunday_review:
         issue["edition"] = SUNDAY_REVIEW_EDITION
         issue["sunday_review"] = True
+    if no_new_articles:
+        issue["no_new_articles"] = True  # 모든 피드가 이미 나간 기사뿐 — 역사·상식·아재개그 폴백 호
     return issue
 
 
@@ -1108,6 +1225,8 @@ def validate_issue(issue: Any, *, blocked_terms: Sequence[str] = (),
         problems.append("date must be YYYY-MM-DD")
     if issue.get("image_mode") != IMAGE_MODE:
         problems.append(f"image_mode must be {IMAGE_MODE}")
+    if "no_new_articles" in issue and not isinstance(issue.get("no_new_articles"), bool):
+        problems.append("no_new_articles must be a boolean")
 
     sections = issue.get("sections")
     if not isinstance(sections, list) or [s.get("id") for s in sections if isinstance(s, dict)] != list(SECTION_IDS):
@@ -1606,21 +1725,32 @@ class JuniorNewsModule(BaseModule):
             return alerts, state
 
         stage = "collect"
+        no_new_articles = False
         try:
-            items, sources, errors = collect_feeds(
+            collected, sources, errors = collect_feeds(
                 cfg["feeds"], allow_hosts=cfg["allow_hosts"], transport=self.transport,
                 resolver=self.resolver, timeout=cfg["timeout_seconds"],
                 max_feed_bytes=cfg["max_feed_bytes"], max_items=cfg["max_items_per_feed"],
                 log=self.log)
-            if not items:
+            if not collected:
                 detail = errors[0]["error"] if errors else "설정된 feeds 가 없습니다"
                 raise CollectError(f"수집된 기사가 없습니다 ({detail})")
 
+            stage = "dedup"
+            # 이미 발행에 나간 기사(URL·정규화 제목)는 먼저 제외하고, 남은 새 기사만 피드 순서대로 채운다.
+            fresh_items = filter_unseen_items(
+                collected, state.get("seen_article_urls") or [], state.get("seen_article_titles") or [])
+            no_new_articles = not fresh_items
+            items = fresh_items[: cfg["max_items_per_feed"]]
+            contributing = {item["feed_id"] for item in items}
+            issue_sources = [src for src in sources if src.get("id") in contributing] if items else []
+
             stage = "build"
-            issue = build_draft_issue(today, items, sources=sources, generated_at=now,
+            issue = build_draft_issue(today, items, sources=issue_sources, generated_at=now,
                                       history_samples=cfg.get("history_samples"),
                                       blocked_terms=cfg["blocked_terms"],
-                                      recent_issues=state.get("recent_issues"))
+                                      recent_issues=state.get("recent_issues"),
+                                      no_new_articles=no_new_articles)
             problems = validate_issue(issue, blocked_terms=cfg["blocked_terms"])
             if problems:
                 raise IssueValidationError("; ".join(problems[:3]))
@@ -1644,6 +1774,9 @@ class JuniorNewsModule(BaseModule):
 
         attempts_today = (int(state.get("attempts") or 0) + 1) if state.get("attempt_date") == today else 1
         dry_run = bool(result.get("dry_run"))
+        # 발행 성공 후에만 오늘 채택한 기사를 seen 에 기록(실패 시 미기록 → 다음 실행에서 재시도)
+        if items:
+            record_seen_articles(state, issue)
         state["last_issue_date"] = today
         state["attempt_date"] = today
         state["attempts"] = attempts_today
@@ -1664,6 +1797,7 @@ class JuniorNewsModule(BaseModule):
             "source_url": _first_source_url(issue),
             "edition": issue.get("edition"),
             "sunday_review": bool(issue.get("sunday_review")),
+            "no_new_articles": bool(no_new_articles),
         }
         recent = [e for e in (state.get("recent_issues") or [])
                   if isinstance(e, dict) and e.get("date") != today]
@@ -1671,17 +1805,24 @@ class JuniorNewsModule(BaseModule):
         recent.sort(key=lambda e: str(e.get("date")))
         state["recent_issues"] = recent[-RECENT_ISSUES_MAX:]
         _push_history(state, {"date": today, "status": "published", "attempts": attempts_today,
-                              "dry_run": dry_run, "files": len(payload["files"])})
+                              "dry_run": dry_run, "files": len(payload["files"]),
+                              "no_new_articles": no_new_articles})
 
         mode = "dry-run" if dry_run else "Draft PR 제출"
-        lines = [f"📰 주니어 오늘 신문 {today} 초안 준비 완료 ({mode})",
-                 f"{payload['head']} · 파일 {len(payload['files'])}개 · {issue['title']}"]
+        if no_new_articles:
+            lines = [f"📰 주니어 오늘 신문 {today} — 새 기사 없음 ({mode})",
+                     "모든 피드가 이미 나간 기사뿐이라 중복 재탕 없이 역사·상식·아재개그로 채웠어요.",
+                     f"{payload['head']} · 파일 {len(payload['files'])}개 · {issue['title']}"]
+        else:
+            lines = [f"📰 주니어 오늘 신문 {today} 초안 준비 완료 ({mode})",
+                     f"{payload['head']} · 파일 {len(payload['files'])}개 · {issue['title']}"]
         if state["last_issue"]["url"]:
             lines.append(str(state["last_issue"]["url"]))
         alert = Alert(key=f"junior_news:published:{today}", module=self.name,
                       text="\n".join(lines),
                       meta={"date": today, "dry_run": dry_run, "head": payload["head"],
-                            "files": sorted(payload["files"])})
+                            "files": sorted(payload["files"]),
+                            "no_new_articles": bool(no_new_articles)})
         self._maybe_dispatch(cfg, state, now, today)
         return [alert], state
 
