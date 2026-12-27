@@ -29,8 +29,10 @@ import html
 import ipaddress
 import json
 import re
+import subprocess
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
@@ -40,8 +42,12 @@ from security import SecretRedactor, SecurityError, collect_env_secrets, follow_
 
 try:
     from .base import Alert, BaseModule, ModuleConfigError, ModuleMetadata
+    from .junior_news_html import (PublicHtmlError, apply_issue_to_repo_dir, check_public_html,
+                                   extract_issue_date, extract_issue_number, render_issue_html)
 except ImportError:  # pragma: no cover
     from modules.base import Alert, BaseModule, ModuleConfigError, ModuleMetadata
+    from junior_news_html import (PublicHtmlError, apply_issue_to_repo_dir, check_public_html,
+                                  extract_issue_date, extract_issue_number, render_issue_html)
 
 VERSION = "0.1.0-draft"
 KST = timezone(timedelta(hours=9))
@@ -54,6 +60,10 @@ MAX_TEXT = 400
 MAX_HISTORY_ENTRIES = 30
 MAX_SEEN_ARTICLES = 200  # seen_article_urls / seen_article_titles 각 상한(하루 ~5건 × 30일 이상)
 PUBLIC_PAGE_URL = "https://narcionv-dev.github.io/junior-news-web/"
+DEFAULT_TARGET_REPO = "narcionv-dev/junior-news-web"
+DEFAULT_PR_COMMAND_TIMEOUT = 60
+DEFAULT_HTML_MAX_ARCHIVE_LINKS = 10
+PR_URL_RE = re.compile(r"https://github\.com/[^\s]+/pull/\d+")
 HISTORY_SOURCE_URL = "https://ko.wikipedia.org/"  # 내장 역사 샘플의 공개 출처 링크
 PR_BODY_MAX_BYTES = 1500
 PROTECTED_BRANCHES = ("main", "master")
@@ -224,6 +234,10 @@ DEFAULTS: Dict[str, Any] = {
     "head_branch_prefix": "bot/junior-news-",
     "dry_run": True,
     "auto_merge": False,
+    "html_enabled": False,  # 2단계: index.html 자동 렌더링 + 전날 호 아카이브 + Draft PR (옵트인)
+    "html_repo_dir": "",  # junior-news-web 로컬 체크아웃 경로 (S21 config.json 에서 옵트인)
+    "html_max_archive_links": DEFAULT_HTML_MAX_ARCHIVE_LINKS,
+    "pr_command_timeout_seconds": DEFAULT_PR_COMMAND_TIMEOUT,
     "blocked_terms": [],  # 설정 기반 금칙어(아이 이름·학교명 등) — 예시는 빈 목록
     "history_samples": None,  # None 이면 내장 HISTORY_SAMPLES
     "dispatch_enabled": False,  # 07:30 KST 가족방 텔레그램 발송(기본 비활성)
@@ -356,6 +370,19 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if cfg.get("auto_merge"):
         # 초안 단계: 자동 병합은 지원하지 않는다(초기 2주 Draft PR 전용).
         raise ModuleConfigError("auto_merge is not supported in this draft (Draft PR only)")
+
+    if not isinstance(cfg.get("html_enabled"), bool):
+        raise ModuleConfigError("config value html_enabled must be a boolean")
+    html_repo_dir = cfg.get("html_repo_dir")
+    if not isinstance(html_repo_dir, str):
+        raise ModuleConfigError("config value html_repo_dir must be a string")
+    cfg["html_repo_dir"] = html_repo_dir.strip()
+    max_links = cfg.get("html_max_archive_links")
+    if isinstance(max_links, bool) or not isinstance(max_links, int) or not (1 <= max_links <= 50):
+        raise ModuleConfigError("config value html_max_archive_links must be an integer 1..50")
+    pr_timeout = cfg.get("pr_command_timeout_seconds")
+    if isinstance(pr_timeout, bool) or not isinstance(pr_timeout, int) or not (5 <= pr_timeout <= 600):
+        raise ModuleConfigError("config value pr_command_timeout_seconds must be an integer 5..600")
 
     blocked = cfg.get("blocked_terms")
     if not isinstance(blocked, list) or any(not isinstance(t, str) or not t.strip() for t in blocked):
@@ -1721,6 +1748,7 @@ def build_pr_payload(issue: Dict[str, Any], *, repo: str, base_branch: str = "ma
         "title": f"📰 주니어 오늘 신문 {date_str}",
         "body": _build_pr_body(issue, max_bytes=max_body_bytes),
         "files": files,
+        "public_issue": copy.deepcopy(public_issue),  # 2단계 HTML 렌더링용 공개 사본(정답 없음)
         "answer_key": copy.deepcopy(issue.get("answer_key")),
         "meta": {"date": date_str, "issue_no": issue.get("issue_no"),
                  "image_mode": issue.get("image_mode"), "answer_key_target": "worker_kv"},
@@ -1771,6 +1799,213 @@ def _push_history(state: Dict[str, Any], entry: Dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 실제 Draft PR 제출 어댑터 (git + gh · shell=False · auto_merge 금지)
+# ---------------------------------------------------------------------------
+
+def _find_public_answer_fields(value: Any, path: str = "") -> List[str]:
+    """공개 이슈에서 daily_joke 를 뺀 영역에 남은 정답성 키(경로)를 찾는다."""
+    found: List[str] = []
+    if isinstance(value, dict):
+        for k, v in value.items():
+            child = f"{path}.{k}".strip(".")
+            if k == "daily_joke":
+                continue  # 아재개그의 answer 는 퀴즈 정답이 아니라 웃음 코너
+            if k in QUESTION_FORBIDDEN_KEYS or k == "answer_key":
+                found.append(child)
+            else:
+                found.extend(_find_public_answer_fields(v, child))
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            found.extend(_find_public_answer_fields(v, f"{path}[{i}]"))
+    return found
+
+
+class GitHubPrAdapter:
+    """`junior-news-web` 로컬 저장소에 HTML 을 반영하고 Draft PR 을 오픈하는 어댑터.
+
+    - `subprocess.run` 인자 리스트만 사용(`shell=False` 고정), 모든 명령에 `timeout` 적용.
+    - 작업 전 `git status --porcelain` 이 깨끗해야만 진행한다.
+    - `feat/issue-{YYYY-MM-DD}` 브랜치 → `apply_issue_to_repo_dir` → 공개 금지 키(`answer_key`)
+      미포함 검증 → `git add` → `git commit` → `git push` → `gh pr create --draft`.
+    - `gh pr merge` 는 절대 호출하지 않는다(`auto_merge=True` 는 생성 시점에 거부).
+    - 실패 메시지는 `SecretRedactor` 로 민감정보를 가린 뒤 `JuniorNewsError` 로 올린다.
+    """
+
+    branch_prefix = "feat/issue-"
+
+    def __init__(self, repo_dir: Any, target_repo: str = DEFAULT_TARGET_REPO, *,
+                 base_branch: str = "main", auto_merge: bool = False,
+                 timeout: int = DEFAULT_PR_COMMAND_TIMEOUT,
+                 max_archive_links: int = DEFAULT_HTML_MAX_ARCHIVE_LINKS,
+                 runner: Optional[Callable[..., Any]] = None,
+                 git_bin: str = "git", gh_bin: str = "gh",
+                 redactor: Any = None, env: Optional[Dict[str, Any]] = None,
+                 blocked_terms: Sequence[str] = ()) -> None:
+        if auto_merge:
+            raise ModuleConfigError("auto_merge is not supported in this draft (Draft PR only)")
+        if not isinstance(repo_dir, (str, Path)) or not str(repo_dir).strip():
+            raise ModuleConfigError("repo_dir must be a non-empty path")
+        if not isinstance(target_repo, str) or not target_repo.strip() or "/" not in target_repo:
+            raise ModuleConfigError("target_repo must be owner/name")
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+            raise ModuleConfigError("timeout must be a positive integer")
+        if isinstance(max_archive_links, bool) or not isinstance(max_archive_links, int) \
+                or not (1 <= max_archive_links <= 50):
+            raise ModuleConfigError("max_archive_links must be an integer 1..50")
+        if runner is not None and not callable(runner):
+            raise ModuleConfigError("runner must be callable")
+        self.repo_dir = Path(str(repo_dir))
+        self.target_repo = target_repo.strip()
+        self.base_branch = str(base_branch or "main").strip() or "main"
+        self.auto_merge = False  # 항상 False 고정
+        self.timeout = int(timeout)
+        self.max_archive_links = int(max_archive_links)
+        self.runner = runner
+        self.git_bin = git_bin
+        self.gh_bin = gh_bin
+        self.redactor = redactor if redactor is not None else SecretRedactor(collect_env_secrets(env or {}))
+        self.blocked_terms = tuple(str(t).strip() for t in (blocked_terms or ()) if str(t).strip())
+
+    # -- 내부 실행 -----------------------------------------------------------
+
+    def _redact(self, text: Any) -> str:
+        try:
+            return self.redactor.redact(str(text))
+        except Exception:  # noqa: BLE001 — 마스킹 실패 시에도 비밀값 원문을 내보내지 않는다
+            return "[REDACTED]"
+
+    def _run(self, args: Sequence[str]) -> Tuple[int, str, str]:
+        cmd = [str(a) for a in args]
+        runner = self.runner or subprocess.run
+        try:
+            completed = runner(cmd, capture_output=True, text=True, timeout=self.timeout,
+                               shell=False, check=False)
+        except subprocess.TimeoutExpired:
+            raise JuniorNewsError(self._redact(f"명령 시간 초과({self.timeout}s): {cmd[0]} {cmd[1] if len(cmd) > 1 else ''}")) from None
+        except FileNotFoundError:
+            raise JuniorNewsError(self._redact(f"실행 파일을 찾을 수 없습니다: {cmd[0]}")) from None
+        code = getattr(completed, "returncode", 1)
+        stdout = getattr(completed, "stdout", "") or ""
+        stderr = getattr(completed, "stderr", "") or ""
+        return int(code), str(stdout), str(stderr)
+
+    def _run_checked(self, step: str, args: Sequence[str]) -> str:
+        code, stdout, stderr = self._run(args)
+        if code != 0:
+            detail = (stderr.strip() or stdout.strip())[:300]
+            raise JuniorNewsError(self._redact(f"{step} 실패(exit {code}): {detail}"))
+        return stdout
+
+    def _git(self, repo_dir: Path, *rest: str) -> List[str]:
+        return [self.git_bin, "-C", str(repo_dir), *rest]
+
+    def _build_body(self, payload: Dict[str, Any], result: Dict[str, Any]) -> str:
+        body = str(payload.get("body") or "")
+        archived = result.get("archived") if isinstance(result.get("archived"), dict) else None
+        extra = "- HTML: `index.html` 자동 렌더링"
+        if archived and archived.get("created"):
+            extra += f" · 전날 호 `{archived.get('path')}` 아카이브 이동"
+        return _truncate_utf8((body + "\n" + extra).strip(), PR_BODY_MAX_BYTES)
+
+    @staticmethod
+    def _assert_no_answer_key(text: str, rel_path: str) -> None:
+        if "answer_key" in text.lower():
+            raise IssueValidationError(f"공개 금지 키(answer_key)가 {rel_path} 에 있어 Draft PR 을 중단합니다")
+
+    # -- 제출 -----------------------------------------------------------------
+
+    def open_draft_pr(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            return self._open_draft_pr(payload)
+        except JuniorNewsError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — 어떤 실패든 민감정보를 가려 JuniorNewsError 로
+            raise JuniorNewsError(self._redact(f"Draft PR 제출 실패: {type(exc).__name__}: {exc}")) from None
+
+    def _open_draft_pr(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise JuniorNewsError("payload 가 필요합니다")
+        if payload.get("draft") is not True:
+            raise DirectMainPushError("Draft 가 아닌 PR 은 이 어댑터에서 만들지 않습니다")
+        public_issue = payload.get("public_issue")
+        if not isinstance(public_issue, dict):
+            raise JuniorNewsError("payload.public_issue 가 필요합니다")
+        meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        date_str = _validate_date(public_issue.get("date") or meta.get("date"))
+
+        # 공개 파일에 정답성 키가 섞여 있으면 저장소를 건드리기 전에 거부한다.
+        if "answer_key" in public_issue:
+            raise IssueValidationError("공개 이슈에 answer_key 가 있어 Draft PR 을 만들지 않습니다")
+        leaks = _find_public_answer_fields(public_issue)
+        if leaks:
+            raise IssueValidationError("공개 이슈에 정답성 키가 있어 Draft PR 을 만들지 않습니다: "
+                                       + ", ".join(leaks[:3]))
+
+        branch = assert_not_protected_branch(f"{self.branch_prefix}{date_str}")
+        if normalize_branch(branch) == normalize_branch(self.base_branch):
+            raise DirectMainPushError(f"base 브랜치로 푸시 금지: {branch!r}")
+        if not self.repo_dir.is_dir():
+            raise JuniorNewsError("repo_dir 가 없습니다")
+
+        # 1) 깨끗한 작업 트리 확인
+        status = self._run_checked("git status", self._git(self.repo_dir, "status", "--porcelain"))
+        if status.strip():
+            raise JuniorNewsError("작업 트리에 미커밋 변경이 있어 Draft PR 을 거부합니다")
+
+        # 2) 브랜치 생성/체크아웃
+        self._run_checked("git checkout", self._git(self.repo_dir, "checkout", "-B", branch))
+
+        # 3) HTML 렌더링 + 전날 호 아카이브 이동
+        issue_no = meta.get("issue_no")
+        if isinstance(issue_no, bool) or not isinstance(issue_no, int):
+            issue_no = None
+        result = apply_issue_to_repo_dir(
+            self.repo_dir, public_issue, issue_number=issue_no,
+            max_archive_links=self.max_archive_links, blocked_terms=self.blocked_terms)
+        files = [str(f) for f in (result.get("files") or [])]
+        if not result.get("changed") or not files:
+            return {"dry_run": False, "draft": True, "skipped": result.get("status"),
+                    "url": None, "pr_url": None, "branch": branch, "head": branch,
+                    "files": [], "issue_date": date_str, "issue_number": result.get("issue_number")}
+
+        # 4) 변경 파일에 공개 금지 키(answer_key) 미포함 검증
+        for rel in files:
+            path = (self.repo_dir / rel).resolve()
+            if self.repo_dir.resolve() not in path.parents:
+                raise JuniorNewsError("변경 파일 경로가 저장소 밖입니다")
+            text = path.read_text(encoding="utf-8")
+            self._assert_no_answer_key(text, rel)
+            if rel == "index.html":
+                html_problems = check_public_html(text, blocked_terms=self.blocked_terms)
+                if html_problems:
+                    raise IssueValidationError("; ".join(html_problems[:3]))
+
+        # 5) add → commit → push
+        self._run_checked("git add", self._git(self.repo_dir, "add", "--", *files))
+        archived = result.get("archived") if isinstance(result.get("archived"), dict) else None
+        archived_note = f" + {archived.get('date')} 호 아카이브" if archived and archived.get("created") else ""
+        commit_msg = f"feat: 주니어 오늘 신문 {date_str} 제{result.get('issue_number')}호 발행{archived_note}"
+        self._run_checked("git commit", self._git(self.repo_dir, "commit", "-m", commit_msg))
+        self._run_checked("git push", self._git(self.repo_dir, "push", "-u", "origin", branch))
+
+        # 6) gh pr create --draft (merge 명령은 절대 만들지 않는다)
+        title = str(payload.get("title") or f"📰 주니어 오늘 신문 {date_str}")[:120]
+        body = self._build_body(payload, result)
+        gh_args = [self.gh_bin, "pr", "create", "--repo", self.target_repo,
+                   "--base", self.base_branch, "--head", branch, "--draft",
+                   "--title", title, "--body", body]
+        output = self._run_checked("gh pr create", gh_args)
+        match = PR_URL_RE.search(output)
+        if not match:
+            raise JuniorNewsError(self._redact("gh pr create 출력에서 PR URL 을 찾지 못했습니다"))
+        url = match.group(0)
+        return {"dry_run": False, "draft": True, "url": url, "pr_url": url,
+                "branch": branch, "head": branch, "files": files,
+                "issue_date": date_str, "issue_number": result.get("issue_number"),
+                "archived": archived}
+
+
+# ---------------------------------------------------------------------------
 # 모듈
 # ---------------------------------------------------------------------------
 
@@ -1802,9 +2037,19 @@ class JuniorNewsModule(BaseModule):
         assert_not_protected_branch(payload.get("head"))
         if payload.get("draft") is not True:
             raise DirectMainPushError("Draft 가 아닌 PR 은 이 초안 모듈에서 만들지 않습니다")
-        if cfg.get("dry_run", True) or self.pr_adapter is None:
+        adapter = self.pr_adapter
+        if adapter is None and cfg.get("html_enabled") and cfg.get("html_repo_dir"):
+            adapter = GitHubPrAdapter(
+                repo_dir=cfg["html_repo_dir"], target_repo=cfg.get("output_repo") or DEFAULT_TARGET_REPO,
+                base_branch=cfg.get("base_branch") or "main", auto_merge=False,
+                timeout=int(cfg.get("pr_command_timeout_seconds") or DEFAULT_PR_COMMAND_TIMEOUT),
+                max_archive_links=int(cfg.get("html_max_archive_links") or DEFAULT_HTML_MAX_ARCHIVE_LINKS),
+                blocked_terms=cfg.get("blocked_terms") or (), env=self.env)
+        if cfg.get("dry_run", True) or adapter is None:
+            if not cfg.get("dry_run", True) and cfg.get("html_enabled"):
+                raise JuniorNewsError("html_enabled 실행에는 pr_adapter 또는 html_repo_dir 가 필요합니다")
             return {"dry_run": True, "head": payload["head"], "files": sorted(payload["files"])}
-        open_fn = getattr(self.pr_adapter, "open_draft_pr", None)
+        open_fn = getattr(adapter, "open_draft_pr", None)
         if open_fn is None:
             raise JuniorNewsError("pr_adapter.open_draft_pr(payload) 가 필요합니다")
         result = open_fn(payload)
