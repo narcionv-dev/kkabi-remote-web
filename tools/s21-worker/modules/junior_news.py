@@ -79,6 +79,13 @@ DEFAULT_DISPATCH_CHAT_ID_ENV = "JUNIOR_NEWS_CHAT_ID"
 FALLBACK_CHAT_ID_ENV = "TELEGRAM_CHAT_ID"
 DISPATCH_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 DEFAULT_BACKOFF_SECONDS = (600, 1200)  # 10분, 20분
+
+# 텔레그램 /junior 수동 실시간 발송 — 광고·홍보성 제목 제외 키워드와 우선 피드.
+LIVE_PROMO_KEYWORDS = ("서포터즈", "모집", "출범", "협찬", "광고", "이벤트 참여",
+                       "프로모션", "증정", "체험단", "기자단", "경품", "쿠폰")
+KOREAN_KIDS_FEED_IDS = ("kids_donga", "kids_hankook")  # 어린이동아 · 소년한국일보
+LIVE_MAX_ITEMS = 3
+LIVE_TITLE_MAX = 80
 DEFAULT_MAX_ATTEMPTS = 3               # 최초 1 + 재시도 2
 
 DEFAULT_ALLOW_HOSTS = [
@@ -604,6 +611,113 @@ def _bare_recent_issue(issue: Dict[str, Any]) -> Dict[str, Any]:
             "headline": clean_text(lines[0] if lines else public.get("title"), max_length=160),
             "summary": clean_text(" ".join(str(x) for x in lines), max_length=MAX_TEXT),
             "topic": "", "source_url": _first_source_url(public)}
+
+
+# ---------------------------------------------------------------------------
+# 텔레그램 /junior 수동 실시간 발송
+# ---------------------------------------------------------------------------
+
+def is_promotional_title(title: Any) -> bool:
+    """광고·홍보성 제목 휴리스틱 — 공백·구두점·대소문자를 무시하고 홍보 키워드가 있으면 True."""
+    folded = _normalize_blocked_text(title)
+    if not folded:
+        return False
+    return any(_normalize_blocked_text(k) in folded for k in LIVE_PROMO_KEYWORDS
+               if _normalize_blocked_text(k))
+
+
+def select_live_items(items: Sequence[Dict[str, Any]], *, blocked_terms: Sequence[str] = (),
+                      limit: int = LIVE_MAX_ITEMS) -> List[Dict[str, Any]]:
+    """실시간 발송용 기사 선정 — 광고성·금칙어·중복 제외, 한국어 어린이 신문(kids_donga·kids_hankook) 우선 섞기."""
+    candidates: List[Dict[str, Any]] = []
+    seen_links, seen_titles = set(), set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title")
+        link = str(item.get("link") or "").strip()
+        norm_title = normalize_article_title(title)
+        if not link or not str(title or "").strip():
+            continue
+        if link in seen_links or (norm_title and norm_title in seen_titles):
+            continue
+        if is_promotional_title(title):
+            continue
+        if find_blocked_content([title, item.get("summary"), item.get("source_name")], blocked_terms):
+            continue
+        seen_links.add(link)
+        if norm_title:
+            seen_titles.add(norm_title)
+        candidates.append(item)
+    kids = [it for it in candidates if str(it.get("feed_id") or "") in KOREAN_KIDS_FEED_IDS]
+    others = [it for it in candidates if str(it.get("feed_id") or "") not in KOREAN_KIDS_FEED_IDS]
+    mixed: List[Dict[str, Any]] = []
+    # 어린이 신문을 먼저 1건, 그다음 다른 피드와 번갈아 섞어 최대 limit 건.
+    while len(mixed) < max(0, int(limit)) and (kids or others):
+        if kids:
+            mixed.append(kids.pop(0))
+        if len(mixed) < max(0, int(limit)) and others:
+            mixed.append(others.pop(0))
+    return mixed
+
+
+def _live_issue_redactor(redactor: Any, env: Optional[Dict[str, Any]]) -> Any:
+    if redactor is not None and callable(getattr(redactor, "redact", None)):
+        return redactor
+    return SecretRedactor(collect_env_secrets(env if isinstance(env, dict) else {}))
+
+
+def format_live_issue(state: Optional[Dict[str, Any]], now: float, *,
+                      cfg: Optional[Dict[str, Any]] = None,
+                      transport: Any = None,
+                      resolver: Optional[Callable[[str, int], List[str]]] = None,
+                      log: Optional[Callable[[str], None]] = None,
+                      env: Optional[Dict[str, Any]] = None,
+                      redactor: Any = None,
+                      collector: Optional[Callable[..., Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]]] = None,
+                      ) -> str:
+    """텔레그램 /junior 수동 실시간 발송 본문(4~6줄).
+
+    피드를 실시간 수집(collector 주입 가능, 기본 collect_feeds)하고 state.seen_article_urls /
+    seen_article_titles 로 이미 나간 기사를 빼고, 광고·홍보성 제목과 금칙어 기사를 제외한 뒤
+    한국어 어린이 신문을 우선 섞어 2~3건 + 오늘의 아재개그 + 공개 URL 을 돌려준다.
+    일요일이면 맨 위에 주간 복습 특별판 헤더를 붙인다. answer_key·정답·해설은 넣지 않으며
+    외부 오류 시 1줄 친절 안내만 돌려준다. 결과는 SecretRedactor 를 통과한다.
+    """
+    state = state if isinstance(state, dict) else {}
+    today = datetime.fromtimestamp(float(now), KST).strftime("%Y-%m-%d")
+    redact = _live_issue_redactor(redactor, env)
+    try:
+        live_cfg = load_module_config(cfg if isinstance(cfg, dict) else None)
+        fetch = collector or collect_feeds
+        collected, _sources, _errors = fetch(
+            live_cfg["feeds"], allow_hosts=live_cfg["allow_hosts"], transport=transport,
+            resolver=resolver, timeout=live_cfg["timeout_seconds"],
+            max_feed_bytes=live_cfg["max_feed_bytes"], max_items=live_cfg["max_items_per_feed"],
+            log=log)
+    except Exception as exc:  # noqa: BLE001 — 어떤 수집 오류든 1줄 안내로 끝낸다
+        if log:
+            log(f"[WARN] junior live issue failed: {type(exc).__name__}")
+        return redact.redact(f"📰 주니어 오늘 신문 {today} — 지금은 뉴스를 불러오지 못했어요. "
+                             "잠시 뒤 다시 /junior 로 시도해 주세요.")
+    fresh = filter_unseen_items(collected or [], state.get("seen_article_urls") or [],
+                                state.get("seen_article_titles") or [])
+    items = select_live_items(fresh, blocked_terms=live_cfg["blocked_terms"], limit=LIVE_MAX_ITEMS)
+    if not items:
+        message = "지금은 새 기사가 없어요" if collected else "지금은 뉴스를 불러오지 못했어요"
+        return redact.redact(f"📰 주니어 오늘 신문 {today} — {message}. "
+                             "잠시 뒤 다시 /junior 로 확인해 주세요.")
+    if is_sunday(today):
+        lines = [f"🏆 주니어 오늘 신문 {today} — 일요일 주간 복습 퀴즈 특별판!"]
+    else:
+        lines = [f"📰 주니어 오늘 신문 {today} — 실시간 소식"]
+    for item in items:
+        lines.append(f"• {clean_text(item.get('title'), max_length=LIVE_TITLE_MAX)}")
+    joke = pick_daily_joke(today)
+    lines.append(f"😄 오늘의 아재개그: Q. {clean_text(joke.get('question'), max_length=80)} / "
+                 f"A. {clean_text(joke.get('answer'), max_length=80)}")
+    lines.append(f"🔗 {issue_public_url(live_cfg['public_site_url'], today)}")
+    return redact.redact("\n".join(lines[:6]))
 
 
 # ---------------------------------------------------------------------------

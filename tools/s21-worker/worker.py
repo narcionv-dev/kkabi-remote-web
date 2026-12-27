@@ -3,7 +3,7 @@
 
 - 활성 모듈을 주기(interval_seconds)에 맞춰 실행하고, 알림은 텔레그램으로 보낸다.
 - 공유 제어판 commands.json 의 허용 명령을 처리한다 (command_runner.py).
-- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /place · /memo · /task · /update).
+- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /place · /memo · /junior · /task · /update).
 - 선택적 안전 자동 업데이트 (기본 비활성, auto_update.py).
 - 선택적 텔레그램 자체 업데이트 (/update [check|apply] — 기본 비활성, modules/self_update.py).
   ff-only pull → unittest 통과 시 `os.execv` 로 같은 인자·환경에서 스스로 재시작.
@@ -64,7 +64,7 @@ from modules.notion_watcher import NotionWatcherModule
 from modules.rate_watch import RateWatchModule
 from modules.self_update import SelfUpdate
 from modules.site_health import SiteHealthModule, check_single_url
-from modules.junior_news import JuniorNewsModule
+from modules.junior_news import JuniorNewsModule, format_live_issue
 from modules.web_qa import WebQaModule
 from modules.worker_health import WorkerHealthModule
 from instance_lock import InstanceLock, busy_message, lock_path_for
@@ -1075,13 +1075,22 @@ class Worker:
                 module.save_env = self._save_memo_env
             return module.handle_command(arg, self.module_cfg("kakao_memo"))
 
+        def junior() -> str:
+            # 수동 실시간 발송 — /junior (인자 없음). 피드 즉시 수집 + seen 중복·광고성 제외 2~3건 요약.
+            modules_state = self.state.get("modules") if isinstance(self.state.get("modules"), dict) else {}
+            jr_state = modules_state.get("junior_news") if isinstance(modules_state.get("junior_news"), dict) else {}
+            return format_live_issue(
+                jr_state, self.now(), cfg=self.module_cfg("junior_news"), env=self.env,
+                transport=self.transport, resolver=self.resolver, log=self.log)
+
         def task(arg: str) -> str:
             return self.handle_task(arg)
 
         return {"status": status, "digest": digest, "ddalkak": ddalkak,
                 "check": check, "pause": pause, "resume": resume,
                 "ask": ask, "handoff": handoff, "toggle": toggle,
-                "setkey": setkey_cmd, "place": place, "memo": memo, "task": task, "update": self.handle_update,
+                "setkey": setkey_cmd, "place": place, "memo": memo, "junior": junior,
+                "task": task, "update": self.handle_update,
                 "task_status": task_status, "setkey_status": setkey_status}
 
     # ---------------------------------------------------------------- /update 자체 업데이트

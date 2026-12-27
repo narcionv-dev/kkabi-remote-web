@@ -17,12 +17,13 @@ from modules.junior_news import (
     KST, MAX_SEEN_ARTICLES, JuniorNewsError, JuniorNewsModule, SUNDAY_REVIEW_EDITION,
     SvgSizeError, XmlSafetyError, build_draft_issue, build_pr_payload, build_sunday_review_quiz,
     collect_feeds, dispatch_decision, filter_unseen_items, find_blocked_content,
-    find_history_sample, format_dispatch_message, format_dispatch_status, get_answer_key,
-    grade_answer, is_sunday, is_valid_public_url, issue_public_url, load_module_config,
-    normalize_article_title, parse_rss, pick_daily_joke, record_seen_articles, render_svg_card,
-    resolve_dispatch_chat_id, schedule_decision, split_public_issue, sunday_review_window,
-    validate_issue,
+    find_history_sample, format_dispatch_message, format_dispatch_status, format_live_issue,
+    get_answer_key, grade_answer, is_promotional_title, is_sunday, is_valid_public_url,
+    issue_public_url, load_module_config, normalize_article_title, parse_rss, pick_daily_joke,
+    record_seen_articles, render_svg_card, resolve_dispatch_chat_id, schedule_decision,
+    select_live_items, split_public_issue, sunday_review_window, validate_issue,
 )
+import telegram_bot
 from security import SecurityError
 from worker import Worker
 
@@ -1422,6 +1423,190 @@ class JuniorNewsTests(unittest.TestCase):
         self.assertEqual(filter_unseen_items(
             [{"title": "NASA 기사!", "link": "https://www.nasa.gov/new/"}],
             seen_urls=[], seen_titles=[normalize_article_title("nasa 기사")]), [])
+
+    # ------------------------------------------------------------- 텔레그램 /junior 수동 실시간 발송
+
+    def test_junior_command_is_whitelisted_without_argument(self):
+        self.assertIn("junior", telegram_bot.ALLOWED_BOT_COMMANDS)
+        self.assertNotIn("junior", telegram_bot.ARG_BOT_COMMANDS)  # 인자 없음 → handler() 무인자 호출
+        self.assertIn("/junior", telegram_bot.TelegramCommandBot("t", "c")._help_text())
+
+    def test_promotional_titles_are_excluded_from_live_items(self):
+        for title in ("어린이 기자 서포터즈 모집", " 새 위원회 출범", "협찬 받은 장난감 증정",
+                      "겨울 캠프 모집 안내", "스포츠 브랜드 프로모션", "이벤트 참여하고 광고 보기",
+                      "이벤트참여", "기자단 모집", "체험단 경품"):
+            self.assertTrue(is_promotional_title(title), title)
+        for title in ("NASA, 달 탐사선 새 사진 공개", "화성 로버가 아침 온도를 쟀다", "초등학생이 만든 태양광 자동차"):
+            self.assertFalse(is_promotional_title(title), title)
+
+        items = [
+            {"feed_id": "nasa", "title": "NASA 서포터즈 모집", "link": "https://www.nasa.gov/promo/", "summary": ""},
+            {"feed_id": "nasa", "title": "NASA, 달 탐사선 새 사진 공개", "link": "https://www.nasa.gov/moon-photo/",
+             "summary": ""},
+            {"feed_id": "sciencedaily", "title": "새 우주 망원경 관측", "link": "https://www.sciencedaily.com/scope/",
+             "summary": ""},
+            {"feed_id": "kids_donga", "title": "초등학생이 만든 태양광 자동차",
+             "link": "https://kids.donga.com/news/articleView.html?idxno=170001", "summary": ""},
+            {"feed_id": "kids_hankook", "title": "겨울방학 별자리 관측 안내",
+             "link": "https://www.kidshankook.kr/news/articleView.html?idxno=1", "summary": ""},
+            {"feed_id": "kids_hankook", "title": "소년한국 출범 기념 행사",
+             "link": "https://www.kidshankook.kr/news/articleView.html?idxno=2", "summary": ""},
+        ]
+        selected = select_live_items(items, limit=3)
+        titles = [it["title"] for it in selected]
+        self.assertEqual(len(selected), 3)
+        self.assertEqual(selected[0]["feed_id"], "kids_donga")  # 한국어 어린이 신문 우선
+        self.assertIn("kids_hankook", [it["feed_id"] for it in selected])  # 어린이 신문을 섞는다
+        self.assertTrue(any(it["feed_id"] not in ("kids_donga", "kids_hankook") for it in selected))
+        self.assertNotIn("NASA 서포터즈 모집", titles)
+        self.assertNotIn("소년한국 출범 기념 행사", titles)
+        # 광고성뿐이면 0건
+        self.assertEqual(select_live_items([items[0]]), [])
+
+    def _live_cfg(self):
+        return {"feeds": DEFAULT_FEEDS, "allow_hosts": DEFAULT_ALLOW_HOSTS}
+
+    def test_format_live_issue_mixes_korean_kids_news_dedupes_seen_and_never_leaks_answers(self):
+        hankook_url = "https://www.kidshankook.kr/rss/allArticle.xml"
+        hankook_items = [
+            {"title": "어린이 환경 기자가 취재한 겨울 철새", "link": "https://www.kidshankook.kr/news/articleView.html?idxno=11",
+             "summary": "겨울 철새를 관찰했다."},
+            {"title": "겨울방학 안전 수칙", "link": "https://www.kidshankook.kr/news/articleView.html?idxno=12",
+             "summary": "안전 수칙을 배웠다."},
+        ]
+        nasa_promo = {"title": "NASA 서포터즈 모집 안내", "link": "https://www.nasa.gov/supporters/", "summary": "모집"}
+        world = FeedWorld({
+            FEED_URL: rss_xml([NASA_ITEMS[0], nasa_promo, NASA_ITEMS[1]]),
+            DONGA_FEED_URL: rss_xml(DONGA_ITEMS),
+            hankook_url: rss_xml(hankook_items),
+        })
+        state = {"seen_article_urls": [DONGA_ITEMS[0]["link"]], "seen_article_titles": []}
+        text = format_live_issue(
+            state, kst_ts(), cfg=self._live_cfg(), transport=fakes.FakeTransport(world.handler),
+            resolver=fakes.public_resolver, log=lambda m: None)
+        lines = text.splitlines()
+        self.assertTrue(4 <= len(lines) <= 6, lines)
+        self.assertEqual(lines[0], "📰 주니어 오늘 신문 2026-12-26 — 실시간 소식")
+        bullets = [ln for ln in lines if ln.startswith("• ")]
+        self.assertEqual(len(bullets), 3, bullets)
+        # 한국어 어린이 신문(kids_donga) 첫 기사는 seen 으로 빠지고, 남은 어린이 신문 기사가 맨 앞에 온다
+        self.assertEqual(lines[1], "• " + DONGA_ITEMS[1]["title"])
+        self.assertEqual(lines[2], "• " + NASA_ITEMS[0]["title"])
+        self.assertEqual(lines[3], "• " + hankook_items[0]["title"])  # 소년한국일보도 섞인다
+        joined = "\n".join(bullets)
+        # seen URL · 광고성 제목은 빠진다
+        self.assertNotIn(DONGA_ITEMS[0]["title"], text)
+        self.assertNotIn(nasa_promo["title"], text)
+        # 아재개그 · 공개 URL
+        joke = pick_daily_joke(TODAY)
+        self.assertIn(joke["question"], text)
+        self.assertEqual(lines[-1], f"🔗 {SITE_URL}?issue={TODAY}")
+        # 정답지·정답·해설 절대 미포함
+        for leaked in ("answer_key", "정답", "해설"):
+            self.assertNotIn(leaked, text)
+        # 검증된 7개 기본 피드를 모두 실시간 조회한다
+        self.assertEqual(len(DEFAULT_FEEDS), 7)
+        for feed in DEFAULT_FEEDS:
+            self.assertIn(feed["url"], world.calls)
+
+    def test_format_live_issue_sunday_header(self):
+        world = FeedWorld({FEED_URL: rss_xml(NASA_ITEMS), DONGA_FEED_URL: rss_xml(DONGA_ITEMS)})
+        text = format_live_issue(
+            {}, kst_ts(day=27, hour=9, minute=10), cfg=self._live_cfg(),
+            transport=fakes.FakeTransport(world.handler), resolver=fakes.public_resolver,
+            log=lambda m: None)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], SUNDAY_HEADER)
+        self.assertTrue(4 <= len(lines) <= 6, lines)
+        self.assertEqual(lines[-1], f"🔗 {SUNDAY_PUBLIC_URL}")
+        self.assertIn(pick_daily_joke(SUNDAY)["question"], text)
+        self.assertNotIn("answer_key", text)
+
+    def test_format_live_issue_feed_failure_and_no_fresh_items_return_one_line_notice(self):
+        # 모든 피드 HTTP 503 — 1줄 친절 안내
+        world = FeedWorld({})
+        text = format_live_issue(
+            {}, kst_ts(), cfg=self._live_cfg(), transport=fakes.FakeTransport(world.handler),
+            resolver=fakes.public_resolver, log=lambda m: None)
+        self.assertEqual(len(text.splitlines()), 1)
+        self.assertIn("불러오지 못했어요", text)
+        self.assertIn("/junior", text)
+        self.assertNotIn("http", text)
+        # 수집기가 예외를 던져도 1줄 안내 + 비밀값 비노출
+        logs = []
+
+        def boom(*a, **k):
+            raise RuntimeError(f"boom {TOKEN}")
+
+        text = format_live_issue(
+            {}, kst_ts(), cfg=self._live_cfg(), env={"TELEGRAM_BOT_TOKEN": TOKEN},
+            collector=boom, log=logs.append)
+        self.assertEqual(len(text.splitlines()), 1)
+        self.assertIn("불러오지 못했어요", text)
+        self.assertNotIn(TOKEN, text)
+        self.assertNotIn(TOKEN, "\n".join(logs))
+        # 새 기사 0건(전부 seen) — 1줄 안내
+        item = {"feed_id": "nasa", "category": "science", "source_name": "NASA",
+                "title": "NASA, 달 탐사선 새 사진 공개", "link": "https://www.nasa.gov/moon-photo/", "summary": ""}
+        text = format_live_issue(
+            {"seen_article_urls": [item["link"]]}, kst_ts(), cfg=self._live_cfg(),
+            collector=lambda *a, **k: ([item], [], []))
+        self.assertEqual(len(text.splitlines()), 1)
+        self.assertIn("새 기사가 없어요", text)
+
+    def test_format_live_issue_redacts_secrets_in_titles(self):
+        item = {"feed_id": "nasa", "category": "science", "source_name": "NASA",
+                "title": f"비밀 {TOKEN} 속보", "link": "https://www.nasa.gov/secret/", "summary": ""}
+        text = format_live_issue(
+            {}, kst_ts(), cfg={"feeds": FEEDS, "allow_hosts": ALLOW},
+            env={"TELEGRAM_BOT_TOKEN": TOKEN}, collector=lambda *a, **k: ([item], [], []))
+        self.assertNotIn(TOKEN, text)
+        self.assertIn("***", text)
+
+    def test_junior_command_worker_authorized_only_and_no_live_worker_lock(self):
+        batch = [
+            {"update_id": 1, "message": {"message_id": 1, "chat": {"id": 777001}, "text": "/junior"}},
+            {"update_id": 2, "message": {"message_id": 2, "chat": {"id": 999999}, "text": "/junior"}},
+        ]
+        world = FeedWorld({FEED_URL: rss_xml(NASA_ITEMS), DONGA_FEED_URL: rss_xml(DONGA_ITEMS)})
+        sent = []
+
+        def handler(method, url, headers, body, timeout):
+            if "api.telegram.org" in url:
+                if url.endswith("/getUpdates"):
+                    return fakes.json_response({"ok": True, "result": batch if not sent else []})
+                if url.endswith("/sendMessage"):
+                    sent.append(body)
+                    return fakes.json_response({"ok": True, "result": {"message_id": 9}})
+                return fakes.json_response({"ok": True, "result": True})
+            return world.handler(method, url, headers, body, timeout)
+
+        live_lock = Path(__file__).resolve().parent / "worker.lock"
+        live_before = (live_lock.exists(),
+                       live_lock.read_text(encoding="utf-8") if live_lock.exists() else None)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": "777001"}
+            cfg = {"modules": {"junior_news": {"enabled": True, "feeds": [FEEDS[0], DONGA_FEED],
+                                                   "allow_hosts": DONGA_ALLOW}}}
+            worker = Worker(cfg, env, Path(tmp), transport=fakes.FakeTransport(handler),
+                            now_fn=lambda: kst_ts(), resolver=fakes.public_resolver, log=lambda m: None)
+            handled = worker.poll_telegram(timeout=0)
+            self.assertEqual(handled, 1)  # 허용 chat_id 1건만 처리, 타 chat /junior 무시
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["chat_id"], "777001")
+            reply = sent[0]["text"]
+            self.assertEqual(reply.splitlines()[0], "📰 주니어 오늘 신문 2026-12-26 — 실시간 소식")
+            self.assertIn(f"{SITE_URL}?issue={TODAY}", reply)
+            self.assertIn("• ", reply)
+            self.assertNotIn("answer_key", reply)
+            self.assertEqual(worker.bot.unauthorized_ignored, 1)
+            # 인자가 붙어도 인자 없이 호출되어 2~3건 발송된다
+            self.assertIn("junior", worker._bot_dispatchers())
+            self.assertTrue(worker._bot_dispatchers()["junior"]().startswith("📰 주니어 오늘 신문"))
+            self.assertFalse((Path(tmp) / "worker.lock").exists())
+        live_after = (live_lock.exists(),
+                      live_lock.read_text(encoding="utf-8") if live_lock.exists() else None)
+        self.assertEqual(live_before, live_after)
 
 
 if __name__ == "__main__":
