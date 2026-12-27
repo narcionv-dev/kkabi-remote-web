@@ -157,6 +157,51 @@ class TemplateTests(unittest.TestCase):
                                        default_web_url="https://example.com/default")
         self.assertEqual(template["link"]["web_url"], "https://example.com/default")
 
+    def test_default_link_skips_dns_and_explicit_link_dns_failure_is_network_error(self):
+        def exploding_resolver(host, port=443):
+            raise AssertionError("default link must not resolve DNS")
+
+        # 설정 상수·기본 링크는 DNS 를 조회하지 않는다 — 오프라인에서도 BAD_LINK 로 막히지 않는다
+        template = build_text_template("안녕", resolver=exploding_resolver)
+        self.assertEqual(template["link"]["web_url"], DEFAULT_WEB_URL)
+        self.assertEqual(
+            public_https_url(DEFAULT_WEB_URL, resolver=exploding_resolver, check_dns=False),
+            DEFAULT_WEB_URL)
+        configured = build_text_template("안녕", resolver=exploding_resolver,
+                                          default_web_url="https://example.com/default")
+        self.assertEqual(configured["link"]["web_url"], "https://example.com/default")
+        # 정적 검사는 유지: 비https·IP 리터럴·localhost·userinfo·타 포트는 check_dns=False 도 BAD_LINK
+        for bad in ("http://developers.kakao.com/", "https://127.0.0.1/", "https://localhost/",
+                    "https://user:pw@example.com/", "https://example.com:8443/"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(KakaoMemoError) as ctx:
+                    public_https_url(bad, resolver=exploding_resolver, check_dns=False)
+                self.assertEqual(ctx.exception.code, "BAD_LINK")
+                with self.assertRaises(KakaoMemoError) as ctx2:
+                    build_text_template("안녕", web_url=bad, resolver=exploding_resolver)
+                self.assertEqual(ctx2.exception.code, "BAD_LINK")
+        # 명시 web_url 의 DNS 해석 실패는 링크 오류가 아니라 네트워크 오류로 안내
+        with self.assertRaises(KakaoMemoError) as ctx3:
+            build_text_template("안녕", web_url="https://example.com/x",
+                                resolver=fakes.empty_resolver)
+        self.assertEqual(ctx3.exception.code, "NETWORK")
+        self.assertIn("네트워크", str(ctx3.exception))
+        # DNS 가 사설 IP 면 여전히 BAD_LINK
+        with self.assertRaises(KakaoMemoError) as ctx4:
+            build_text_template("안녕", web_url="https://internal.example.com/",
+                                resolver=fakes.private_resolver)
+        self.assertEqual(ctx4.exception.code, "BAD_LINK")
+        # 오프라인(DNS 실패) /memo 는 BAD_LINK 가 아닌 네트워크 안내로 끝난다
+        requests = []
+        transport = fakes.FakeTransport(
+            lambda *a: requests.append(a) or fakes.json_response({"result_code": 0}))
+        out = send_memo_text("안녕", env={ACCESS_TOKEN_ENV: "tok123"}, transport=transport,
+                             resolver=fakes.empty_resolver)
+        self.assertTrue(out.startswith("❌"), out)
+        self.assertIn("네트워크", out)
+        self.assertNotIn("링크는 공개", out)
+        self.assertEqual(requests, [])
+
 
 class SendMemoTests(unittest.TestCase):
     def setUp(self):

@@ -724,6 +724,26 @@ class UpdateShStaticTests(unittest.TestCase):
                                 stderr=subprocess.STDOUT, text=True, shell=False)
         self.assertEqual(result.returncode, 0, result.stdout)
 
+    def test_branch_and_remote_reject_option_like_or_invalid_values(self):
+        bash = subprocess.run(["bash", "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if bash.returncode != 0:
+            self.skipTest("bash not available")
+        bad_values = ["--upload-pack=evil", "-o", "main branch", "a..b", "main/", "a//b", "가나다"]
+        for flag in ("--branch", "--remote"):
+            for value in bad_values:
+                with self.subTest(flag=flag, value=value):
+                    result = subprocess.run(["bash", str(self.path), flag, value],
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            text=True, shell=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("잘못된", result.stdout)
+                    self.assertNotIn("git fetch", result.stdout)
+        # 정상적인 ref(main·origin)은 검증을 통과한다(--help 로 즉시 종료)
+        ok = subprocess.run(["bash", str(self.path), "--branch", "main", "--remote", "origin",
+                             "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, shell=False)
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

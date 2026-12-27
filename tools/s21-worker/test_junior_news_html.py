@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -295,6 +297,19 @@ class RenderIssueHtmlTests(unittest.TestCase):
         exp = next(v["explanation"] for v in key["answers"].values() if len(v.get("explanation", "")) >= 8)
         self.assertTrue(check_public_html(html + f"<p>{exp}</p>", answer_key=key))
 
+    def test_school_name_pattern_allows_generic_terms_but_blocks_named_schools(self):
+        # '초등학교' 같은 일반어 단독은 막지 않는다(수집률 보호)
+        self.assertEqual(check_public_html("<p>초등학교 3학년 과학 기사</p>"), [])
+        self.assertEqual(check_public_html("<p>중학교 과학 수업 공개</p>"), [])
+        self.assertEqual(check_public_html("<p>고등학교 진학 안내</p>"), [])
+        self.assertEqual(check_public_html("<p>유치원과 어린이집 돌봄 소식</p>"), [])
+        # 실제 학교명은 계속 차단한다
+        self.assertTrue(check_public_html("<p>햇살초등학교 친구들</p>"))
+        self.assertTrue(check_public_html("<p>한국중학교 급식</p>"))
+        self.assertTrue(check_public_html("<p>무지개고등학교 입학</p>"))
+        # 특정 학교명은 blocked_terms 로도 차단(이름과 접미어가 띄어져도)
+        self.assertTrue(check_public_html("<p>햇살 초등학교 친구들</p>", blocked_terms=["햇살초등학교"]))
+
     def test_render_rejects_blocked_content(self):
         _issue, public = make_public(SUNDAY, issue_no=361, recent=sunday_recent())
         public["daily_joke"] = {"question": "학교 얘기", "answer": "서울초등학교"}
@@ -548,9 +563,18 @@ class GitHubPrAdapterTests(unittest.TestCase):
                 with self.assertRaises(IssueValidationError):
                     adapter.open_draft_pr(payload)
             steps = [args for args, _ in calls]
-            self.assertEqual(len(steps), 2)  # status, checkout 까지만
+            self.assertEqual(steps[0][:5], ["git", "-C", str(repo), "status", "--porcelain"])
+            self.assertEqual(steps[1][:5], ["git", "-C", str(repo), "checkout", "-B"])
             self.assertFalse(any("add" in a for a in steps))
             self.assertFalse(any(a[0] == "gh" for a in steps))
+            # 실패 뒤 정리: 변경 되돌림 + 새 파일 정리 + base 복귀
+            cleanup = steps[2:]
+            self.assertEqual(cleanup, [
+                ["git", "-C", str(repo), "checkout", "--", "."],
+                ["git", "-C", str(repo), "reset", "--hard", "HEAD"],
+                ["git", "-C", str(repo), "clean", "-fd"],
+                ["git", "-C", str(repo), "checkout", "main"],
+            ])
 
     def test_auto_merge_rejected(self):
         with self.assertRaises(ModuleConfigError):
@@ -607,7 +631,56 @@ class GitHubPrAdapterTests(unittest.TestCase):
             self.assertIsNone(result["url"])
             self.assertEqual(result["skipped"], "unchanged")
             self.assertEqual(result["files"], [])
-            self.assertEqual(len(calls), 2)  # status, checkout 만
+            steps = [args for args, _ in calls]
+            self.assertEqual(steps[1][:5], ["git", "-C", str(repo), "checkout", "-B"])
+            # 변경 없이 건너뛰어도 base 브랜치로 복귀한다
+            self.assertEqual(steps[-1], ["git", "-C", str(repo), "checkout", "main"])
+            self.assertEqual(len(steps), 6)  # status, checkout -B, 정리 4개
+
+    def _init_git_repo(self, repo):
+        for argv in (
+            ["git", "-C", str(repo), "init", "-b", "main"],
+            ["git", "-C", str(repo), "config", "user.email", "test@example.com"],
+            ["git", "-C", str(repo), "config", "user.name", "Test"],
+            ["git", "-C", str(repo), "config", "commit.gpgsign", "false"],
+        ):
+            subprocess.run(argv, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_failed_push_restores_worktree_and_returns_to_base_branch(self):
+        """실패한 시도가 작업 트리를 dirty 로 남기면 다음 날 실행이 '미커밋 변경'으로 영구 거부된다."""
+        if shutil.which("git") is None:
+            self.skipTest("git not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._init_git_repo(repo)
+            _issue, public = make_public(DATE, issue_no=360)
+            old_html = render_issue_html(public, issue_number=360)
+            (repo / "index.html").write_text(old_html, encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "index.html"], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "seed"], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            adapter = GitHubPrAdapter(repo_dir=repo, target_repo=TARGET_REPO, timeout=30)
+            payload = self._payload(DATE, 360 + 1)  # 2026-12-27 호 → 전날 호 아카이브 생성
+            with self.assertRaises(JuniorNewsError) as ctx:
+                adapter.open_draft_pr(payload)  # remote 없음 → git push 실패
+            self.assertIn("push", str(ctx.exception))
+            # 되돌림 확인: base 브랜치 · 깨끗한 작업 트리 · 이전 index 복원 · 새 아카이브 제거
+            branch = subprocess.run(["git", "-C", str(repo), "symbolic-ref", "--short", "HEAD"],
+                                    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True).stdout.strip()
+            self.assertEqual(branch, "main")
+            status = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"],
+                                    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True).stdout.strip()
+            self.assertEqual(status, "")
+            self.assertEqual((repo / "index.html").read_text(encoding="utf-8"), old_html)
+            self.assertFalse((repo / "issues" / f"{DATE}.html").exists())
+            # 다음 실행도 '미커밋 변경' 거부가 아니라 다시 push 단계까지 진행된다
+            with self.assertRaises(JuniorNewsError) as ctx2:
+                adapter.open_draft_pr(payload)
+            self.assertNotIn("미커밋 변경", str(ctx2.exception))
+            self.assertIn("push", str(ctx2.exception))
 
 
 # ---------------------------------------------------------------------------

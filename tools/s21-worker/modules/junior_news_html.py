@@ -28,7 +28,9 @@ KOREAN_WEEKDAYS = ("월", "화", "수", "목", "금", "토", "일")
 SUNDAY_REVIEW_EDITION = "sunday_review"
 ISSUE_PATH_RE = re.compile(r"^(?:issues/)?(\d{4}-\d{2}-\d{2})\.html$")
 ARCHIVE_HREF_RE = re.compile(r"^issues/(\d{4}-\d{2}-\d{2})\.html$")
-SCHOOL_TERM_PATTERN = re.compile(r"(?:초등학교|중학교|고등학교|유치원|어린이집)")
+# 학교명 패턴 — '초등학교' 같은 일반어 단독은 막지 않고(수집률 보호), 앞에 이름이 붙은
+# 실제 학교명(예: '햇살초등학교')만 차단한다. 특정 학교명은 blocked_terms 로도 막는다.
+SCHOOL_TERM_PATTERN = re.compile(r"[가-힣]{2,}(?:초등학교|중학교|고등학교|유치원|어린이집)")
 FORBIDDEN_TOKENS = ("answer_key", "answer_index", "answer_text", "correct_answer",
                     "correct_index", "explanation")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
