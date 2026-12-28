@@ -216,12 +216,13 @@
       "max_redirects": 3,
       "max_response_bytes": 2000000,
       "max_alerts_per_poll": 10,
-      "allow_hosts": ["today-radar.github.io", "recon987.github.io", "utilpick.com", "silsuryung.com"],
+      "allow_hosts": ["today-radar.github.io", "recon987.github.io", "utilpick.com", "silsuryung.com", "minmax10.com"],
       "sources": {
         "today_radar": { "url": "https://today-radar.github.io/" },
         "daily_ssalmeok": { "url": "https://recon987.github.io/daily-ssalmeok/data/events.json" },
         "utilpick": { "url": "https://utilpick.com/api/events" },
-        "silsuryung": { "url": "https://silsuryung.com/events" }
+        "silsuryung": { "url": "https://silsuryung.com/events" },
+        "answerpick": { "url": "https://minmax10.com/events/" }
       }
     },
     "kakao_place": {

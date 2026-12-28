@@ -1,5 +1,6 @@
-"""modules/giveaway_watch.py 테스트 — 4곳 파서 · 화이트리스트(triedit.kr 차단) · 리다이렉트/크기 상한 ·
-1곳 실패 격리 · 첫 실행 기준선 · seen_ids 중복 제거/상한 · 3시간 하한 · 주입형 fetcher · 라이브 worker.lock 무접촉."""
+"""modules/giveaway_watch.py 테스트 — 5곳 파서 · 화이트리스트(triedit.kr 차단·minmax10 /api/v1/ 차단) ·
+리다이렉트/크기 상한 · 1곳 실패 격리 · 첫 실행 기준선 · seen_ids 중복 제거/상한 · 3시간 하한 · 주입형 fetcher ·
+라이브 worker.lock 무접촉."""
 
 from __future__ import annotations
 
@@ -13,9 +14,9 @@ import fakes
 from modules.base import Alert, ModuleConfigError, ModuleError
 from modules.giveaway_watch import (
     ALLOWED_HOSTS, DEFAULT_SOURCES, MIN_INTERVAL_SECONDS, SEEN_IDS_LIMIT,
-    GiveawayWatchModule, _clean_deadline, _clean_url, format_new_items_alert,
-    load_module_config, parse_daily_ssalmeok, parse_silsuryung, parse_today_radar,
-    parse_utilpick,
+    FetchError, GiveawayWatchModule, _clean_deadline, _clean_url, _robots_blocked,
+    fetch_source_text, format_new_items_alert, load_module_config, parse_answerpick,
+    parse_daily_ssalmeok, parse_silsuryung, parse_today_radar, parse_utilpick,
 )
 from security import HttpResponse
 
@@ -129,6 +130,23 @@ SIL_HTML = """<!DOCTYPE html>
 </body></html>
 """
 
+# 2026-12-28 실측 https://minmax10.com/events/ 구조를 줄여 옮긴 픽스처(실제 제목·링크).
+ANSWER_HTML = """<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><title>앤서픽 전체 공고</title></head>
+<body>
+<section class="hub-group" id="cat-vote"><h2>설문·투표 <span class="hub-count">2</span></h2>
+<ul class="list">
+  <li class="item is-card" data-cat="vote" data-reward-type="gift"><div class="item-head"><span class="cat">설문·투표</span><span class="dim" aria-hidden="true">·</span><span class="org">강남문화재단</span></div><div class="item-content"><h3 class="item-title"><a href="gangnam-culture-foundation-pr-survey-2026.html">강남문화재단 「2026년 12월 홍보 이벤트 만족도 조사」</a></h3><p class="hub-reward">경품 모바일 기프티콘 · 당첨 당첨 인원 공지 없음</p><ul class="item-meta"><li class="meta-chip is-chance" data-level="unknown"><span class="k">당첨확률</span><b>공고 참조</b></li><li class="meta-chip"><span class="k">소요</span><b>약 3분</b></li><li class="meta-chip is-privacy"><span class="k">개인정보</span><b>성명·연락처</b></li></ul></div><div class="item-foot"><span class="dday" data-urgency="today"><span class="num">D-DAY</span><span class="date">2026.12.27(일) 23:30</span></span></div></li>
+  <li class="item is-card" data-cat="vote" data-reward-type="gift"><div class="item-head"><span class="cat">설문·투표</span><span class="dim" aria-hidden="true">·</span><span class="org">삼성물산 상사부문</span></div><div class="item-content"><h3 class="item-title"><a href="samsungcnt-jobseeker-cheer-comment-2026.html">삼성물산 상사부문 취준생 응원 댓글 이벤트 — 교보문고 1만원권 (20명)</a></h3><p class="hub-reward">경품 교보문고 1만원권 (20명) · 당첨 20명</p><ul class="item-meta"><li class="meta-chip is-chance" data-level="mid"><span class="k">당첨확률</span><b>보통</b></li><li class="meta-chip"><span class="k">소요</span><b>약 1분</b></li><li class="meta-chip is-privacy"><span class="k">개인정보</span><b>인스타그램 계정</b></li></ul></div><div class="item-foot"><span class="dday" data-urgency="soon"><span class="num">D-7</span><span class="date">2027.01.03(일) 23:59</span></span></div></li>
+  <li class="item is-card" data-cat="vote" data-reward-type="gift"><div class="item-head"><span class="cat">설문·투표</span><span class="dim" aria-hidden="true">·</span><span class="org">강남문화재단</span></div><div class="item-content"><h3 class="item-title"><a href="gangnam-culture-foundation-pr-survey-2026.html">중복으로 다시 나온 같은 공고(제거 대상)</a></h3></div></li>
+</ul></section>
+<section class="hub-group" id="cat-research"><h2>고단가 리서치 <span class="hub-count">1</span></h2>
+<ul class="list">
+  <li class="item is-card" data-cat="research" data-reward-type="goods"><div class="item-head"><span class="cat">설문·투표</span><span class="dim" aria-hidden="true">·</span><span class="org">UserTesting</span></div><div class="item-content"><h3 class="item-title"><a href="usertesting-paid-tests.html">UserTesting — 해외 유료 테스트 참여 (상시 모집)</a></h3><p class="hub-reward">경품 표준 테스트 15~20분 $10 · 당첨 상시 모집</p><ul class="item-meta"><li class="meta-chip"><span class="k">소요</span><b>공고 참조</b></li></ul></div><div class="item-foot"><span class="dday" data-urgency="none"><span class="num">상시</span><span class="date">상시</span></span></div></li>
+</ul></section>
+</body></html>
+"""
+
 
 class GiveawayWorld:
     """URL 별 픽스처 응답을 돌려주는 fake 세계."""
@@ -139,6 +157,7 @@ class GiveawayWorld:
             URLS["daily_ssalmeok"]: DAILY_JSON,
             URLS["utilpick"]: utilpick_json(),
             URLS["silsuryung"]: SIL_HTML,
+            URLS["answerpick"]: ANSWER_HTML,
         }
         self.overrides = {}
         self.calls = []
@@ -183,12 +202,13 @@ class GiveawayWatchTests(unittest.TestCase):
         cfg = load_module_config({})
         self.assertIs(cfg["enabled"], False)
         self.assertEqual(cfg["interval_seconds"], 10800)
-        self.assertEqual(list(cfg["sources"]), ["today_radar", "daily_ssalmeok", "utilpick", "silsuryung"])
+        self.assertEqual(list(cfg["sources"]), ["today_radar", "daily_ssalmeok", "utilpick", "silsuryung", "answerpick"])
         self.assertEqual(
             [cfg["sources"][key]["url"] for key in cfg["sources"]],
-            [URLS["today_radar"], URLS["daily_ssalmeok"], URLS["utilpick"], URLS["silsuryung"]])
+            [URLS["today_radar"], URLS["daily_ssalmeok"], URLS["utilpick"], URLS["silsuryung"],
+             URLS["answerpick"]])
         self.assertEqual(cfg["allow_hosts"], ["today-radar.github.io", "recon987.github.io",
-                                              "utilpick.com", "silsuryung.com"])
+                                              "utilpick.com", "silsuryung.com", "minmax10.com"])
         self.assertEqual(cfg["max_response_bytes"], 2_000_000)
         self.assertFalse(self.module.enabled({}))
         self.assertFalse(self.module.enabled({"enabled": False}))
@@ -200,12 +220,16 @@ class GiveawayWatchTests(unittest.TestCase):
         self.assertIs(section["enabled"], False)
         self.assertEqual(section["interval_seconds"], 10800)
         self.assertEqual(section["allow_hosts"],
-                         ["today-radar.github.io", "recon987.github.io", "utilpick.com", "silsuryung.com"])
+                         ["today-radar.github.io", "recon987.github.io", "utilpick.com", "silsuryung.com",
+                          "minmax10.com"])
         self.assertEqual(set(section["sources"]), set(URLS))
+        self.assertEqual(section["sources"]["answerpick"]["url"], "https://minmax10.com/events/")
         self.assertNotIn("triedit", json.dumps(section).lower())
+        self.assertNotIn("/api/v1/", json.dumps(section))
         loaded = load_module_config(section)
         self.assertIs(loaded["enabled"], False)
         self.assertEqual(loaded["sources"]["utilpick"]["url"], URLS["utilpick"])
+        self.assertEqual(loaded["sources"]["answerpick"]["url"], URLS["answerpick"])
 
     def test_config_validation_errors(self):
         bad_cases = [
@@ -224,6 +248,11 @@ class GiveawayWatchTests(unittest.TestCase):
             {"allow_hosts": ["today-radar.github.io", "triedit.kr"]},
             {"allow_hosts": ["*"]},
             {"sources": {"utilpick": {"url": "https://triedit.kr/events"}}},
+            {"sources": {"answerpick": {"url": "https://minmax10.com/api/v1/events"}}},
+            {"sources": {"answerpick": {"url": "https://minmax10.com/api/v1/"}}},
+            {"sources": {"answerpick": {"url": "https://minmax10.com/api/v1"}}},
+            {"sources": {"answerpick": {"url": "https://minmax10.com/API/V1/events"}}},
+            {"sources": {"answerpick": {"url": "https://minmax10.com/api/%76%31/events"}}},
             {"sources": {"today_radar": {"url": "http://today-radar.github.io/"}}},
             {"sources": {"today_radar": {"url": "https://today-radar.github.io.evil.com/"}}},
             {"sources": {"today_radar": {"url": "https://today-radar.github.io:8443/"}}},
@@ -315,6 +344,37 @@ class GiveawayWatchTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parse_silsuryung(bad)
 
+    def test_parse_answerpick_fixture(self):
+        items = parse_answerpick(ANSWER_HTML)
+        self.assertEqual(len(items), 3)                       # 같은 상세링크 중복 li 제거
+        self.assertEqual(items[0]["title"], "강남문화재단 「2026년 12월 홍보 이벤트 만족도 조사」")
+        self.assertEqual(items[0]["url"],
+                         "https://minmax10.com/events/gangnam-culture-foundation-pr-survey-2026.html")
+        self.assertEqual(items[0]["deadline"], "D-DAY 2026-12-27 23:30")
+        self.assertEqual(items[1]["title"],
+                         "삼성물산 상사부문 취준생 응원 댓글 이벤트 — 교보문고 1만원권 (20명)")
+        self.assertEqual(items[1]["url"],
+                         "https://minmax10.com/events/samsungcnt-jobseeker-cheer-comment-2026.html")
+        self.assertEqual(items[1]["deadline"], "D-7 2027-01-03 23:59")
+        self.assertEqual(items[2]["title"], "UserTesting — 해외 유료 테스트 참여 (상시 모집)")
+        self.assertEqual(items[2]["deadline"], "상시")
+        self.assertEqual(len(items[0]["id"]), 16)
+        self.assertEqual(len({it["id"] for it in items}), 3)
+        self.assertNotIn("중복으로 다시 나온", json.dumps(items, ensure_ascii=False))
+        # 같은 입력이면 ID 가 안정적이다.
+        self.assertEqual([it["id"] for it in items], [it["id"] for it in parse_answerpick(ANSWER_HTML)])
+        # 홈(`/`) 정적 목록처럼 `events/slug.html` 상대링크도 같은 절대 URL·ID 로 풀린다.
+        home_like = ANSWER_HTML.replace(
+            'href="gangnam-culture-foundation-pr-survey-2026.html"',
+            'href="events/gangnam-culture-foundation-pr-survey-2026.html"')
+        self.assertEqual([it["id"] for it in parse_answerpick(home_like)], [it["id"] for it in items])
+        for bad in ("<html><body>no list</body></html>",
+                    '<ul class="list"><li class="row"><h3>일반 li</h3></li></ul>',
+                    '<li class="item is-card"><div class="item-content"></div></li>'):
+            with self.subTest(bad=bad[:24]):
+                with self.assertRaises(ValueError):
+                    parse_answerpick(bad)
+
     def test_clean_helpers(self):
         self.assertEqual(_clean_deadline("2026-12-27T23:00:00+09:00"), "2026-12-27 23:00")
         self.assertEqual(_clean_deadline("2026-12-27 23:30"), "2026-12-27 23:30")
@@ -335,9 +395,10 @@ class GiveawayWatchTests(unittest.TestCase):
         self.assertEqual(len(state["seen_ids"]["daily_ssalmeok"]), 2)
         self.assertEqual(len(state["seen_ids"]["utilpick"]), 2)
         self.assertEqual(len(state["seen_ids"]["silsuryung"]), 2)
+        self.assertEqual(len(state["seen_ids"]["answerpick"]), 3)
         self.assertEqual(set(state["initialized"]), set(URLS))
         self.assertEqual(state["last_summary"]["new"], 0)
-        self.assertEqual(len(self.world.calls), 4)
+        self.assertEqual(len(self.world.calls), 5)
         for call in self.world.calls:
             self.assertEqual(call["method"], "GET")
             self.assertIn("giveaway-watch", call["headers"].get("User-Agent", ""))
@@ -425,6 +486,35 @@ class GiveawayWatchTests(unittest.TestCase):
         self.assertEqual(state["seen_ids"]["utilpick"][-1], "new-19")
         self.assertNotIn("id-0", state["seen_ids"]["utilpick"])
 
+    def test_answerpick_baseline_stores_full_active_list_over_400(self):
+        from modules.giveaway_watch import SOURCE_SEEN_IDS_LIMITS
+
+        # 앤서픽은 활성 공고 전체(2026-12-28 904건)가 한 목록에 내려와 기본 400 상한을 넘는다.
+        self.assertGreaterEqual(SOURCE_SEEN_IDS_LIMITS["answerpick"], 904)
+        items = "".join(
+            '<li class="item is-card" data-cat="vote" data-reward-type="gift"><div class="item-content">'
+            f'<h3 class="item-title"><a href="bulk-{i:04d}.html">벌크 이벤트 {i:04d}</a></h3></div>'
+            '<div class="item-foot"><span class="dday" data-urgency="soon"><span class="num">D-7</span>'
+            '<span class="date">2027.01.03(일) 23:59</span></span></div></li>\n'
+            for i in range(904))
+        self.world.bodies[URLS["answerpick"]] = f'<ul class="list">{items}</ul>'
+        state = self._baseline()
+        self.assertEqual(len(state["seen_ids"]["answerpick"]), 904)
+        # 400 상한을 넘는 꼬리 항목(401~904번째)이 새 항목으로 오인되지 않는다.
+        alerts, state2 = self.module.check(self.cfg, state)
+        self.assertEqual(alerts, [])
+        self.assertEqual(len(state2["seen_ids"]["answerpick"]), 904)
+        self.world.bodies[URLS["answerpick"]] = (
+            f'<ul class="list">{items}'
+            '<li class="item is-card"><div class="item-content"><h3 class="item-title">'
+            '<a href="bulk-new.html">새로 올라온 이벤트</a></h3></div></li></ul>')
+        alerts2, state3 = self.module.check(self.cfg, state2)
+        self.assertEqual(len(alerts2), 1)
+        self.assertIn("새로 올라온 이벤트", alerts2[0].text)
+        self.assertIn("앤서픽 1", alerts2[0].text)
+        self.module.on_alerts_sent(state3, alerts2)
+        self.assertEqual(len(state3["seen_ids"]["answerpick"]), 905)
+
     # ------------------------------------------------------------------ 1곳 실패 격리
     def test_one_source_failure_others_still_work(self):
         state = self._baseline()
@@ -468,7 +558,7 @@ class GiveawayWatchTests(unittest.TestCase):
         with self.assertRaises(ModuleError) as ctx:
             self.module.check(self.cfg, {})
         self.assertIn("all sources failed", str(ctx.exception))
-        self.assertEqual(len(self.world.calls), 4)
+        self.assertEqual(len(self.world.calls), 5)
 
     def test_empty_events_is_a_source_error_not_baseline(self):
         self.world.bodies[URLS["daily_ssalmeok"]] = json.dumps({"events": []})
@@ -506,7 +596,53 @@ class GiveawayWatchTests(unittest.TestCase):
         # 요청은 허용 호스트에만 나갔다 — triedit.kr 로는 요청 0회.
         urls = [call["url"] for call in self.world.calls]
         self.assertFalse(any("triedit.kr" in url for url in urls))
-        self.assertEqual(len(urls), 4)
+        self.assertEqual(len(urls), 5)
+
+    def test_answerpick_robots_api_v1_is_never_requested(self):
+        # robots.txt `Disallow: /api/v1/` — 설정 검증 단계에서 경로를 거부한다(대소문자·인코딩·끝슬래시 변형 포함).
+        for url in ("https://minmax10.com/api/v1/events",
+                    "https://minmax10.com/api/v1/",
+                    "https://minmax10.com/api/v1",
+                    "https://minmax10.com/API/V1/events",
+                    "https://minmax10.com/api/%76%31/events",
+                    "https://minmax10.com/api/./v1/events"):
+            with self.subTest(url=url):
+                with self.assertRaises(ModuleConfigError):
+                    load_module_config({"sources": {"answerpick": {"url": url}}})
+                with self.assertRaises(ModuleConfigError):
+                    self.module.check({"sources": {"answerpick": {"url": url}}}, {})
+        # fetch_source_text 직접 호출도 요청 전에(주입형 fetcher 포함) 차단한다.
+        calls = []
+
+        def fetcher(url, cfg):
+            calls.append(url)
+            return ANSWER_HTML
+
+        with self.assertRaises(FetchError):
+            fetch_source_text("https://minmax10.com/api/v1/events", load_module_config({}),
+                              fetcher=fetcher)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.world.calls, [])
+        # 허용 경로(`/events/`, 홈 `/`)는 통과.
+        self.assertFalse(_robots_blocked("https://minmax10.com/events/"))
+        self.assertFalse(_robots_blocked("https://minmax10.com/"))
+        self.assertTrue(_robots_blocked("https://minmax10.com/api/v1/events"))
+        self.assertFalse(_robots_blocked("https://utilpick.com/events"))
+
+    def test_answerpick_redirect_to_api_v1_hop_is_blocked_before_request(self):
+        self.world.overrides[URLS["answerpick"]] = HttpResponse(
+            302, {"Location": "https://minmax10.com/api/v1/events"}, b"")
+        alerts, state = self.module.check(self.cfg, {})
+        self.assertEqual(alerts, [])
+        summary = state["last_summary"]["sources"]
+        self.assertFalse(summary["answerpick"]["ok"])
+        self.assertIn("robots.txt disallowed path", summary["answerpick"]["error"])
+        self.assertNotIn("answerpick", state["seen_ids"])
+        # 다른 4곳은 기준선 저장 완료. 리다이렉트 홉 포함 `/api/v1/` 요청은 0회.
+        self.assertEqual(set(state["seen_ids"]), set(URLS) - {"answerpick"})
+        urls = [call["url"] for call in self.world.calls]
+        self.assertFalse(any("/api/v1/" in url for url in urls))
+        self.assertEqual(len(urls), 5)
 
     def test_response_size_cap_blocks_oversized_body(self):
         big = '{"events":[{"slug":"x","title":"t","url":"https://example.com","pad":"' + "x" * 20000 + '"}]}'
@@ -526,7 +662,7 @@ class GiveawayWatchTests(unittest.TestCase):
 
     def test_timeout_option_is_passed_to_request(self):
         self.module.check(dict(self.cfg, request_timeout_seconds=7), {})
-        self.assertEqual(len(self.world.calls), 4)
+        self.assertEqual(len(self.world.calls), 5)
         self.assertTrue(all(call["timeout"] == 7.0 for call in self.world.calls))
 
     def test_private_dns_is_blocked_without_any_request(self):
@@ -552,7 +688,7 @@ class GiveawayWatchTests(unittest.TestCase):
         self.assertIsNone(module.transport)
         alerts, state = module.check(self.cfg, {})
         self.assertEqual(alerts, [])
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 5)
         self.assertEqual(set(state["seen_ids"]), set(URLS))
         # fetcher 가 바이트열을 돌려줘도 되고, 새 항목은 알림이 나온다.
         bodies[URLS["today_radar"]] = TODAY_HTML.replace(
@@ -606,7 +742,7 @@ class GiveawayWatchTests(unittest.TestCase):
                 result = w_on.run_module("giveaway_watch")
                 self.assertTrue(result["ok"])
                 self.assertEqual(result["alerts"], 0)
-                self.assertEqual(len(self.world.calls), 4)
+                self.assertEqual(len(self.world.calls), 5)
                 saved = w_on.state["modules"]["giveaway_watch"]
                 self.assertEqual(set(saved["seen_ids"]), set(URLS))
                 self.assertEqual(w_on.interval_for("giveaway_watch"), 10800)
