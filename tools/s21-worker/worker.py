@@ -287,6 +287,7 @@ class Worker:
             str(env.get("TELEGRAM_CHAT_ID") or ""),
             transport=self.transport, log=self.log,
             menu_provider=self._menu_payload,
+            flag_provider=self._flag_payload,
         )
         self.command_runner = command_runner.CommandRunner(
             self._build_command_handlers(), allowed_modules=tuple(self.modules.keys()),
@@ -989,6 +990,13 @@ class Worker:
 
     def _menu_payload(self) -> Tuple[str, Dict[str, Any]]:
         return telegram_bot.MENU_TEXT, telegram_bot.build_menu_keyboard(self._menu_states())
+
+    def _flag_values(self) -> Dict[str, Optional[bool]]:
+        """1탭 플래그 버튼 라벨용 안전 플래그 4종 현재값 (미설정은 None)."""
+        return {key: flag_store.read_flag(self.config, key) for key in flag_store.FLAG_KEYS}
+
+    def _flag_payload(self) -> Tuple[str, Dict[str, Any]]:
+        return self._flag_list_text(), telegram_bot.build_flag_keyboard(self._flag_values())
 
     def _bot_dispatchers(self) -> Dict[str, Callable[..., str]]:
         def status() -> str:
