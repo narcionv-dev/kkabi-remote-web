@@ -279,6 +279,43 @@ class ConfigAndSelectionTests(SelfImproveTestBase):
         self.assertNotIn("line 41", excerpt)
 
 
+class RetryPromptRedactionTests(SelfImproveTestBase):
+    def test_retry_prompt_redacts_error_excerpts_directly(self):
+        llm = SeqLLM([])
+        coder = self.build(llm)
+        workspace = Workspace(self.work)
+        excerpts = ("--- 오류 위치: app.py L1-2 ---\n"
+                    f'GITHUB_TOKEN = "{GITHUB_SECRET}"\nLLM_API_KEY = "{LLM_SECRET}"\n')
+        prompt = coder._build_retry_prompt(
+            alias="demo", repo="narcionv-dev/kkabi-remote-web", instruction="고쳐줘",
+            settings=coder.settings, workspace=workspace, edited_paths=["app.py"], attempt=1,
+            error_label="unittest", error_output=f"FAIL {GITHUB_SECRET}",
+            error_excerpts=excerpts, lessons_block="")
+        self.assertNotIn(GITHUB_SECRET, prompt)
+        self.assertNotIn(LLM_SECRET, prompt)
+        self.assertIn("***", prompt)
+        self.assertIn("--- 오류 위치: app.py L1-2 ---", prompt)
+        self.assertIn("오류 요약", prompt)
+
+    def test_retry_prompt_redacts_excerpts_in_full_auto_fix_loop(self):
+        # 실행 중 실패 테스트 파일(발췌 원본)에 비밀값이 있어도 재시도 프롬프트에 새면 안 된다.
+        leaky_test_src = (f'DEBUG_TOKEN = "{GITHUB_SECRET}"\n' + TEST_APP_SRC)
+        (self.work / "test_app.py").write_text(leaky_test_src, encoding="utf-8")
+        self.runner.unittest_handler = self.app_test_handler()
+        llm = SeqLLM([
+            plan_json([edit("app.py", "hello", "bye")], summary="잘못된 수정"),
+            plan_json([edit("app.py", "bye", "hi")], summary="hi 로 수정"),
+        ])
+        coder = self.build(llm)
+        out = coder.handle_command("demo app.py greet 함수가 hi 를 반환하도록 고쳐줘")
+        self.assertIn("✅ 미니 코더 완료", out)
+        self.assertEqual(len(llm.prompts), 2)
+        retry_prompt = llm.prompts[1]
+        self.assertIn("--- 오류 위치: test_app.py", retry_prompt)
+        self.assertNotIn(GITHUB_SECRET, retry_prompt)
+        self.assertIn("***", retry_prompt)
+
+
 class AutoFixLoopTests(SelfImproveTestBase):
     def test_retry_success_flow(self):
         self.runner.unittest_handler = self.app_test_handler()

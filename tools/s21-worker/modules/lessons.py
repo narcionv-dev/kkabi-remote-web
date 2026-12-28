@@ -71,7 +71,7 @@ def _redact_oneline(redactor: Any, value: Any, limit: int) -> str:
         try:
             text = redactor.redact(text)
         except Exception:
-            text = str(text)
+            return ""  # fail-closed — 마스킹 실패 시 원문을 절대 내보내지 않는다
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > limit:
         if limit <= 1:
@@ -238,12 +238,18 @@ class LessonStore:
         scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
         return [item[3] for item in scored[:cap]]
 
-    def format_for_prompt(self, entries: Sequence[Dict[str, Any]]) -> str:
-        """주입용 텍스트 — 항목이 없으면 빈 문자열(프롬프트에 섹션 생략)."""
-        if not entries:
+    def format_for_prompt(self, entries: Sequence[Dict[str, Any]], *,
+                          max_inject: Optional[int] = None) -> str:
+        """주입용 텍스트 — 항목이 없거나 주입 상한이 0이면 빈 문자열(프롬프트에 섹션 생략)."""
+        try:
+            cap = self.max_inject if max_inject is None else int(max_inject)
+        except (TypeError, ValueError):
+            cap = self.max_inject
+        cap = max(0, min(cap, self.max_inject))
+        if cap <= 0 or not entries:
             return ""
         lines = ["## 오답노트 (같은 태그의 과거 실패 — 참고만)"]
-        for rec in list(entries)[: self.max_inject or MAX_INJECT]:
+        for rec in list(entries)[:cap]:
             tags = ",".join(rec.get("tags") or [])[:80]
             symptom = _redact_oneline(self.redactor, rec.get("symptom") or "", MAX_SYMPTOM_CHARS)
             fix = _redact_oneline(self.redactor, rec.get("fix") or "", MAX_FIX_CHARS)
@@ -261,9 +267,13 @@ def query_lessons(path: Any, tags: Any, *, limit: int = MAX_INJECT,
 
 
 def format_lessons(entries: Sequence[Dict[str, Any]], *, redactor: Any = None,
-                   env: Optional[Dict[str, Any]] = None) -> str:
-    """편의 함수 — 주입 텍스트(없으면 빈 문자열)."""
+                   env: Optional[Dict[str, Any]] = None,
+                   max_inject: Optional[int] = None) -> str:
+    """편의 함수 — 주입 텍스트(없으면 빈 문자열). max_inject=0 이면 항상 빈 문자열."""
     if not entries:
         return ""
-    store = LessonStore(Path(os.devnull), redactor=redactor, env=env)
+    store = LessonStore(
+        Path(os.devnull), redactor=redactor, env=env,
+        max_inject=MAX_INJECT if max_inject is None else max_inject,
+    )
     return store.format_for_prompt(entries)

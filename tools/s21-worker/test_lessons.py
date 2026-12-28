@@ -10,7 +10,7 @@ from pathlib import Path
 
 from modules.lessons import (
     LessonStore, MAX_FIX_CHARS, MAX_INJECT, MAX_RECORDS, MAX_SYMPTOM_CHARS,
-    format_lessons, normalize_tags, query_lessons,
+    _redact_oneline, format_lessons, normalize_tags, query_lessons,
 )
 from modules.formatting import make_redactor
 
@@ -142,6 +142,47 @@ class LessonsTests(unittest.TestCase):
         self.assertEqual(normalize_tags([" ./App.py ", "repo_map", "", 123, "a b"]),
                          ["app.py", "repo_map"])
         self.assertEqual(normalize_tags("SINGLE"), ["single"])
+
+    def test_redact_failure_is_fail_closed(self):
+        class BrokenRedactor:
+            def redact(self, _value):
+                raise RuntimeError("redactor boom")
+
+        # _redact_oneline 예외 시 원문 대신 빈 문자열
+        self.assertEqual(_redact_oneline(BrokenRedactor(), f"키 {GITHUB_SECRET}", 80), "")
+        store = LessonStore(self.path, redactor=BrokenRedactor())
+        rec = store.record(repo="o/r", tags=["app.py"],
+                           symptom=f"토큰 {GITHUB_SECRET} 오류", fix=f"키 {LLM_SECRET} 제거")
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["symptom"], "(unknown)")
+        self.assertEqual(rec["fix"], "")
+        raw = self.path.read_text(encoding="utf-8")
+        self.assertNotIn(GITHUB_SECRET, raw)
+        self.assertNotIn(LLM_SECRET, raw)
+        # 주입 텍스트 포맷도 마스킹 실패 시 원문을 내보내지 않는다
+        out = store.format_for_prompt([{"tags": ["app.py"],
+                                        "symptom": f"증상 {GITHUB_SECRET}",
+                                        "fix": f"해결 {LLM_SECRET}", "source": "ci"}])
+        self.assertNotIn(GITHUB_SECRET, out)
+        self.assertNotIn(LLM_SECRET, out)
+
+    def test_max_inject_zero_returns_empty_string(self):
+        self.store.record(repo="o/r", tags=["tag"], symptom="s", fix="f")
+        entries = self.store.query(["tag"])
+        self.assertEqual(len(entries), 1)
+        zero = LessonStore(self.path, redactor=self.redactor, max_inject=0)
+        self.assertEqual(zero.max_inject, 0)
+        self.assertEqual(zero.query(["tag"]), [])
+        self.assertEqual(zero.format_for_prompt(entries), "")
+        # 명시 인자 max_inject=0 도 빈 문자열 · 상한 1 은 1건만
+        self.assertEqual(self.store.format_for_prompt(entries, max_inject=0), "")
+        self.assertEqual(format_lessons(entries, redactor=self.redactor, max_inject=0), "")
+        self.assertIn("오답노트", self.store.format_for_prompt(entries))
+        self.store.record(repo="o/r", tags=["tag"], symptom="s2", fix="f2")
+        entries2 = self.store.query(["tag"])
+        self.assertEqual(len(entries2), 2)
+        one = self.store.format_for_prompt(entries2, max_inject=1)
+        self.assertEqual(one.count("- [ci]"), 1)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@
 /memo <텍스트> (카카오톡 나에게 보내기 — KAKAO_MEMO_ACCESS_TOKEN 필요, modules/kakao_memo.py),
 /junior (주니어 오늘 신문 수동 실시간 발송 — 피드 즉시 수집, modules/junior_news.py),
 /task <repo_alias> <지시문> | status (미니 코더 — 기본 비활성), /menu (또는 /m — 인라인 버튼 메뉴),
+/flag [list | <key> on|off] (allowlist 안전 플래그 조회·변경 — modules/flag_store.py),
 /update [check|apply] (git ff-only 자체 업데이트 — 기본 비활성, modules/self_update.py)
 - 다른 chat_id 에서 온 업데이트는 조용히 무시한다 (핸들러 호출 없음 — callback_query 포함).
 - 봇 토큰이 포함된 URL 은 로그에 남기지 않는다 (예외는 타입만).
@@ -28,8 +29,9 @@ MAX_POLL_TIMEOUT_SECONDS = 50
 
 ALLOWED_BOT_COMMANDS = ("status", "digest", "ddalkak", "check", "pause", "resume",
                         "ask", "handoff", "toggle", "setkey", "place", "memo", "junior",
-                        "task", "update", "menu", "m")
-ARG_BOT_COMMANDS = ("check", "pause", "ask", "handoff", "toggle", "setkey", "place", "memo", "task", "update")
+                        "task", "update", "flag", "menu", "m")
+ARG_BOT_COMMANDS = ("check", "pause", "ask", "handoff", "toggle", "setkey", "place", "memo",
+                    "task", "update", "flag")
 MENU_COMMANDS = ("menu", "m")
 # 버튼 메뉴로 토글할 수 있는 모듈 화이트리스트 (보안 설정·.env 등은 대상 아님).
 MENU_TOGGLE_MODULES = ("web_qa", "ddalkak_watcher", "junior_news",
@@ -248,6 +250,7 @@ class TelegramCommandBot:
             "/ask <질문> · /handoff <메시지> · /toggle <module> on|off · "
             "/setkey <provider> <api_key> [model] | status | off · /place <검색어> · /memo <텍스트> · "
             "/junior · /task <repo_alias> <지시문> | status · "
+            "/flag [list | <key> on|off] · "
             "/update [check|apply] · /menu (버튼 메뉴)"
         )
 
@@ -268,8 +271,8 @@ class TelegramCommandBot:
             if command == "setkey":
                 # /setkey 는 원본 메시지 삭제를 위해 message 전체(message_id 포함)를 받는다.
                 reply = handler(arg, message)
-            elif command == "update":
-                # /update 는 핸들러 안에서도 chat.id 와 TELEGRAM_CHAT_ID 를 다시 대조한다.
+            elif command in ("update", "flag"):
+                # /update · /flag 는 핸들러 안에서도 chat.id 와 TELEGRAM_CHAT_ID 를 다시 대조한다.
                 reply = handler(arg, message)
             elif command in ARG_BOT_COMMANDS:
                 reply = handler(arg)

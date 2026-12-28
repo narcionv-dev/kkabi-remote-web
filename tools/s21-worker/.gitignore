@@ -4,6 +4,8 @@
 !.env.example
 state.json
 state.json.corrupt
+# 런타임 상태 폴더 (lessons.jsonl · flag_audit.jsonl 등 — git 클론 내부 dirty 충돌 방지)
+state/
 .state.json.tmp.*
 auto_update_state.json
 auto_update_state.json.corrupt
