@@ -339,7 +339,21 @@
       "api.github.com",
       "narcion-spec.github.io",
       "narcionv-dev.github.io"
-    ]
+    ],
+    "self_improve": {
+      "enabled": false,
+      "repo_map": true,
+      "lessons": true,
+      "auto_fix": true,
+      "max_fix_attempts": 2,
+      "verify_timeout_seconds": 60,
+      "slice_radius_lines": 30,
+      "outline_max_lines": 40,
+      "error_context_lines": 10,
+      "lessons_max_records": 200,
+      "lessons_max_inject": 3,
+      "lessons_path": "state/lessons.jsonl"
+    }
   },
   "handoff": {
     "enabled": false,

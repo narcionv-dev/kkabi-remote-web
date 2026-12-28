@@ -28,6 +28,12 @@
 - 모든 응답·PR 본문·로그는 `SecretRedactor` 로 비밀값 마스킹.
 - 실제 git/GitHub 호출은 `Runner` / `GitHubClient` 인터페이스로 분리 —
   단위 테스트는 전부 목(mock)으로 검증한다.
+
+1단계 MVP 자기개선 스킬 (`mini_coder.self_improve.enabled=true` 옵트인 · 기본 false):
+- `repo-map` 컨텍스트 슬라이싱(시그니처 목차 + 대상 ±30줄, ast 실패 시 정규식 폴백)
+- `lessons.jsonl` 오답노트(200건 FIFO · SecretRedactor 통과 · 태그 정확 일치 최대 3건 주입)
+- 자율 테스트-수정 루프(`py_compile` + 변경 관련 테스트만 · 실행당 60초 강제 · 최대 2회 ·
+  동일 오류 반복 시 즉시 중단)
 """
 
 from __future__ import annotations
@@ -49,11 +55,15 @@ from urllib import parse as urlparse
 from security import UrllibTransport
 
 try:  # 패키지로 import 될 때와 최상위 모듈로 import 될 때 모두 지원
+    from . import lessons as lessons_mod
+    from . import repo_map as repo_map_mod
     from .formatting import make_redactor
 except ImportError:  # pragma: no cover
+    import lessons as lessons_mod
+    import repo_map as repo_map_mod
     from modules.formatting import make_redactor
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 KST = timezone(timedelta(hours=9))
 
 MAX_PR_BODY_BYTES = 1500
@@ -61,6 +71,10 @@ MAX_TITLE_CHARS = 120
 MAX_PROMPT_CHARS = 11800          # llm_client.MAX_PROMPT_CHARS(12000) 안쪽
 MAX_CONTEXT_CHARS = 9000
 MAX_CONTEXT_FILES = 30
+# repo-map 모드 입력 상한 — 레거시(9000자) 대비 50%+ 절감 목표
+REPO_MAP_MAX_CONTEXT_CHARS = 3600
+REPO_MAP_PER_FILE_CHARS = 2500
+REPO_MAP_MAX_FILES = 3
 MAX_FILE_READ_BYTES = 200_000
 PER_FILE_CHARS = 2500
 MAX_INSTRUCTION_CHARS = 2000
@@ -115,6 +129,28 @@ BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9._/-]+$")
 # 하드코딩 검증 프로파일 (설정으로 새 프로파일을 추가할 수 없다)
 TEST_PROFILES: Tuple[str, ...] = ("python_unittest", "py_compile")
 
+# 1단계 MVP 자기개선 — 코드로 강제하는 상한 (설정으로 늘릴 수 없다)
+AUTO_FIX_MAX_ATTEMPTS = 2
+AUTO_FIX_TIMEOUT_SECONDS = 60
+MAX_RELATED_TEST_FILES = 12
+MAX_LESSON_RECORDS = lessons_mod.MAX_RECORDS  # 200
+MAX_LESSON_INJECT = lessons_mod.MAX_INJECT    # 3
+
+DEFAULT_SELF_IMPROVE_CONFIG: Dict[str, Any] = {
+    "enabled": False,                    # 옵트인 — 기본 false(기존 동작 유지)
+    "repo_map": True,                    # 시그니처 목차 + 대상 ±30줄 슬라이스
+    "lessons": True,                     # lessons.jsonl 기록/주입
+    "auto_fix": True,                    # 관련 테스트만 + 자율 수정 루프
+    "max_fix_attempts": AUTO_FIX_MAX_ATTEMPTS,
+    "verify_timeout_seconds": AUTO_FIX_TIMEOUT_SECONDS,
+    "slice_radius_lines": repo_map_mod.DEFAULT_SLICE_RADIUS,
+    "outline_max_lines": repo_map_mod.DEFAULT_OUTLINE_MAX_LINES,
+    "error_context_lines": 10,
+    "lessons_max_records": MAX_LESSON_RECORDS,
+    "lessons_max_inject": MAX_LESSON_INJECT,
+    "lessons_path": "state/lessons.jsonl",
+}
+
 DEFAULT_MINI_CODER_CONFIG: Dict[str, Any] = {
     "enabled": False,
     "allowed_repos": {},
@@ -130,6 +166,8 @@ DEFAULT_MINI_CODER_CONFIG: Dict[str, Any] = {
     "max_changed_lines": DEFAULT_MAX_CHANGED_LINES,
     # §4-3 신규 외부 URL 허용 도메인
     "allowed_url_hosts": list(DEFAULT_ALLOWED_URL_HOSTS),
+    # 1단계 MVP 자기개선 (옵트인)
+    "self_improve": dict(DEFAULT_SELF_IMPROVE_CONFIG),
 }
 
 DEFAULT_MINI_CODER_STATE: Dict[str, Any] = {
@@ -295,6 +333,7 @@ SECTION_KEYS = frozenset({
     "allowed_repos", "allowed_path_prefixes", "branch_prefix",
     "max_files", "max_patch_bytes", "max_tasks_per_day",
     "max_changed_files", "max_changed_lines", "allowed_url_hosts",
+    "self_improve",
 })
 
 
@@ -386,7 +425,38 @@ def build_settings(config: Any) -> Dict[str, Any]:
             if parsed is not None:
                 repos[alias] = parsed
     settings["allowed_repos"] = repos
+    settings["self_improve"] = _build_self_improve_settings(section.get("self_improve"))
     return settings
+
+
+def _build_self_improve_settings(section: Any) -> Dict[str, Any]:
+    """`mini_coder.self_improve` → 검증된 1단계 MVP 설정 (상한은 코드로 강제)."""
+    out = dict(DEFAULT_SELF_IMPROVE_CONFIG)
+    if not isinstance(section, dict):
+        return out
+    out["enabled"] = section.get("enabled") is True
+    for key in ("repo_map", "lessons", "auto_fix"):
+        out[key] = section.get(key) is not False
+    out["max_fix_attempts"] = _clamp_int(section.get("max_fix_attempts"),
+                                         AUTO_FIX_MAX_ATTEMPTS, 0, AUTO_FIX_MAX_ATTEMPTS)
+    out["verify_timeout_seconds"] = _clamp_int(section.get("verify_timeout_seconds"),
+                                               AUTO_FIX_TIMEOUT_SECONDS, 1,
+                                               AUTO_FIX_TIMEOUT_SECONDS)
+    out["slice_radius_lines"] = _clamp_int(section.get("slice_radius_lines"),
+                                           repo_map_mod.DEFAULT_SLICE_RADIUS, 0, 60)
+    out["outline_max_lines"] = _clamp_int(section.get("outline_max_lines"),
+                                          repo_map_mod.DEFAULT_OUTLINE_MAX_LINES, 5, 60)
+    out["error_context_lines"] = _clamp_int(section.get("error_context_lines"), 10, 2, 20)
+    out["lessons_max_records"] = _clamp_int(section.get("lessons_max_records"),
+                                            MAX_LESSON_RECORDS, 10, MAX_LESSON_RECORDS)
+    out["lessons_max_inject"] = _clamp_int(section.get("lessons_max_inject"),
+                                           MAX_LESSON_INJECT, 0, MAX_LESSON_INJECT)
+    raw_path = section.get("lessons_path")
+    if isinstance(raw_path, str):
+        norm = _normalize_prefix(raw_path)
+        if norm and norm.endswith(".jsonl"):
+            out["lessons_path"] = norm
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -505,6 +575,258 @@ def build_profile_command(profile: str, edited_paths: Sequence[str], *,
             return None
         return ["python3", "-m", "py_compile", *py_files]
     raise MiniCoderError(f"알 수 없는 test_profile: {profile}")
+
+
+# ---------------------------------------------------------------------------
+# 1단계 MVP — 변경 관련 테스트만 선택 · 오류 컨텍스트 · 시그니처
+# ---------------------------------------------------------------------------
+
+def _test_matches_stem(test_stem: str, stem: str) -> bool:
+    if not test_stem or not stem:
+        return False
+    if test_stem in (f"test_{stem}", f"{stem}_test"):
+        return True
+    if test_stem.startswith(f"test_{stem}_"):
+        return True
+    return False
+
+
+def _safe_dir_under_root(root: Path, rel_dir: str) -> Optional[Path]:
+    if not rel_dir:
+        return None
+    candidate = root / rel_dir
+    if candidate.is_symlink():
+        return None
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    try:
+        if not resolved.is_dir():
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
+def select_related_tests(edited_paths: Sequence[str], work_dir: Any,
+                         *, max_files: int = MAX_RELATED_TEST_FILES) -> List[Tuple[str, List[str]]]:
+    """변경 파일과 이름이 맞는 관련 test 파일만 고른다 (전체 테스트는 CI에 위임).
+
+    반환: `[(work_dir 기준 상대 테스트 폴더, [모듈명...])]` — 실행은 그 폴더를 cwd 로
+    `python3 -m unittest <모듈...>` 로 한다. `..`·심링크·work_dir 밖은 거부한다.
+    """
+    try:
+        root = Path(work_dir).resolve()
+    except OSError:
+        return []
+    cap = max(1, min(int(max_files), MAX_RELATED_TEST_FILES))
+    groups: Dict[str, List[str]] = {}
+    seen: set = set()
+    for raw in edited_paths or ():
+        if not isinstance(raw, str):
+            continue
+        parts = [p for p in raw.strip().replace("\\", "/").split("/") if p and p != "."]
+        if not parts or ".." in parts:
+            continue
+        name = parts[-1]
+        if not name.endswith(".py"):
+            continue
+        stem = name[:-3]
+        matches: List[Tuple[str, str]] = []
+        if stem.startswith("test_") or stem.endswith("_test"):
+            rel_dir = "/".join(parts[:-1])
+            if not rel_dir:
+                # 루트의 테스트 파일은 "" 대신 "."? groups key 를 빈 문자열로 둔다.
+                rel_dir = ""
+            matches.append((rel_dir, stem))
+        else:
+            for depth in range(len(parts) - 1, -1, -1):
+                rel_dir = "/".join(parts[:depth])
+                dir_path = root if depth == 0 else _safe_dir_under_root(root, rel_dir)
+                if dir_path is None:
+                    continue
+                found: List[str] = []
+                try:
+                    entries = sorted(dir_path.iterdir(), key=lambda p: p.name)
+                except OSError:
+                    continue
+                for entry in entries:
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    ename = entry.name
+                    if not ename.endswith(".py"):
+                        continue
+                    estem = ename[:-3]
+                    if not (estem.startswith("test_") or estem.endswith("_test")):
+                        continue
+                    if _test_matches_stem(estem, stem):
+                        found.append(estem)
+                if found:
+                    matches.extend((rel_dir, mod) for mod in found)
+                    break
+        for rel_dir, mod in matches:
+            if (rel_dir, mod) in seen:
+                continue
+            seen.add((rel_dir, mod))
+            groups.setdefault(rel_dir, []).append(mod)
+            if len(seen) >= cap:
+                break
+        if len(seen) >= cap:
+            break
+    return [(rel_dir, sorted(mods)) for rel_dir, mods in sorted(groups.items())]
+
+
+def build_self_improve_commands(profile: str, edited_paths: Sequence[str], *,
+                                work_dir: Any = None) -> List[Tuple[List[str], str, str]]:
+    """자율 루프용 검증 명령 — `(argv, cwd, label)`.
+
+    - `py_compile`: 편집한 .py 파일 문법 검사
+    - `python_unittest`: 변경 파일과 관련된 테스트 파일만 (`select_related_tests`)
+    전체 테스트는 CI에 위임한다.
+    """
+    if profile not in TEST_PROFILES:
+        raise MiniCoderError(f"알 수 없는 test_profile: {profile}")
+    if work_dir is None:
+        return []
+    commands: List[Tuple[List[str], str, str]] = []
+    py_files = [p for p in edited_paths if isinstance(p, str) and p.endswith(".py")]
+    if py_files:
+        commands.append((["python3", "-m", "py_compile", *py_files], str(work_dir), "py_compile"))
+    if profile == "python_unittest":
+        for rel_dir, modules in select_related_tests(edited_paths, work_dir):
+            cwd = (Path(work_dir) / rel_dir) if rel_dir else Path(work_dir)
+            commands.append((["python3", "-m", "unittest", *modules], str(cwd),
+                             "python_unittest"))
+    return commands
+
+
+def _locate_workspace_path(path_text: str, work_root: Path,
+                           candidate_paths: Sequence[str]) -> Optional[str]:
+    raw = str(path_text or "").strip().strip("'\"")
+    if not raw or "\x00" in raw:
+        return None
+    normalized = raw.replace("\\", "/")
+    direct: Optional[str] = None
+    if Path(normalized).is_absolute():
+        try:
+            rel = Path(normalized).resolve().relative_to(work_root)
+            direct = rel.as_posix()
+        except (OSError, ValueError):
+            direct = None
+    else:
+        parts = [p for p in normalized.split("/") if p and p != "."]
+        if ".." not in parts:
+            try:
+                cand = (work_root / "/".join(parts)).resolve()
+                cand.relative_to(work_root)
+                if cand.is_file():
+                    direct = cand.relative_to(work_root).as_posix()
+            except (OSError, ValueError):
+                direct = None
+    if direct:
+        return direct
+    # 상대 경로가 하위 폴더 cwd 기준으로 찍힌 경우 — 후보 경로의 basename/suffix 로 보정
+    leaf = normalized.rsplit("/", 1)[-1]
+    for cand in candidate_paths or ():
+        if not isinstance(cand, str) or not cand:
+            continue
+        if cand == normalized or cand.endswith("/" + normalized) or cand.rsplit("/", 1)[-1] == leaf:
+            return cand
+    return None
+
+
+def extract_error_excerpts(output: Any, candidate_paths: Sequence[str], work_dir: Any,
+                           *, radius: int = 10, max_excerpts: int = 2,
+                           max_chars: int = 1200) -> str:
+    """실패 로그의 오류 위치에서 ±radius줄만 발췌한다 (모델 재시도 프롬프트용)."""
+    text = str(output or "")
+    if not text.strip():
+        return ""
+    try:
+        work_root = Path(work_dir).resolve()
+    except OSError:
+        return ""
+    radius = max(1, min(int(radius), 20))
+    locations: List[Tuple[str, int]] = []
+    seen: set = set()
+    file_re = re.compile(r'File "([^"]+)", line (\d+)')
+    paren_re = re.compile(r"\(([^()\s]+\.py), line (\d+)\)")
+    colon_re = re.compile(r"^([^\s:]+\.[A-Za-z0-9]+):(\d+):")
+    for line in text.splitlines():
+        found: List[Tuple[str, str]] = []
+        found.extend(file_re.findall(line))
+        found.extend(paren_re.findall(line))
+        colon = colon_re.match(line.strip())
+        if colon:
+            found.append((colon.group(1), colon.group(2)))
+        for raw_path, raw_line in found:
+            rel = _locate_workspace_path(raw_path, work_root, candidate_paths)
+            try:
+                lineno = int(raw_line)
+            except (TypeError, ValueError):
+                continue
+            if not rel or lineno <= 0 or (rel, lineno) in seen:
+                continue
+            seen.add((rel, lineno))
+            locations.append((rel, lineno))
+            if len(locations) >= max(1, int(max_excerpts)):
+                break
+        if len(locations) >= max(1, int(max_excerpts)):
+            break
+    if not locations:
+        return ""
+    workspace = Workspace(work_root)
+    parts: List[str] = []
+    used = 0
+    for rel, lineno in locations:
+        try:
+            content = workspace.read_text(rel)
+        except MiniCoderError:
+            continue
+        lines = content.splitlines()
+        if not lines:
+            continue
+        start = max(1, lineno - radius)
+        end = min(len(lines), lineno + radius)
+        header = f"--- 오류 위치: {rel} L{start}-{end} ---\n"
+        piece = header + "\n".join(lines[start - 1:end]) + "\n"
+        remaining = int(max_chars) - used
+        if remaining <= len(header) + 20:
+            break
+        if len(piece) > remaining:
+            piece = piece[: max(0, remaining - 1)].rstrip() + "…\n"
+        parts.append(piece)
+        used += len(piece)
+        if used >= int(max_chars):
+            break
+    return "".join(parts)
+
+
+def error_signature(output: Any, returncode: Any = None) -> str:
+    """같은 오류가 반복되는지 비교하는 안정 시그니처 (임시경로·줄번호는 정규화)."""
+    text = str(output or "")
+    keep: List[str] = []
+    for line in text.splitlines():
+        candidate = line.strip()
+        if not candidate:
+            continue
+        if (re.match(r"^(FAIL|ERROR):\s+", candidate)
+                or re.match(r"^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception)\b", candidate)
+                or re.search(r"\b[A-Za-z_][A-Za-z0-9_.]*(Error|Exception):", candidate[:160])):
+            keep.append(candidate)
+    if not keep:
+        tail = [line.strip() for line in text.splitlines() if line.strip()]
+        keep = tail[-2:] if tail else []
+    signature = " | ".join(keep[:4])
+    signature = re.sub(r'File "[^"]+", line \d+', 'File "…", line N', signature)
+    signature = re.sub(r"\([^()]*\.py, line \d+\)", "(…, line N)", signature)
+    signature = re.sub(r"\s+", " ", signature).strip().lower()
+    if not signature and isinstance(returncode, int) and returncode != 0:
+        signature = f"exit {returncode}"
+    return _short(signature, 200)
+
 
 
 # ---------------------------------------------------------------------------
@@ -943,7 +1265,8 @@ def make_branch_name(prefix: str, summary: Any, alias: Any, now_ts: float) -> st
 
 
 def build_pr_body(*, repo: str, alias: str, instruction: Any, summary: Any,
-                  edited_paths: Sequence[str], profile: str, branch: str) -> str:
+                  edited_paths: Sequence[str], profile: str, branch: str,
+                  extras: Sequence[str] = ()) -> str:
     files = ", ".join(f"`{p}`" for p in edited_paths)
     lines = [
         "## s21-worker 미니 코더 (Draft)",
@@ -953,10 +1276,16 @@ def build_pr_body(*, repo: str, alias: str, instruction: Any, summary: Any,
         f"- 요약: {_short(summary, 200)}",
         f"- 수정 파일 ({len(edited_paths)}): {files}",
         f"- 검증: `{profile}` 통과",
+    ]
+    for extra in extras or ():
+        text = one_line(extra)
+        if text:
+            lines.append(f"- {text}")
+    lines.extend([
         f"- 브랜치: `{branch}`",
         "",
         "🤖 s21-worker mini coder — 사람 검토 후 병합하세요.",
-    ]
+    ])
     return "\n".join(lines)
 
 
@@ -1180,10 +1509,53 @@ class MiniCoder:
         except Exception:
             pass
 
-    def _collect_context(self, workspace: Workspace, prefixes: Sequence[str]) -> str:
+    # ------------------------------------------------------------------ 1단계 MVP 자기개선
+
+    def _self_improve(self) -> Dict[str, Any]:
+        si = self.settings.get("self_improve")
+        return si if isinstance(si, dict) else dict(DEFAULT_SELF_IMPROVE_CONFIG)
+
+    def _lessons_path(self) -> Path:
+        rel = str(self._self_improve().get("lessons_path") or "state/lessons.jsonl")
+        return self.base_dir / rel
+
+    def _lesson_store(self) -> lessons_mod.LessonStore:
+        si = self._self_improve()
+        return lessons_mod.LessonStore(
+            self._lessons_path(), redactor=self.redactor,
+            max_records=int(si.get("lessons_max_records", MAX_LESSON_RECORDS)),
+            max_inject=int(si.get("lessons_max_inject", MAX_LESSON_INJECT)),
+        )
+
+    def _record_lesson(self, *, repo: str, tags: Sequence[str], symptom: Any,
+                       fix: Any, source: str) -> None:
+        si = self._self_improve()
+        if not (si.get("enabled") and si.get("lessons")):
+            return
+        try:
+            rec = self._lesson_store().record(
+                repo=repo, tags=list(tags), symptom=symptom, fix=fix, source=source,
+                ts=datetime.fromtimestamp(self._now(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+            if rec is not None:
+                self.log(f"[mini_coder] lesson recorded: source={rec.get('source')}")
+        except Exception as exc:  # 오답노트 실패로 작업을 막지 않는다
+            self.log(f"[mini_coder] lesson record failed: {type(exc).__name__}")
+
+    def _lessons_prompt_block(self, *, repo: str, tags: Sequence[str]) -> str:
+        si = self._self_improve()
+        if not (si.get("enabled") and si.get("lessons")):
+            return ""
+        try:
+            store = self._lesson_store()
+            entries = store.query(list(tags), limit=int(si.get("lessons_max_inject", MAX_LESSON_INJECT)),
+                                  repo=repo)
+            return store.format_for_prompt(entries) if entries else ""
+        except Exception as exc:
+            self.log(f"[mini_coder] lesson query failed: {type(exc).__name__}")
+            return ""
+
+    def _iter_context_files(self, workspace: Workspace, prefixes: Sequence[str]):
         root = workspace.root
-        blocks: List[str] = []
-        total = 0
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
             for name in sorted(filenames):
@@ -1207,6 +1579,17 @@ class MiniCoder:
                     content = data.decode("utf-8")
                 except UnicodeDecodeError:
                     continue
+                yield rel, content
+
+    def _collect_context(self, workspace: Workspace, prefixes: Sequence[str], *,
+                         focus_terms: Sequence[str] = (), repo_map_on: bool = False,
+                         radius: int = repo_map_mod.DEFAULT_SLICE_RADIUS,
+                         outline_max_lines: int = repo_map_mod.DEFAULT_OUTLINE_MAX_LINES) -> str:
+        if not repo_map_on or not focus_terms:
+            # 레거시 동작 유지 (repo-map 비활성 또는 한국어 전용 지시문으로 매칭 토큰이 없을 때)
+            blocks: List[str] = []
+            total = 0
+            for rel, content in self._iter_context_files(workspace, prefixes):
                 content = self.redact(content)[:PER_FILE_CHARS]
                 block = f"### FILE: {rel}\n{content}\n"
                 remaining = MAX_CONTEXT_CHARS - total
@@ -1218,16 +1601,62 @@ class MiniCoder:
                 total += len(block)
                 if len(blocks) >= MAX_CONTEXT_FILES or total >= MAX_CONTEXT_CHARS:
                     return "".join(blocks)
+            return "".join(blocks) if blocks else "(표시할 텍스트 파일 없음)\n"
+
+        # repo-map 모드: 지시문 키워드와 관련된 파일만 목차+±30줄 슬라이스, 나머지는 경로 목록만.
+        terms = [str(t or "").lower() for t in focus_terms if str(t or "").strip()]
+        scored: List[Tuple[int, str, str]] = []
+        all_paths: List[str] = []
+        for rel, raw_content in self._iter_context_files(workspace, prefixes):
+            content = self.redact(raw_content)
+            all_paths.append(rel)
+            rel_l = rel.lower()
+            score = 0
+            for term in terms:
+                if term in rel_l:
+                    score += 4
+            syms = repo_map_mod.extract_symbols(content)
+            for sym in syms:
+                if repo_map_mod.symbol_matches(sym, terms):
+                    score += 3
+                    break
+            lowered = content.lower()
+            for term in terms:
+                if term not in rel_l and term in lowered:
+                    score += 1
+            scored.append((score, rel, content))
+
+        relevant = sorted([item for item in scored if item[0] > 0], key=lambda x: (-x[0], x[1]))
+        if not relevant:
+            return ("(관련 파일 없음 — 파일 목록: " + ", ".join(all_paths[:40])[:400] + ")\n"
+                    if all_paths else "(표시할 텍스트 파일 없음)\n")
+        blocks = []
+        total = 0
+        chosen: List[Tuple[int, str, str]] = relevant[:REPO_MAP_MAX_FILES]
+        for _score, rel, content in chosen:
+            block = repo_map_mod.build_context_block(
+                rel, content, focus_terms=terms, radius=radius,
+                max_outline_lines=outline_max_lines, max_chars=REPO_MAP_PER_FILE_CHARS)
+            remaining = REPO_MAP_MAX_CONTEXT_CHARS - total
+            if remaining <= 200:
+                break
+            if len(block) > remaining:
+                block = block[:remaining]
+            blocks.append(block)
+            total += len(block)
+            if total >= REPO_MAP_MAX_CONTEXT_CHARS:
+                break
+        if len(chosen) < len(all_paths):
+            taken = {rel for _, rel, _ in chosen}
+            other = [rel for _, rel, _ in scored if rel not in taken]
+            if other:
+                note = "### 기타 파일: " + ", ".join(sorted(other))[:400] + "\n"
+                if total + len(note) <= MAX_CONTEXT_CHARS:
+                    blocks.append(note)
         return "".join(blocks) if blocks else "(표시할 텍스트 파일 없음)\n"
 
-    def _build_prompt(self, alias: str, repo: str, instruction: str,
-                      settings: Dict[str, Any], workspace: Workspace) -> str:
-        prefixes = settings["allowed_path_prefixes"]
-        context = self._collect_context(workspace, prefixes)
-        prefix_note = ", ".join(prefixes) if prefixes else "(제한 없음 — 단, 차단 경로는 항상 금지)"
-        prompt = (
-            f"저장소: {repo} (별칭 {alias})\n"
-            f"지시문: {self.redact(_short(instruction, MAX_INSTRUCTION_CHARS))}\n\n"
+    def _prompt_rules(self, settings: Dict[str, Any], prefix_note: str) -> str:
+        return (
             "아래 스키마의 JSON 객체 하나만 출력하세요(코드펜스·설명 금지):\n"
             '{"summary": "한 줄 요약", "edits": [{"path": "상대경로", '
             '"search": "원문에서 정확히 한 번 일치하는 문자열", "replace": "바꿀 문자열"}]}\n'
@@ -1240,11 +1669,95 @@ class MiniCoder:
             "worker.py, telegram_bot.py, secrets, 절대 경로, .., 심링크\n"
             "- 셸 명령·실행 코드(eval/exec/subprocess/shell=True/curl/wget/chmod/base64/동적 import) "
             "추가 금지. 허용 도메인 밖의 새 외부 URL 추가 금지. 정확한 문자열 치환만 허용합니다.\n"
-            "- 비밀값(토큰·키)을 출력하거나 파일에 넣지 마세요.\n\n"
-            "현재 파일:\n"
+            "- 비밀값(토큰·키)을 출력하거나 파일에 넣지 마세요.\n"
+        )
+
+    def _build_prompt(self, alias: str, repo: str, instruction: str,
+                      settings: Dict[str, Any], workspace: Workspace) -> str:
+        prefixes = settings["allowed_path_prefixes"]
+        si = settings.get("self_improve") or {}
+        si_on = bool(si.get("enabled"))
+        focus_terms = repo_map_mod.extract_focus_terms(instruction) if (si_on and si.get("repo_map")) else []
+        context = self._collect_context(
+            workspace, prefixes, focus_terms=focus_terms,
+            repo_map_on=bool(si_on and si.get("repo_map")),
+            radius=int(si.get("slice_radius_lines", repo_map_mod.DEFAULT_SLICE_RADIUS)),
+            outline_max_lines=int(si.get("outline_max_lines", repo_map_mod.DEFAULT_OUTLINE_MAX_LINES)),
+        )
+        prefix_note = ", ".join(prefixes) if prefixes else "(제한 없음 — 단, 차단 경로는 항상 금지)"
+        lessons_block = self._lessons_prompt_block(repo=repo, tags=focus_terms)
+        prompt = (
+            f"저장소: {repo} (별칭 {alias})\n"
+            f"지시문: {self.redact(_short(instruction, MAX_INSTRUCTION_CHARS))}\n\n"
+            + self._prompt_rules(settings, prefix_note)
+            + ((lessons_block + "\n\n") if lessons_block else "")
+            + "현재 파일:\n"
             f"{context}"
         )
         return prompt[:MAX_PROMPT_CHARS]
+
+    def _build_retry_prompt(self, *, alias: str, repo: str, instruction: str,
+                            settings: Dict[str, Any], workspace: Workspace,
+                            edited_paths: Sequence[str], attempt: int,
+                            error_label: str, error_output: str,
+                            error_excerpts: str, lessons_block: str) -> str:
+        si = settings.get("self_improve") or {}
+        max_attempts = int(si.get("max_fix_attempts", AUTO_FIX_MAX_ATTEMPTS))
+        radius = int(si.get("error_context_lines", 10))
+        prefixes = settings["allowed_path_prefixes"]
+        prefix_note = ", ".join(prefixes) if prefixes else "(제한 없음 — 단, 차단 경로는 항상 금지)"
+        # 변경 파일 목차만 간단히 (전문 금지)
+        outline_parts: List[str] = []
+        for path in list(edited_paths)[:8]:
+            try:
+                content = self.redact(workspace.read_text(path))
+            except MiniCoderError:
+                continue
+            outline = repo_map_mod.extract_outline(
+                content, max_lines=int(si.get("outline_max_lines", repo_map_mod.DEFAULT_OUTLINE_MAX_LINES)))
+            if outline:
+                outline_parts.append(f"### OUTLINE {path}\n" + "\n".join(outline) + "\n")
+        error_tail = _tail(self.redact(error_output), 500)
+        prompt = (
+            f"저장소: {repo} (별칭 {alias})\n"
+            f"지시문: {self.redact(_short(instruction, MAX_INSTRUCTION_CHARS))}\n\n"
+            + self._prompt_rules(settings, prefix_note)
+            + (f"- 이전 수정 시도가 검증({error_label})에 실패했습니다. 자율 수정 {attempt}/{max_attempts}회차입니다.\n"
+               f"- 아래 오류 메시지와 오류 위치 주변(±{radius}줄)만 참고해 최소 수정을 제안하세요.\n\n")
+            + ((lessons_block + "\n\n") if lessons_block else "")
+            + "오류 요약:\n"
+            + (error_tail or "(출력 없음)") + "\n\n"
+            + (error_excerpts + "\n" if error_excerpts else "")
+            + ("".join(outline_parts) + "\n" if outline_parts else "")
+        )
+        return prompt[:MAX_PROMPT_CHARS]
+
+    def _llm_generate(self, prompt: str) -> str:
+        complete_with_task = getattr(self.llm_client, "complete_with_task", None)
+        if callable(complete_with_task):
+            return complete_with_task("coding", prompt, system=SYSTEM_PROMPT)
+        return self.llm_client.complete(prompt, system=SYSTEM_PROMPT)
+
+    def _run_verification(self, profile: str, edited_paths: Sequence[str],
+                          work_dir: Path, si: Dict[str, Any]) -> Dict[str, Any]:
+        """자율 루프용 검증 — py_compile + 변경 관련 테스트만, 실행당 최대 60초 강제."""
+        commands = build_self_improve_commands(profile, edited_paths, work_dir=work_dir)
+        timeout = min(float(si.get("verify_timeout_seconds", AUTO_FIX_TIMEOUT_SECONDS)),
+                      float(AUTO_FIX_TIMEOUT_SECONDS))
+        if not commands:
+            return {"ok": True, "returncode": 0, "label": "관련 테스트 없음",
+                    "output": "", "runs": 0}
+        label = commands[-1][2]
+        if len(commands) > 1 and any(cmd[2] == "py_compile" for cmd in commands):
+            label = "py_compile+" + label
+        for argv, cwd, cmd_label in commands:
+            res = self.runner.run(argv, cwd=cwd, timeout=timeout)
+            combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+            if not res.ok:
+                return {"ok": False, "returncode": res.returncode, "label": cmd_label,
+                        "output": combined, "runs": len(commands),
+                        "timed_out": bool(getattr(res, "timed_out", False))}
+        return {"ok": True, "returncode": 0, "label": label, "output": "", "runs": len(commands)}
 
     def run_task(self, alias: str, instruction: str) -> str:
         settings = self.settings
@@ -1297,11 +1810,7 @@ class MiniCoder:
 
         # 4) LLM 호출 (coding budget — complete_with_task 가 있으면 적용, 테스트 목은 legacy 경로)
         try:
-            complete_with_task = getattr(self.llm_client, "complete_with_task", None)
-            if callable(complete_with_task):
-                raw = complete_with_task("coding", prompt, system=SYSTEM_PROMPT)
-            else:
-                raw = self.llm_client.complete(prompt, system=SYSTEM_PROMPT)
+            raw = self._llm_generate(prompt)
         except Exception as exc:
             exc_message = self.redact(str(exc))
             detail = f"{type(exc).__name__}: {exc_message}" if exc_message else type(exc).__name__
@@ -1325,6 +1834,22 @@ class MiniCoder:
             return self._fail(alias, "편집 거부", str(exc))
 
         # 6.5) FINAL SECURITY SCAN — git diff 생성 → 민감정보·위험코드·신규 외부 URL·변경량 검사
+        si = settings.get("self_improve") or {}
+
+        def _failure_tags(text: Any) -> List[str]:
+            tags: List[str] = []
+            for path in edited_paths:
+                base = str(path).rsplit("/", 1)[-1]
+                for cand in (base, base.rsplit(".", 1)[0], str(path)):
+                    tag = lessons_mod.normalize_tag(cand)
+                    if tag and tag not in tags:
+                        tags.append(tag)
+            for token in repo_map_mod.extract_focus_terms(text, limit=12):
+                tag = lessons_mod.normalize_tag(token)
+                if tag and tag not in tags:
+                    tags.append(tag)
+            return tags[: lessons_mod.MAX_TAGS]
+
         def _current_contents() -> Dict[str, str]:
             out: Dict[str, str] = {}
             for path in edited_paths:
@@ -1372,28 +1897,144 @@ class MiniCoder:
             restore_files(workspace, originals)
             kinds = ",".join(sorted({str(f.get("category")) for f in findings}))
             self.log(f"[mini_coder] security block: {alias}: stage={stage} kinds={kinds}")
-            return security_block_message(findings)
+            message = security_block_message(findings)
+            if si.get("enabled") and si.get("lessons"):
+                detail = message.splitlines()[1] if len(message.splitlines()) > 1 else kinds
+                self._record_lesson(
+                    repo=repo, tags=_failure_tags(detail), symptom=detail,
+                    fix="차단 경로·패턴 확인 후 재시도", source="guard")
+            return message
 
         final_findings = _scan("final")
         if final_findings:
             return _block(final_findings, "final")
 
         # 7) 검증 게이트 (하드코딩 프로파일만, shell=False)
-        argv = build_profile_command(profile, edited_paths, work_dir=work_dir)
-        test_note = profile if argv is not None else "py_compile(대상 없음)"
-        if argv is not None:
-            result = self.runner.run(argv, cwd=str(work_dir), timeout=timeout)
-            if not result.ok:
-                restore_files(workspace, originals)
-                combined = f"{result.stdout or ''}\n{result.stderr or ''}"
-                tail = _tail(self.redact(combined), 220)
-                reason = f"{profile} exit {result.returncode}" + (f" · {tail}" if tail else "")
-                self.log(
-                    f"[mini_coder] verification failed: {alias}: {profile} exit {result.returncode}")
-                return self._two(
-                    f"❌ 미니 코더 실패 — {alias}: 검증 테스트 실패",
-                    f"{reason} · 커밋/푸시/PR 안 함 (수정 원복)",
-                )
+        test_note = profile
+        auto_fix_note = ""
+        if si.get("enabled") and si.get("auto_fix"):
+            # 1단계 MVP: py_compile + 변경 관련 테스트만(전체는 CI 위임) · 60초 강제 · 자율 수정 최대 2회
+            verify = self._run_verification(profile, edited_paths, work_dir, si)
+            if verify["ok"]:
+                test_note = str(verify.get("label") or profile)
+            else:
+                max_attempts = int(si.get("max_fix_attempts", AUTO_FIX_MAX_ATTEMPTS))
+                seen_sigs: List[str] = [error_signature(verify.get("output"), verify.get("returncode"))]
+                attempts_done = 0
+                last_summary = summary
+                verify_ok = False
+                while attempts_done < max_attempts:
+                    attempts_done += 1
+                    candidate_paths = list(edited_paths)
+                    for rel_dir, mods in select_related_tests(edited_paths, work_dir):
+                        for mod in mods:
+                            rel_file = f"{rel_dir}/{mod}.py" if rel_dir else f"{mod}.py"
+                            if rel_file not in candidate_paths:
+                                candidate_paths.append(rel_file)
+                    excerpts = extract_error_excerpts(
+                        verify.get("output"), candidate_paths, work_dir,
+                        radius=int(si.get("error_context_lines", 10)),
+                        max_excerpts=2, max_chars=1200)
+                    query_text = " ".join([instruction, " ".join(str(p) for p in edited_paths),
+                                           str(verify.get("output") or "")])
+                    lessons_block = self._lessons_prompt_block(
+                        repo=repo, tags=repo_map_mod.extract_focus_terms(query_text))
+                    retry_prompt = self._build_retry_prompt(
+                        alias=alias, repo=repo, instruction=instruction, settings=settings,
+                        workspace=workspace, edited_paths=edited_paths, attempt=attempts_done,
+                        error_label=str(verify.get("label") or profile),
+                        error_output=str(verify.get("output") or ""),
+                        error_excerpts=excerpts, lessons_block=lessons_block)
+                    try:
+                        raw_retry = self._llm_generate(retry_prompt)
+                    except Exception as exc:
+                        self.log(f"[mini_coder] retry llm failed: {alias}: {type(exc).__name__}")
+                        verify = {"ok": False, "returncode": -1, "label": "LLM 호출 실패",
+                                  "output": self.redact(str(exc))}
+                        break
+                    try:
+                        retry_plan = parse_llm_plan(
+                            raw_retry, max_files=settings["max_files"],
+                            max_patch_bytes=settings["max_patch_bytes"],
+                            allowed_prefixes=settings["allowed_path_prefixes"])
+                    except MiniCoderError as exc:
+                        sig = "plan:" + one_line(str(exc)).lower()
+                        if sig in seen_sigs:
+                            break
+                        seen_sigs.append(sig)
+                        verify = {"ok": False, "returncode": -1, "label": "계획 거부",
+                                  "output": str(exc)}
+                        continue
+                    try:
+                        retry_originals, retry_paths = apply_plan(workspace, retry_plan)
+                    except MiniCoderError as exc:
+                        sig = "apply:" + one_line(str(exc)).lower()
+                        if sig in seen_sigs:
+                            break
+                        seen_sigs.append(sig)
+                        verify = {"ok": False, "returncode": -1, "label": "편집 거부",
+                                  "output": str(exc)}
+                        continue
+                    for path, content in retry_originals.items():
+                        if path not in originals:
+                            originals[path] = content
+                    for path in retry_paths:
+                        if path not in edited_paths:
+                            edited_paths.append(path)
+                    last_summary = retry_plan.summary or last_summary
+                    retry_findings = _scan(f"retry{attempts_done}")
+                    if retry_findings:
+                        return _block(retry_findings, f"retry{attempts_done}")
+                    verify = self._run_verification(profile, edited_paths, work_dir, si)
+                    if verify["ok"]:
+                        verify_ok = True
+                        auto_fix_note = f"자율 수정 {attempts_done}회 후 통과"
+                        test_note = str(verify.get("label") or profile)
+                        break
+                    sig = error_signature(verify.get("output"), verify.get("returncode"))
+                    if sig in seen_sigs:
+                        break  # 동일 오류 시그니처 반복 → 즉시 중단
+                    seen_sigs.append(sig)
+                if not verify_ok:
+                    restore_files(workspace, originals)
+                    combined = str(verify.get("output") or "")
+                    tail = _tail(self.redact(combined), 220)
+                    exit_code = verify.get("returncode")
+                    reason = f"{profile} exit {exit_code}" + (f" · {tail}" if tail else "")
+                    if attempts_done > 0:
+                        reason += f" (자율 수정 {attempts_done}회 시도)"
+                    self.log(
+                        f"[mini_coder] verification failed: {alias}: {profile} exit {exit_code}")
+                    self._record_lesson(
+                        repo=repo, tags=_failure_tags(combined or reason),
+                        symptom=(error_signature(combined, exit_code) or reason),
+                        fix=(last_summary or "자율 수정 실패 — 수동 확인 필요"),
+                        source="ci")
+                    return self._two(
+                        f"❌ 미니 코더 실패 — {alias}: 검증 테스트 실패",
+                        f"{reason} · 커밋/푸시/PR 안 함 (수정 원복)",
+                    )
+        else:
+            argv = build_profile_command(profile, edited_paths, work_dir=work_dir)
+            test_note = profile if argv is not None else "py_compile(대상 없음)"
+            if argv is not None:
+                result = self.runner.run(argv, cwd=str(work_dir), timeout=timeout)
+                if not result.ok:
+                    restore_files(workspace, originals)
+                    combined = f"{result.stdout or ''}\n{result.stderr or ''}"
+                    tail = _tail(self.redact(combined), 220)
+                    reason = f"{profile} exit {result.returncode}" + (f" · {tail}" if tail else "")
+                    self.log(
+                        f"[mini_coder] verification failed: {alias}: {profile} exit {result.returncode}")
+                    if si.get("enabled") and si.get("lessons"):
+                        self._record_lesson(
+                            repo=repo, tags=_failure_tags(combined or reason),
+                            symptom=(error_signature(combined, result.returncode) or reason),
+                            fix=(summary or "수동 확인 필요"), source="ci")
+                    return self._two(
+                        f"❌ 미니 코더 실패 — {alias}: 검증 테스트 실패",
+                        f"{reason} · 커밋/푸시/PR 안 함 (수정 원복)",
+                    )
 
         # 7.5) SECOND SECURITY SCAN — 테스트 실행 뒤 다시 DIFF 검사 (변조·부산물 차단)
         second_findings = _scan("second")
@@ -1454,7 +2095,8 @@ class MiniCoder:
         title = self.redact(_short(f"[s21-task] {summary} ({alias})", MAX_TITLE_CHARS))
         body = build_pr_body(
             repo=repo, alias=alias, instruction=instruction, summary=summary,
-            edited_paths=edited_paths, profile=profile, branch=branch)
+            edited_paths=edited_paths, profile=profile, branch=branch,
+            extras=([auto_fix_note] if auto_fix_note else []))
         body = truncate_utf8(self.redact(body), MAX_PR_BODY_BYTES)
         output_findings = scan_outputs_for_secrets({
             "pr_body": body, "pr_title": title, "commit_message": commit_msg,
