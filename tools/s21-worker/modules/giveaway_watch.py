@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""modules/giveaway_watch.py — 정기 경품·이벤트 4곳 통합 감시 모듈 (기본 비활성 · 읽기 전용).
+"""modules/giveaway_watch.py — 정기 경품·이벤트 5곳 통합 감시 모듈 (기본 비활성 · 읽기 전용).
 
-대상 4곳 (2026-12-27 실측, 모두 로그인 없이 200):
+대상 5곳 (2026-12-27~28 실측, 모두 로그인 없이 200):
 1. today_radar    https://today-radar.github.io/
    HTML 안 인라인 스크립트 `const EVENTS = [ { id, title, dday, url, ... } ]` (JS 객체 배열).
 2. daily_ssalmeok https://recon987.github.io/daily-ssalmeok/data/events.json
@@ -10,14 +10,21 @@
    `/events` 페이지가 링크하는 JSON (`events[]` 에 slug·title·url·deadline_kst 포함, `ended[]` = 제외).
 4. silsuryung     https://silsuryung.com/events
    서버 렌더링 HTML `ul.event-list > li` 정적 목록 (h3 제목 · time[datetime] 마감 · a[href] 링크).
+5. answerpick     https://minmax10.com/events/
+   서버 렌더링 HTML `li.item.is-card` 정적 목록 (`h3.item-title > a[href]` 제목·상대링크 ·
+   `span.dday > span.num` D-day + `span.date` 마감). `/` 홈은 정적 목록이 12건뿐이고 나머지는
+   JS 가 그리므로 전체 904건이 정적으로 내려오는 `/events/` 를 감시한다.
+   robots.txt: `User-agent: *` → `Allow: /`, `Disallow: /api/v1/` — `/api/v1/` 하위 경로는
+   설정 검증·요청 직전·리다이렉트 홉에서 모두 차단하고 요청하지 않는다.
 
 원칙:
 - 허용 호스트 화이트리스트(ALLOWED_HOSTS) 외 호스트는 설정·리다이렉트 모두 차단한다.
   `triedit.kr` 은 크롤링 금지 대상이라 화이트리스트에 없으며 설정으로도 넣을 수 없다.
-- 소스별 독립 파서: 한 곳이 403/500/구조 변경으로 실패해도 나머지 3곳은 정상 처리한다.
-  (4곳 모두 실패할 때만 ModuleError.)
+- 소스별 독립 파서: 한 곳이 403/500/구조 변경으로 실패해도 나머지 4곳은 정상 처리한다.
+  (5곳 모두 실패할 때만 ModuleError.)
 - 응답 크기 상한(기본 2MB)·timeout·리다이렉트 매 홉 검증은 security.follow_safe_request 를 쓴다.
-- `state.seen_ids` 는 소스별 ID 목록(소스당 최대 400개). 첫 실행(소스별 기준선)은 현재 ID 저장만 하고
+- `state.seen_ids` 는 소스별 ID 목록(기본 소스당 최대 400개, 앤서픽만 1500개 — 활성 공고 ~904건).
+  첫 실행(소스별 기준선)은 현재 ID 저장만 하고
   알림 0건, 이후 새 항목만 텔레그램 요약 1건(신규 항목당 2줄, 최대 10건, 나머지는 `… 외 N건`).
 - 새 ID 는 텔레그램 발송이 성공한 뒤 `on_alerts_sent` 에서만 `seen_ids` 에 넣는다(실패 시 재시도).
 - LLM 호출 없음. 응모·개인정보 입력 없음(알림만).
@@ -28,13 +35,14 @@ from __future__ import annotations
 import hashlib
 import html as html_lib
 import json
+import posixpath
 import re
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
-from security import NetworkError, SSRFBlocked, follow_safe_request
+from security import NetworkError, SSRFBlocked, UrllibTransport, follow_safe_request
 
 try:
     from .base import Alert, BaseModule, ModuleConfigError, ModuleError, ModuleMetadata
@@ -52,10 +60,12 @@ ALLOW_HOSTS: Tuple[str, ...] = (
     "recon987.github.io",
     "utilpick.com",
     "silsuryung.com",
+    "minmax10.com",
 )
 ALLOWED_HOSTS = frozenset(ALLOW_HOSTS)
 
-SOURCE_ORDER: Tuple[str, ...] = ("today_radar", "daily_ssalmeok", "utilpick", "silsuryung")
+SOURCE_ORDER: Tuple[str, ...] = (
+    "today_radar", "daily_ssalmeok", "utilpick", "silsuryung", "answerpick")
 DEFAULT_SOURCES: Dict[str, Dict[str, str]] = {
     "today_radar": {"label": "오늘의 공짜 레이더", "url": "https://today-radar.github.io/"},
     "daily_ssalmeok": {
@@ -64,11 +74,26 @@ DEFAULT_SOURCES: Dict[str, Dict[str, str]] = {
     },
     "utilpick": {"label": "유틸픽", "url": "https://utilpick.com/api/events"},
     "silsuryung": {"label": "머니디데이", "url": "https://silsuryung.com/events"},
+    "answerpick": {"label": "앤서픽", "url": "https://minmax10.com/events/"},
+}
+
+# robots.txt 경로 차단 — minmax10.com 은 `Disallow: /api/v1/` (유료 API)라 요청하지 않는다.
+MINMAX10_HOST = "minmax10.com"
+ROBOTS_DISALLOWED_PATHS: Dict[str, Tuple[str, ...]] = {
+    MINMAX10_HOST: ("/api/v1/",),
 }
 
 MIN_INTERVAL_SECONDS = 10800          # 3시간 하한
 MAX_RESPONSE_BYTES = 2_000_000        # 2MB 상한
-SEEN_IDS_LIMIT = 400                  # 소스당 seen_ids 상한
+SEEN_IDS_LIMIT = 400                  # 소스당 seen_ids 상한(기본)
+# 앤서픽은 응모 가능 공고 전체(~904건, 2026-12-28)가 한 HTML 목록에 내려오므로 상한을 넉넉히 둔다.
+SOURCE_SEEN_IDS_LIMITS: Dict[str, int] = {"answerpick": 1500}
+
+
+def _seen_limit(source_key: str) -> int:
+    return int(SOURCE_SEEN_IDS_LIMITS.get(source_key, SEEN_IDS_LIMIT))
+
+
 DEFAULT_MAX_ALERTS = 10
 TELEGRAM_MAX_CHARS = 4096
 
@@ -135,6 +160,30 @@ def _dedupe_items(items: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _robots_blocked(url: Any) -> bool:
+    """robots.txt Disallow 경로(호스트별)면 True — minmax10.com 의 `/api/v1/` 는 요청하지 않는다."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return False
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    prefixes = ROBOTS_DISALLOWED_PATHS.get(host)
+    if not prefixes:
+        return False
+    path = unquote(parts.path or "/")
+    path = re.sub(r"/+", "/", path)
+    path = posixpath.normpath(path or "/")
+    if not path.startswith("/"):
+        path = "/" + path
+    lowered = path.lower()
+    for prefix in prefixes:
+        if lowered.startswith(prefix) or lowered == prefix.rstrip("/"):
+            return True
+    return False
+
+
 def _validate_source_url(url: Any, source_key: str, allow_hosts: Sequence[str]) -> str:
     if not isinstance(url, str) or not url.strip():
         raise ModuleConfigError(f"source url must be a non-empty string: {source_key}")
@@ -158,6 +207,8 @@ def _validate_source_url(url: Any, source_key: str, allow_hosts: Sequence[str]) 
         raise ModuleConfigError(f"source url must use the default https port: {source_key}")
     if host not in allow_hosts:
         raise ModuleConfigError(f"source host is not in allow_hosts: {host}")
+    if _robots_blocked(text):
+        raise ModuleConfigError(f"source url path is disallowed by robots.txt: {source_key}")
     return text
 
 
@@ -419,11 +470,126 @@ def parse_silsuryung(text: str) -> List[Dict[str, Any]]:
     return _dedupe_items(items)
 
 
+# 앤서픽(minmax10.com/events/) — `li.item.is-card` 정적 목록 (2026-12-28 실측)
+ANSWER_BASE_URL = "https://minmax10.com/"
+ANSWER_EVENTS_BASE_URL = "https://minmax10.com/events/"
+_ANSWER_ITEM_OPEN_RE = re.compile(
+    r"<li\b[^>]*\bclass\s*=\s*[\"'](?=[^\"']*\bitem\b)(?=[^\"']*\bis-card\b)[^\"']*[\"'][^>]*>",
+    re.I,
+)
+_ANSWER_LI_TAG_RE = re.compile(r"<(/?)li\b[^>]*>", re.I)
+_ANSWER_TITLE_RE = re.compile(
+    r"<h3\b[^>]*\bclass\s*=\s*[\"'][^\"']*\bitem-title\b[^\"']*[\"'][^>]*>(.*?)</h3>",
+    re.S | re.I,
+)
+_ANSWER_ANCHOR_RE = re.compile(
+    r"<a\b[^>]*\bhref\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", re.S | re.I)
+_ANSWER_DDAY_OPEN_RE = re.compile(
+    r"<span\b[^>]*\bclass\s*=\s*[\"'][^\"']*\bdday\b[^\"']*[\"'][^>]*>", re.I)
+_ANSWER_NUM_RE = re.compile(
+    r"<span\b[^>]*\bclass\s*=\s*[\"'][^\"']*\bnum\b[^\"']*[\"'][^>]*>(.*?)</span>",
+    re.S | re.I,
+)
+_ANSWER_DATE_RE = re.compile(
+    r"<span\b[^>]*\bclass\s*=\s*[\"'][^\"']*\bdate\b[^\"']*[\"'][^>]*>(.*?)</span>",
+    re.S | re.I,
+)
+
+
+def _iter_answerpick_items(text: str) -> Iterable[str]:
+    """`li.item.is-card` 블록(안쪽 `li.meta-chip` 포함)을 여닫는 짝으로 잘라 낸다."""
+    source = text or ""
+    for match in _ANSWER_ITEM_OPEN_RE.finditer(source):
+        depth = 0
+        for tag in _ANSWER_LI_TAG_RE.finditer(source, match.start()):
+            if tag.group(1) == "":
+                depth += 1
+            else:
+                depth -= 1
+                if depth == 0:
+                    yield source[match.start():tag.end()]
+                    break
+
+
+def _answerpick_detail_url(href: str) -> str:
+    """상세 상대링크(`slug.html` · `events/slug.html` · `/events/slug.html`) → 절대 URL."""
+    text = _clean_text(html_lib.unescape(href or ""))
+    if not text:
+        return ""
+    if text.startswith("//"):
+        text = "https:" + text
+    if text.lower().startswith(("http://", "https://")):
+        return _clean_url(text)
+    if text.startswith("/") or text.startswith("events/"):
+        return _clean_url(urljoin(ANSWER_BASE_URL, text))
+    return _clean_url(urljoin(ANSWER_EVENTS_BASE_URL, text))
+
+
+def _answerpick_deadline(num: str, date_text: str) -> str:
+    """`D-DAY` + `2026.12.27(일) 23:30` → `D-DAY 2026-12-27 23:30`, `상시` → `상시`."""
+    num = _clean_text(num)
+    date_text = _clean_text(date_text)
+    normalized = ""
+    match = re.match(r"^(\d{4})\.(\d{2})\.(\d{2})(?:\([^)]*\))?\s*(\d{1,2}:\d{2})?", date_text)
+    if match:
+        normalized = f"{match.group(1)}-{match.group(2)}-{match.group(3)}"
+        if match.group(4):
+            normalized += f" {match.group(4)}"
+    if num and num != "상시" and normalized:
+        return f"{num} {normalized}"
+    return _clean_deadline(normalized or num or date_text)
+
+
+def parse_answerpick(text: str) -> List[Dict[str, Any]]:
+    """앤서픽 — `li.item.is-card` 정적 목록 (h3.item-title a · span.dday[num, date])."""
+    source = text or ""
+    blocks = list(_iter_answerpick_items(source))
+    if not blocks:
+        raise ValueError("item list not found")
+    items: List[Dict[str, Any]] = []
+    for block in blocks:
+        title_match = _ANSWER_TITLE_RE.search(block)
+        if not title_match:
+            continue
+        title_html = title_match.group(1)
+        anchor_match = _ANSWER_ANCHOR_RE.search(title_html)
+        if anchor_match:
+            href = anchor_match.group(1)
+            title = _html_text(anchor_match.group(2))
+        else:
+            href = ""
+            title = _html_text(title_html)
+        if not title:
+            continue
+        url = _answerpick_detail_url(href) if href else ""
+        num = ""
+        date_text = ""
+        dday_match = _ANSWER_DDAY_OPEN_RE.search(block)
+        if dday_match:
+            tail = block[dday_match.end():]
+            cut = tail.find("</div>")
+            if cut >= 0:
+                tail = tail[:cut]
+            num_match = _ANSWER_NUM_RE.search(tail)
+            date_match = _ANSWER_DATE_RE.search(tail)
+            if num_match:
+                num = _html_text(num_match.group(1))
+            if date_match:
+                date_text = _html_text(date_match.group(1))
+        deadline = _answerpick_deadline(num, date_text)
+        ident = _stable_id("answerpick", url or title)
+        items.append({"id": ident, "title": title, "url": url, "deadline": deadline})
+    if not items:
+        raise ValueError("no events parsed")
+    return _dedupe_items(items)
+
+
 PARSERS: Dict[str, Callable[[str], List[Dict[str, Any]]]] = {
     "today_radar": parse_today_radar,
     "daily_ssalmeok": parse_daily_ssalmeok,
     "utilpick": parse_utilpick,
     "silsuryung": parse_silsuryung,
+    "answerpick": parse_answerpick,
 }
 
 
@@ -431,10 +597,26 @@ PARSERS: Dict[str, Callable[[str], List[Dict[str, Any]]]] = {
 # 가져오기 (SSRF 가드 · 허용 호스트 · 크기 상한 · timeout)
 # ---------------------------------------------------------------------------
 
+
+class _RobotsGuardTransport:
+    """`minmax10.com` 의 robots.txt 금지 경로(`/api/v1/`)로는 리다이렉트 홉 포함해 요청하지 않는다."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def request(self, method: str, url: str, headers: Any = None, body: Any = None,
+                timeout: Any = 15) -> Any:
+        if _robots_blocked(url):
+            raise SSRFBlocked("robots.txt disallowed path (/api/v1/)")
+        return self._inner.request(method, url, headers, body, timeout)
+
+
 def fetch_source_text(url: str, cfg: Dict[str, Any], *, transport: Any = None,
                       resolver: Any = None,
                       fetcher: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
                       source_key: str = "") -> str:
+    if _robots_blocked(url):
+        raise FetchError("robots.txt disallow path (/api/v1/)")
     if fetcher is not None:
         try:
             raw = fetcher(url, cfg)
@@ -455,7 +637,8 @@ def fetch_source_text(url: str, cfg: Dict[str, Any], *, transport: Any = None,
     }
     try:
         _final, resp = follow_safe_request(
-            url, allow_hosts=cfg["allow_hosts"], transport=transport,
+            url, allow_hosts=cfg["allow_hosts"],
+            transport=_RobotsGuardTransport(transport or UrllibTransport()),
             method="GET", headers=headers,
             timeout=float(cfg["request_timeout_seconds"]),
             max_redirects=int(cfg["max_redirects"]),
@@ -467,6 +650,8 @@ def fetch_source_text(url: str, cfg: Dict[str, Any], *, transport: Any = None,
         raise FetchError(f"network error ({exc})") from None
     except Exception as exc:
         raise FetchError(f"request failed: {type(exc).__name__}") from None
+    if _robots_blocked(_final):
+        raise FetchError("robots.txt disallow path (/api/v1/)")
     status = int(resp.status)
     if not (200 <= status < 300):
         raise FetchError(f"HTTP {status}")
@@ -533,18 +718,18 @@ def _sanitize_seen_map(raw: Any) -> Dict[str, List[str]]:
             if isinstance(value, str) and value and value not in seen:
                 seen.add(value)
                 cleaned.append(value)
-        out[key] = cleaned[:SEEN_IDS_LIMIT]
+        out[key] = cleaned[:_seen_limit(key)]
     return out
 
 
 class GiveawayWatchModule(BaseModule):
     metadata = ModuleMetadata(
         name="giveaway_watch",
-        title="정기 경품·이벤트 4곳 통합 감시",
+        title="정기 경품·이벤트 5곳 통합 감시",
         default_interval_seconds=MIN_INTERVAL_SECONDS,
         enabled_by_default=False,
-        description="오늘의 공짜 레이더·매일 쌀먹·유틸픽·머니디데이의 새 경품 이벤트를 모아 알린다"
-                    " (기본 비활성 · 3시간 하한 · 허용 4개 호스트만).",
+        description="오늘의 공짜 레이더·매일 쌀먹·유틸픽·머니디데이·앤서픽의 새 경품 이벤트를 모아 알린다"
+                    " (기본 비활성 · 3시간 하한 · 허용 5개 호스트만).",
     )
 
     def __init__(self, env: Optional[Dict[str, Any]] = None, *,
@@ -608,7 +793,7 @@ class GiveawayWatchModule(BaseModule):
             prev = seen_map.get(key) or []
             baseline = (key not in initialized) and not prev
             if baseline:
-                seen_map[key] = present_ids[:SEEN_IDS_LIMIT]
+                seen_map[key] = present_ids[:_seen_limit(key)]
                 if key not in initialized:
                     initialized.append(key)
                 per_source[key] = {"ok": True, "events": len(items), "new": 0, "baseline": True}
@@ -619,7 +804,7 @@ class GiveawayWatchModule(BaseModule):
                 initialized.append(key)
             present_set = set(present_ids)
             # 사이트에서 사라진 ID(마감·삭제)는 먼저 정리하고, 새 항목만 골라낸다.
-            kept = [ident for ident in prev if ident in present_set][:SEEN_IDS_LIMIT]
+            kept = [ident for ident in prev if ident in present_set][:_seen_limit(key)]
             seen_map[key] = kept
             seen_set = set(kept)
             fresh = [item for item in items if item["id"] not in seen_set]
@@ -686,8 +871,8 @@ class GiveawayWatchModule(BaseModule):
                     if isinstance(ident, str) and ident and ident not in existing:
                         current.append(ident)
                         existing.add(ident)
-                if len(current) > SEEN_IDS_LIMIT:
-                    current = current[-SEEN_IDS_LIMIT:]
+                if len(current) > _seen_limit(key):
+                    current = current[-_seen_limit(key):]
                 seen_map[key] = current
         state["seen_ids"] = seen_map
 
