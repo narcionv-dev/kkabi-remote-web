@@ -511,8 +511,8 @@ class KakaoWorkerIntegrationTests(unittest.TestCase):
         self.assertIn("place", telegram_bot.ARG_BOT_COMMANDS)
         bot = telegram_bot.TelegramCommandBot(TOKEN, CHAT_ID, transport=self.transport)
         self.assertIn("/place", bot._help_text())
-        self.assertEqual(len(telegram_bot.MENU_ROWS), 4)   # 4×3 버튼판 구조 유지
-        self.assertTrue(all(len(row) == 3 for row in telegram_bot.MENU_ROWS))
+        self.assertEqual(len(telegram_bot.MENU_ROWS), 5)   # 4×3 버튼판 + 🚩 플래그 1행
+        self.assertTrue(all(len(row) == 3 for row in telegram_bot.MENU_ROWS[:4]))
 
     def test_worker_registers_kakao_place_module_and_dispatcher(self):
         w = Worker(self.CONFIG, {"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": CHAT_ID},

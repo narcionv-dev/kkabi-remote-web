@@ -9,7 +9,7 @@
 /junior (주니어 오늘 신문 수동 실시간 발송 — 피드 즉시 수집, modules/junior_news.py),
 /junior_answer [YYYY-MM-DD] (주니어 신문 비공개 정답표 — 관리자 TELEGRAM_CHAT_ID 전용, state.answer_keys),
 /task <repo_alias> <지시문> | status (미니 코더 — 기본 비활성), /menu (또는 /m — 인라인 버튼 메뉴),
-/flag [list | <key> on|off] (allowlist 안전 플래그 조회·변경 — modules/flag_store.py),
+/flag [list | <key> on|off] (allowlist 안전 플래그 조회·변경 + 1탭 토글 인라인 버튼 — modules/flag_store.py),
 /update [check|apply] (git ff-only 자체 업데이트 — 기본 비활성, modules/self_update.py)
 - `.txt` 문서 첨부 (허용된 TELEGRAM_CHAT_ID 전용, 32KB 이하): 파일 안의 명령을 읽어
   일반 텍스트 명령과 같은 ALLOWED_BOT_COMMANDS 파서/디스패처로 넘긴다.
@@ -24,6 +24,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from modules import flag_store
 from security import SecretRedactor, UrllibTransport
 
 VERSION = "2.1.2"
@@ -53,7 +54,7 @@ MENU_TOGGLE_MODULES = ("web_qa", "ddalkak_watcher", "junior_news",
                        "gitbap_digest", "rate_watch", "mark_watch")
 # callback_query 의 cmd:<name> 으로 실행을 허용하는 명령 화이트리스트.
 ALLOWED_CALLBACK_COMMANDS = ("status", "pause", "resume", "ddalkak",
-                             "task_status", "setkey_status")
+                             "flag", "task_status", "setkey_status")
 MENU_ROWS = (
     (("📊 상태", "cmd:status"), ("⏸️ 정지", "cmd:pause"), ("▶️ 재개", "cmd:resume")),
     (("🎲 딸깍", "cmd:ddalkak"), ("🤖 코더상태", "cmd:task_status"), ("🔑 키상태", "cmd:setkey_status")),
@@ -61,8 +62,19 @@ MENU_ROWS = (
      ("📰 신문", "toggle:junior_news")),
     (("🍚 깃밥", "toggle:gitbap_digest"), ("💱 환율", "toggle:rate_watch"),
      ("🔎 마크", "toggle:mark_watch")),
+    (("🚩 플래그", "cmd:flag"),),
 )
 MENU_TEXT = "🎛️ 메뉴 — 버튼을 눌러 바로 실행하세요.\n(🟢 켜짐 · ⚪ 꺼짐/미설치)"
+# /flag 1탭 토글 버튼 — callback_data `flag:<FLAG_KEYS 인덱스>:<on|off>` (64B 이하 · allowlist 검증).
+FLAG_CALLBACK_STATES = ("on", "off")
+FLAG_BUTTON_LABELS = {
+    "junior_news.html_enabled": "주니어 신문 HTML",
+    "junior_news.dry_run": "주니어 신문 dry-run",
+    "giveaway_watch.enabled": "경품 감시",
+    "mini_coder.self_improve.enabled": "자기 개선",
+}
+FLAG_TEXT = "🚩 안전 플래그 — 버튼을 눌러 바로 켜고 끌 수 있어요."
+MAX_CALLBACK_DATA_BYTES = 64
 
 
 def build_menu_keyboard(module_states: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -78,6 +90,42 @@ def build_menu_keyboard(module_states: Optional[Dict[str, Any]] = None) -> Dict[
             buttons.append({"text": label, "callback_data": data})
         rows.append(buttons)
     return {"inline_keyboard": rows}
+
+
+def build_flag_keyboard(flag_values: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """FLAG_KEYS 4종 1탭 토글 인라인 키보드 — 현재 상태에 맞는 반대 상태로 전환하는 버튼 1개씩."""
+    values = flag_values if isinstance(flag_values, dict) else {}
+    rows: List[List[Dict[str, str]]] = []
+    for index, key in enumerate(flag_store.FLAG_KEYS):
+        value = values.get(key)
+        label = FLAG_BUTTON_LABELS.get(key, key)
+        if value is True:
+            text = f"🟢 {label} ON"
+            target = "off"
+        elif value is False:
+            text = f"⚪ {label} OFF"
+            target = "on"
+        else:
+            text = f"⚪ {label} 미설정"
+            target = "on"
+        rows.append([{"text": text, "callback_data": f"flag:{index}:{target}"}])
+    return {"inline_keyboard": rows}
+
+
+def parse_flag_callback(data: Any) -> Optional[Tuple[str, str]]:
+    """callback_data `flag:<idx>:<on|off>` 를 allowlist 키·상태로 해석한다. 그 밖은 None."""
+    if not isinstance(data, str) or not data.startswith("flag:"):
+        return None
+    if len(data.encode("utf-8")) > MAX_CALLBACK_DATA_BYTES:
+        return None
+    parts = data.split(":")
+    if len(parts) != 3:
+        return None
+    _prefix, index_text, state = parts
+    ids = tuple(str(i) for i in range(len(flag_store.FLAG_KEYS)))
+    if index_text not in ids or state not in FLAG_CALLBACK_STATES:
+        return None
+    return flag_store.FLAG_KEYS[int(index_text)], state
 
 
 def clamp_poll_timeout(value: Any, *, default: float = 0.0) -> int:
@@ -165,7 +213,8 @@ class TelegramCommandBot:
                  api_base: str = "https://api.telegram.org",
                  timeout: float = 25, transport: Any = None,
                  log: Optional[Callable[[str], None]] = None,
-                 menu_provider: Optional[Callable[[], Tuple[str, Dict[str, Any]]]] = None) -> None:
+                 menu_provider: Optional[Callable[[], Tuple[str, Dict[str, Any]]]] = None,
+                 flag_provider: Optional[Callable[[], Tuple[str, Dict[str, Any]]]] = None) -> None:
         self._bot_token = str(bot_token or "").strip()
         self._chat_id = str(chat_id or "").strip()
         self.api_base = str(api_base or "https://api.telegram.org").rstrip("/")
@@ -174,6 +223,7 @@ class TelegramCommandBot:
         self.log = log or (lambda msg: None)
         self.redactor = SecretRedactor([self._bot_token, self._chat_id])
         self.menu_provider = menu_provider
+        self.flag_provider = flag_provider
         self.unauthorized_ignored = 0
 
     @property
@@ -233,6 +283,17 @@ class TelegramCommandBot:
     def send_menu(self) -> bool:
         text, markup = self.menu_payload()
         return self.send_message(text, reply_markup=markup)
+
+    def flag_payload(self) -> Tuple[str, Dict[str, Any]]:
+        """플래그 목록 본문과 현재 상태를 반영한 1탭 토글 인라인 키보드."""
+        if callable(self.flag_provider):
+            try:
+                text, markup = self.flag_provider()
+                if isinstance(text, str) and isinstance(markup, dict):
+                    return text, markup
+            except Exception as exc:
+                self.log(f"[WARN] telegram flag build failed: {type(exc).__name__}")
+        return FLAG_TEXT, build_flag_keyboard({})
 
     def answer_callback_query(self, callback_query_id: Any, text: str = "") -> bool:
         """로딩 스피너 즉시 해제 — 실패해도 예외를 밖으로 내지 않는다."""
@@ -409,6 +470,12 @@ class TelegramCommandBot:
             return True, ""
         dispatch_message = dict(message)
         dispatch_message["text"] = command_text
+        if parse_bot_command(command_text)[0] == "flag":
+            did_handle, reply = self.dispatch(dispatch_message, dispatchers)
+            if did_handle and reply:
+                self.send_message(reply, reply_markup=self.flag_payload()[1])
+                return True, ""
+            return did_handle, reply
         return self.dispatch(dispatch_message, dispatchers)
 
     def poll_once(self, state: Dict[str, Any], dispatchers: Dict[str, Callable[..., str]], *,
@@ -447,13 +514,15 @@ class TelegramCommandBot:
                             self.send_message(reply)
                         handled += 1
                     continue
-                if parse_bot_command(message.get("text"))[0] in MENU_COMMANDS:
+                command_name = parse_bot_command(message.get("text"))[0]
+                if command_name in MENU_COMMANDS:
                     self.send_menu()
                     handled += 1
                     continue
                 did_handle, reply = self.dispatch(message, dispatchers)
                 if did_handle and reply:
-                    self.send_message(reply)
+                    markup = self.flag_payload()[1] if command_name == "flag" else None
+                    self.send_message(reply, reply_markup=markup)
                     handled += 1
                 continue
             callback = self._authorized_callback(update)
@@ -477,11 +546,31 @@ class TelegramCommandBot:
             handler = dispatchers.get(name) if name in ALLOWED_CALLBACK_COMMANDS else None
             if name not in ALLOWED_CALLBACK_COMMANDS:
                 reply = "⛔ 허용되지 않은 메뉴 동작이에요."
+            elif name == "flag":
+                text, markup = self.flag_payload()
+                reply = self.redactor.redact(text)
+                if reply:
+                    self.send_message(reply, reply_markup=markup)
+                return 1
             elif handler is None:
                 reply = "해당 명령을 처리할 수 없어요."
             else:
                 try:
                     reply = str(handler() or "")
+                except Exception as exc:
+                    reply = f"명령 처리 실패: {type(exc).__name__}"
+        elif data.startswith("flag:"):
+            parsed = parse_flag_callback(data)
+            handler = dispatchers.get("flag")
+            if parsed is None:
+                reply = "⛔ 허용되지 않은 플래그 동작이에요."
+            elif handler is None:
+                reply = "플래그를 처리할 수 없어요."
+            else:
+                key, state = parsed
+                try:
+                    # callback.message 를 그대로 넘겨 handle_flag 가 chat_id 를 다시 대조한다.
+                    reply = str(handler(f"{key} {state}", callback.get("message")) or "")
                 except Exception as exc:
                     reply = f"명령 처리 실패: {type(exc).__name__}"
         elif data.startswith("toggle:"):
@@ -500,7 +589,11 @@ class TelegramCommandBot:
             reply = "알 수 없는 메뉴 동작이에요."
         reply = self.redactor.redact(reply)
         if reply:
-            self.send_message(reply)
+            markup = None
+            if data.startswith("flag:") and parse_flag_callback(data) is not None:
+                # 토글 직후 현재 상태를 다시 읽어 버튼 라벨·전환 대상을 갱신한다.
+                markup = self.flag_payload()[1]
+            self.send_message(reply, reply_markup=markup)
         return 1
 
     def notify_text(self, text: str, state: Optional[Dict[str, Any]] = None) -> bool:

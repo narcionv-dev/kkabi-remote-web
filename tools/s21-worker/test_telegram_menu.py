@@ -66,18 +66,20 @@ class MenuKeyboardTests(unittest.TestCase):
     def test_keyboard_grid_matches_spec(self):
         keyboard = build_menu_keyboard({})
         rows = keyboard["inline_keyboard"]
-        self.assertEqual(len(rows), 4)
-        self.assertTrue(all(len(row) == 3 for row in rows))
+        self.assertEqual(len(rows), 5)
+        self.assertTrue(all(len(row) == 3 for row in rows[:4]))
         self.assertEqual([b["callback_data"] for row in rows for b in row], [
             "cmd:status", "cmd:pause", "cmd:resume",
             "cmd:ddalkak", "cmd:task_status", "cmd:setkey_status",
             "toggle:web_qa", "toggle:ddalkak_watcher", "toggle:junior_news",
             "toggle:gitbap_digest", "toggle:rate_watch", "toggle:mark_watch",
+            "cmd:flag",
         ])
         self.assertEqual(rows[0][0]["text"], "📊 상태")
         self.assertEqual(rows[1][1]["text"], "🤖 코더상태")
         self.assertEqual(rows[1][2]["text"], "🔑 키상태")
-        self.assertEqual(len(MENU_ROWS), 4)
+        self.assertEqual(rows[4], [{"text": "🚩 플래그", "callback_data": "cmd:flag"}])
+        self.assertEqual(len(MENU_ROWS), 5)
 
     def test_toggle_labels_show_on_off_state(self):
         keyboard = build_menu_keyboard({"web_qa": True, "ddalkak_watcher": False,
@@ -99,7 +101,7 @@ class MenuKeyboardTests(unittest.TestCase):
             "web_qa", "ddalkak_watcher", "junior_news",
             "gitbap_digest", "rate_watch", "mark_watch"})
         self.assertEqual(set(ALLOWED_CALLBACK_COMMANDS), {
-            "status", "pause", "resume", "ddalkak", "task_status", "setkey_status"})
+            "status", "pause", "resume", "ddalkak", "flag", "task_status", "setkey_status"})
         self.assertNotIn("security", MENU_TOGGLE_MODULES)
         self.assertNotIn("auto_update", MENU_TOGGLE_MODULES)
         self.assertNotIn("setkey", ALLOWED_CALLBACK_COMMANDS)
@@ -140,7 +142,7 @@ class MenuBotTests(unittest.TestCase):
             self.assertEqual(body["chat_id"], CHAT_ID)
             self.assertEqual(body["reply_markup"], {"inline_keyboard": build_menu_keyboard(self.menu_states)["inline_keyboard"]})
         rows = sends[0]["reply_markup"]["inline_keyboard"]
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows), 5)
         labels = {b["callback_data"]: b["text"] for row in rows for b in row}
         self.assertTrue(labels["toggle:web_qa"].startswith("🟢 "))
         self.assertTrue(labels["toggle:junior_news"].startswith("⚪ "))
@@ -153,7 +155,7 @@ class MenuBotTests(unittest.TestCase):
         handled = bot.poll_once({}, self.dispatchers)
         self.assertEqual(handled, 1)
         body = self.world.bodies("sendMessage")[0]
-        self.assertEqual(len(body["reply_markup"]["inline_keyboard"]), 4)
+        self.assertEqual(len(body["reply_markup"]["inline_keyboard"]), 5)
         self.assertTrue(any("menu build failed" in line for line in self.logs))
 
     def test_allowed_updates_include_callback_query(self):
@@ -338,7 +340,7 @@ class WorkerMenuTests(unittest.TestCase):
         self.assertEqual(w.poll_telegram(timeout=0), 1)
         body = world.bodies("sendMessage")[0]
         rows = body["reply_markup"]["inline_keyboard"]
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows), 5)
         labels = {b["callback_data"]: b["text"] for row in rows for b in row}
         self.assertTrue(labels["toggle:web_qa"].startswith("🟢 "))
         self.assertIn("메뉴", body["text"])

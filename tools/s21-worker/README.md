@@ -180,7 +180,7 @@ python3 worker.py                   # 상시 실행
 | `/ask <질문>` | (선택 AI 브리지) `LLM_API_KEY` 가 있을 때만 LLM 호출. 없으면 비활성 안내 |
 | `/handoff <메시지>` | (선택 핸드오프) `HANDOFF_ENABLED=true` + 대상·토큰이 있을 때만 게시. 없으면 비활성 안내 |
 | `/toggle <module> on|off` | 허용된 모듈의 `enabled` 즉시 켜기/끄기 (`state.json → module_toggles`, 재시작에도 유지) |
-| `/flag` · `/flag list` · `/flag <key> on|off` | 허용된 `TELEGRAM_CHAT_ID` 전용 — allowlist boolean 4종만 조회·변경(`junior_news.html_enabled`·`junior_news.dry_run`·`giveaway_watch.enabled`·`mini_coder.self_improve.enabled`). 임의 키·`auto_merge`·`allowed_repos` 등은 거부 · `config.json` 원자적 저장(0o600) + 즉시 반영 · `state/flag_audit.jsonl` 감사(200건 FIFO) |
+| `/flag` · `/flag list` · `/flag <key> on|off` | 허용된 `TELEGRAM_CHAT_ID` 전용 — allowlist boolean 4종만 조회·변경(`junior_news.html_enabled`·`junior_news.dry_run`·`giveaway_watch.enabled`·`mini_coder.self_improve.enabled`). 임의 키·`auto_merge`·`allowed_repos` 등은 거부 · `config.json` 원자적 저장(0o600) + 즉시 반영 · `state/flag_audit.jsonl` 감사(200건 FIFO) · `/flag` 응답과 `/menu` 의 `🚩 플래그` 버튼에서 4종 1탭 토글 인라인 버튼(현재 상태 on/off/미설정 표시, `callback_data` `flag:<idx>:<on|off>` ≤64바이트 · allowlist 검증 · 기존 `handle_flag` 위임) |
 | `/junior_answer [YYYY-MM-DD]` | (관리자 `TELEGRAM_CHAT_ID` 전용) 주니어 신문 비공개 정답표(`state.answer_keys`) 조회 — 짧은 부모님용 한국어 메시지 · 날짜 생략 시 오늘(KST), 없으면 가장 최근 보관분 안내 · `modules.junior_news.send_answer_key_telegram`(기본 false)이 true 면 새 정답표를 관리자에게만 별도 직송 |
 | `/setkey <provider> <api_key> [model]` · `/setkey off` · `/setkey status` | (허용된 `TELEGRAM_CHAT_ID` 전용) LLM 키를 `.env` 에 원자적 저장(0o600+백업)하고 재시작 없이 즉시 반영 · 원본 메시지 자동 삭제 · `status` 는 `****ABCD` 마스킹된 키 상태만 표시 |
 | `/task <repo_alias> <지시문>` · `/task status` | (미니 코더 — 기본 비활성) 허용 저장소의 작은 수정 1건 → 테스트 통과 시 새 브랜치 + Draft PR 만 (§11) |
