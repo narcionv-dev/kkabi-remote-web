@@ -711,9 +711,9 @@ def check_public_html(html_text: Any, *, answer_key: Optional[Dict[str, Any]] = 
     if not isinstance(html_text, str):
         return ["html must be a string"]
     lowered = html_text.lower()
-    for token in FORBIDDEN_TOKENS:
+    for idx, token in enumerate(FORBIDDEN_TOKENS, 1):
         if token in lowered:
-            problems.append(f"forbidden token: {token}")
+            problems.append(f"forbidden token: {token} [#{idx}:{token[:3]}]")
 
     visible = _visible_text(html_text)
     if isinstance(answer_key, dict):
