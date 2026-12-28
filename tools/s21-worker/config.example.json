@@ -155,7 +155,8 @@
       "dispatch_enabled": false,
       "dispatch_time": "07:30",
       "dispatch_chat_id_env": "JUNIOR_NEWS_CHAT_ID",
-      "public_site_url": "https://narcionv-dev.github.io/junior-news-web/"
+      "public_site_url": "https://narcionv-dev.github.io/junior-news-web/",
+      "send_answer_key_telegram": false
     },
     "gitbap_digest": {
       "enabled": false,
