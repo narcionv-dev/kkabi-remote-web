@@ -3,7 +3,7 @@
 
 - 활성 모듈을 주기(interval_seconds)에 맞춰 실행하고, 알림은 텔레그램으로 보낸다.
 - 공유 제어판 commands.json 의 허용 명령을 처리한다 (command_runner.py).
-- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /place · /memo · /junior · /task · /flag · /update).
+- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /place · /memo · /junior · /junior_answer · /task · /flag · /update).
 - 선택적 안전 자동 업데이트 (기본 비활성, auto_update.py).
 - 선택적 텔레그램 자체 업데이트 (/update [check|apply] — 기본 비활성, modules/self_update.py).
   ff-only pull → unittest 통과 시 `os.execv` 로 같은 인자·환경에서 스스로 재시작.
@@ -29,6 +29,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -66,7 +67,9 @@ from modules.notion_watcher import NotionWatcherModule
 from modules.rate_watch import RateWatchModule
 from modules.self_update import SelfUpdate
 from modules.site_health import SiteHealthModule, check_single_url
-from modules.junior_news import JuniorNewsModule, format_live_issue
+from modules.junior_news import (AnswerKeyError, JuniorNewsError, JuniorNewsModule,
+                                 format_answer_key_telegram, format_live_issue,
+                                 get_stored_answer_key)
 from modules.web_qa import WebQaModule
 from modules.worker_health import WorkerHealthModule
 from instance_lock import InstanceLock, busy_message, lock_path_for
@@ -1102,6 +1105,7 @@ class Worker:
                 "check": check, "pause": pause, "resume": resume,
                 "ask": ask, "handoff": handoff, "toggle": toggle,
                 "setkey": setkey_cmd, "place": place, "memo": memo, "junior": junior,
+                "junior_answer": self.handle_junior_answer,
                 "task": task, "flag": self.handle_flag, "update": self.handle_update,
                 "task_status": task_status, "setkey_status": setkey_status}
 
@@ -1188,6 +1192,55 @@ class Worker:
         suffix = "즉시 반영" if applied else "재시작 후 반영"
         self.log(f"[INFO] /flag {key} {old_text}->{state_text} applied={applied}")
         return f"✅ {key}: {old_text} → {state_text} (config.json 저장 · {suffix})"
+
+    # ---------------------------------------------------------------- /junior_answer 정답표
+
+    def _junior_news_state(self) -> Dict[str, Any]:
+        modules_state = self.state.get("modules") if isinstance(self.state.get("modules"), dict) else {}
+        jr_state = modules_state.get("junior_news") if isinstance(modules_state.get("junior_news"), dict) else {}
+        return jr_state
+
+    def handle_junior_answer(self, arg: str, message: Optional[Dict[str, Any]] = None) -> str:
+        """텔레그램 /junior_answer [YYYY-MM-DD] — 관리자 TELEGRAM_CHAT_ID 전용 비공개 정답표.
+
+        권한 밖 chat_id · message 없음은 빈 응답(조용히 무시). 날짜를 생략하면 오늘(KST)
+        정답표, 없으면 가장 최근 보관분을 안내 문구와 함께 돌려준다.
+        """
+        if not self._flag_chat_authorized(message):
+            self.log("[WARN] unauthorized /junior_answer ignored")
+            return ""
+        text = str(arg or "").strip()
+        jr_state = self._junior_news_state()
+        stored = jr_state.get("answer_keys") if isinstance(jr_state.get("answer_keys"), dict) else {}
+        dates = sorted(d for d in stored.keys()
+                       if isinstance(d, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d))
+        today = datetime.fromtimestamp(self.now(), KST).strftime("%Y-%m-%d")
+        prefix = ""
+        if text:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+                return "사용법: /junior_answer [YYYY-MM-DD] — 예: /junior_answer 2026-12-27"
+            try:
+                datetime.strptime(text, "%Y-%m-%d")
+            except ValueError:
+                return "날짜가 올바르지 않아요. 예: /junior_answer 2026-12-27"
+            target = text
+        elif today in stored:
+            target = today
+        elif dates:
+            target = dates[-1]
+            prefix = f"오늘({today}) 정답표는 없어서 가장 최근({target}) 정답표를 보내드려요.\n"
+        else:
+            return "저장된 정답표가 없어요. junior_news 가 발행되면 비공개 상태에 자동 보관돼요."
+        if target not in stored:
+            recent = ", ".join(dates[-5:]) if dates else "없음"
+            return (f"🔒 {target} 정답표는 저장돼 있지 않아요.\n"
+                    f"보관된 날짜(최근): {recent}")
+        try:
+            key = get_stored_answer_key(jr_state, target)
+            reply = format_answer_key_telegram(target, key, env=self.env, redactor=self.redactor)
+        except (AnswerKeyError, JuniorNewsError):
+            return f"🔒 {target} 정답표를 불러오지 못했어요."
+        return prefix + reply
 
     # ---------------------------------------------------------------- /update 자체 업데이트
 

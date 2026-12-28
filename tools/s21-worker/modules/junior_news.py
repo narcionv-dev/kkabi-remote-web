@@ -246,6 +246,8 @@ DEFAULTS: Dict[str, Any] = {
     "dispatch_time": DEFAULT_DISPATCH_TIME,
     "dispatch_chat_id_env": DEFAULT_DISPATCH_CHAT_ID_ENV,
     "public_site_url": PUBLIC_PAGE_URL,
+    # True 면 새 정답표(answer_key)를 관리자 TELEGRAM_CHAT_ID 로만 별도 직송(기본 비활성).
+    "send_answer_key_telegram": False,
 }
 
 
@@ -393,6 +395,8 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
     if not isinstance(cfg.get("dispatch_enabled"), bool):
         raise ModuleConfigError("config value dispatch_enabled must be a boolean")
+    if not isinstance(cfg.get("send_answer_key_telegram"), bool):
+        raise ModuleConfigError("config value send_answer_key_telegram must be a boolean")
     hour, minute = parse_dispatch_time(cfg.get("dispatch_time"))
     cfg["dispatch_time"] = f"{hour:02d}:{minute:02d}"
     chat_env = cfg.get("dispatch_chat_id_env")
@@ -543,6 +547,12 @@ def resolve_dispatch_chat_id(env: Optional[Dict[str, Any]], cfg: Dict[str, Any])
     chat_id = str(env.get(env_name or DEFAULT_DISPATCH_CHAT_ID_ENV) or "").strip()
     if chat_id:
         return chat_id
+    return str(env.get(FALLBACK_CHAT_ID_ENV) or "").strip()
+
+
+def resolve_answer_key_chat_id(env: Optional[Dict[str, Any]]) -> str:
+    """정답표 직송 chat_id — 가족방(JUNIOR_NEWS_CHAT_ID) 이 아닌 관리자 TELEGRAM_CHAT_ID 만."""
+    env = env if isinstance(env, dict) else {}
     return str(env.get(FALLBACK_CHAT_ID_ENV) or "").strip()
 
 
@@ -1576,6 +1586,97 @@ def get_stored_answer_key(state: Dict[str, Any], date_str: str) -> Dict[str, Any
     return copy.deepcopy(key)
 
 
+ANSWER_KEY_TELEGRAM_MAX_CHARS = 4096  # 텔레그램 sendMessage 본문 상한(UTF-16 코드 단위)
+ANSWER_KEY_ANSWER_MAX = 200
+ANSWER_KEY_EXPLANATION_MAX = 120
+
+
+def _shorten_answer_text(text: Any, max_length: int) -> str:
+    value = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(value) <= max_length:
+        return value
+    return value[:max_length].rstrip() + "…"
+
+
+def _answer_value_telegram(answer: Any, redact: Any) -> str:
+    """객관식 텍스트·OX(bool→O/X)·숫자 정답을 텔레그램 한 줄용 텍스트로 바꾼다."""
+    if isinstance(answer, bool):
+        return "O" if answer else "X"
+    if isinstance(answer, (int, float)) and not isinstance(answer, bool):
+        return redact.redact(str(answer))
+    return _shorten_answer_text(redact.redact(clean_text(answer, max_length=MAX_TEXT)),
+                                ANSWER_KEY_ANSWER_MAX)
+
+
+def _answer_sort_key(question_id: str) -> Tuple[int, str]:
+    match = re.search(r"(\d+)$", question_id)
+    return (int(match.group(1)) if match else 9999, question_id)
+
+
+def _truncate_telegram_chars(text: str, limit: int = ANSWER_KEY_TELEGRAM_MAX_CHARS) -> str:
+    """텔레그램 상한(UTF-16 코드 단위)으로 안전하게 자른다(서로게이트 페어 보존)."""
+    if len(text.encode("utf-16-le")) // 2 <= limit:
+        return text
+    suffix = "…"
+    budget = max(1, limit - 1)
+    out: List[str] = []
+    used = 0
+    for ch in text:
+        width = len(ch.encode("utf-16-le")) // 2
+        if used + width > budget:
+            break
+        out.append(ch)
+        used += width
+    return "".join(out).rstrip() + suffix
+
+
+def format_answer_key_telegram(date_str: str, answer_key: Any, *,
+                               env: Optional[Dict[str, Any]] = None,
+                               redactor: Any = None) -> str:
+    """텔레그램 관리자(TELEGRAM_CHAT_ID) 직송용 정답표 메시지(짧은 부모님용 한국어).
+
+    - 첫 줄: '🔒 주니어 오늘 신문 YYYY-MM-DD 정답표' (일요일 복습판이면 특별판 표시)
+    - 문제마다 한 줄: 'q1. 정답: ... / 해설: ...' (해설은 짧게 잘라 넣음)
+    - SecretRedactor 를 통과하고 텔레그램 4096자(UTF-16) 상한으로 안전하게 자른다.
+    이 메시지는 비공개 state.answer_keys 에서만 만들어 관리자에게만 보낸다 —
+    공개 HTML·JSON·PR·가족방 발송 본문에는 절대 넣지 않는다.
+    """
+    _validate_date(date_str)
+    if not isinstance(answer_key, dict) or not isinstance(answer_key.get("answers"), dict):
+        raise AnswerKeyError("answer_key 형식이 올바르지 않습니다")
+    key_date = answer_key.get("date")
+    if key_date is not None and key_date != date_str:
+        raise AnswerKeyError("answer_key 날짜가 요청 날짜와 다릅니다")
+    answers = answer_key["answers"]
+    if not answers:
+        raise AnswerKeyError("answer_key 에 정답이 없습니다")
+    redact = _live_issue_redactor(redactor, env)
+    header = f"🔒 주니어 오늘 신문 {date_str} 정답표"
+    if answer_key.get("edition") == SUNDAY_REVIEW_EDITION:
+        header += " — 일요일 주간 복습 특별판"
+    lines = [header]
+    for qid, entry in sorted(((str(k), v) for k, v in answers.items()),
+                             key=lambda kv: _answer_sort_key(kv[0])):
+        if isinstance(entry, dict):
+            answer_text = _answer_value_telegram(entry.get("answer"), redact)
+            explanation = _shorten_answer_text(
+                redact.redact(clean_text(entry.get("explanation"), max_length=MAX_TEXT)),
+                ANSWER_KEY_EXPLANATION_MAX)
+        else:
+            answer_text = _answer_value_telegram(entry, redact)
+            explanation = ""
+        line = f"{qid}. 정답: {answer_text or '(정답 없음)'}"
+        if explanation:
+            line += f" / 해설: {explanation}"
+        lines.append(line)
+    thought = answer_key.get("thought")
+    if isinstance(thought, dict):
+        note = _shorten_answer_text(redact.redact(clean_text(thought.get("note"), max_length=MAX_TEXT)), 80)
+        if note:
+            lines.append(f"✏️ {note}")
+    return _truncate_telegram_chars(redact.redact("\n".join(lines)))
+
+
 def grade_answer(issue: Dict[str, Any], question_id: str, response: Any, *,
                  date_str: Optional[str] = None) -> Dict[str, Any]:
     """서버 재채점용 — 객관식(index 또는 보기 텍스트)·OX(bool 또는 'O'/'X') 채점."""
@@ -2224,6 +2325,9 @@ class JuniorNewsModule(BaseModule):
             state["last_issue"]["answer_key_stored"] = True
         except AnswerKeyError as exc:
             self.log(f"[WARN] junior_news answer_key not stored: {exc}")
+        else:
+            # 옵트인(send_answer_key_telegram=true)일 때만 — 새 정답표를 관리자에게만 별도 직송.
+            self._maybe_send_answer_key_telegram(cfg, state, now, today)
         recent = [e for e in (state.get("recent_issues") or [])
                   if isinstance(e, dict) and e.get("date") != today]
         recent.append(_bare_recent_issue(issue))
@@ -2250,6 +2354,58 @@ class JuniorNewsModule(BaseModule):
                             "no_new_articles": bool(no_new_articles)})
         self._maybe_dispatch(cfg, state, now, today)
         return [alert], state
+
+    # -- 정답표 텔레그램 관리자 직송 (옵트인 · 공개/가족방 아님) ------------------
+
+    def _maybe_send_answer_key_telegram(self, cfg: Dict[str, Any], state: Dict[str, Any],
+                                        now: float, today: str) -> bool:
+        """send_answer_key_telegram=true 일 때 새 정답표 1건을 관리자 TELEGRAM_CHAT_ID 로만 직송.
+
+        가족방(JUNIOR_NEWS_CHAT_ID)이 아니라 관리자 TELEGRAM_CHAT_ID 만 쓴다.
+        같은 날 이미 보냈으면 다시 보내지 않고, 실패하면 last_answer_key_telegram_error 만 남긴다.
+        """
+        if not cfg.get("send_answer_key_telegram"):
+            return False
+        if state.get("last_answer_key_telegram_date") == today:
+            return False
+        try:
+            answer_key = get_stored_answer_key(state, today)
+        except AnswerKeyError as exc:
+            self.log(f"[WARN] junior_news answer key telegram skipped: {exc}")
+            return False
+        chat_id = resolve_answer_key_chat_id(self.env)
+        if not chat_id:
+            self.log("[WARN] junior_news answer key telegram skipped: no TELEGRAM_CHAT_ID")
+            state["last_answer_key_telegram_error"] = {"date": today, "error": "no_chat_id",
+                                                       "at": int(now)}
+            return False
+        if self.sender is None:
+            self.log("[WARN] junior_news answer key telegram skipped: sender not configured")
+            state["last_answer_key_telegram_error"] = {"date": today, "error": "no_sender",
+                                                       "at": int(now)}
+            return False
+        try:
+            text = format_answer_key_telegram(today, answer_key, env=self.env, redactor=self.redactor)
+        except (AnswerKeyError, JuniorNewsError) as exc:
+            self.log(f"[WARN] junior_news answer key format failed: {type(exc).__name__}")
+            state["last_answer_key_telegram_error"] = {"date": today, "error": "format_failed",
+                                                       "at": int(now)}
+            return False
+        try:
+            sent = bool(self.sender(chat_id, text))
+        except Exception as exc:  # noqa: BLE001 — 발신 실패는 상태만 남기고 끝낸다
+            sent = False
+            self.log(f"[WARN] junior_news answer key sender error: {type(exc).__name__}")
+        if sent:
+            state["last_answer_key_telegram_date"] = today
+            state["last_answer_key_telegram"] = {"date": today, "at": int(now)}
+            state["last_answer_key_telegram_error"] = None
+            _push_history(state, {"date": today, "status": "answer_key_telegram"})
+            return True
+        state["last_answer_key_telegram_error"] = {"date": today, "error": "send_failed",
+                                                   "at": int(now)}
+        self.log(f"[WARN] junior_news answer key telegram failed: {today}")
+        return False
 
     # -- 07:30 KST 가족방 텔레그램 발송 ---------------------------------------
 
