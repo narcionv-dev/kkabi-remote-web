@@ -35,6 +35,9 @@ from security import (
 VERSION = "2.1.1"
 OPENAI_DEFAULT_BASE = "https://api.openai.com/v1"
 GEMINI_DEFAULT_BASE = "https://generativelanguage.googleapis.com"
+# Groq 무료 티어 폴백 (OpenAI 호환 엔드포인트 · 유료 크레딧 미사용)
+GROQ_DEFAULT_BASE = "https://api.groq.com/openai/v1"
+GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
 DEFAULT_MODELS = {"openai": "gpt-4o-mini", "gemini": "gemini-1.5-flash"}
 HARD_MAX_TOKENS = 2048
 MAX_PROMPT_CHARS = 12000
@@ -42,7 +45,7 @@ MAX_PROMPT_CHARS = 12000
 # §9 LLM Token Saver — 요청 목적별 입력 글자수 / 출력 토큰 예산 (기본값, config.log→llm 로 재정의 가능)
 TASK_BUDGETS: Dict[str, Dict[str, int]] = {
     "ask": {"max_input_chars": 6000, "max_output_tokens": 300},
-    "coding": {"max_input_chars": 12000, "max_output_tokens": 800},
+    "coding": {"max_input_chars": 12000, "max_output_tokens": 1500},
 }
 MIN_TASK_INPUT_CHARS = 100
 DEFAULT_CACHE_TTL_SECONDS = 900      # 15분 (10~30분)
@@ -66,6 +69,14 @@ class LLMDisabled(LLMError):
 
 class LLMConfigError(LLMError):
     """LLM 설정 오류."""
+
+
+class LLMTransientError(LLMError):
+    """폴백 전환 대상 오류 — HTTP 429 · 5xx · timeout/네트워크 오류 · 응답 invalid JSON."""
+
+
+class LLMInvalidResponseError(LLMTransientError):
+    """LLM HTTP 응답 본문이 JSON 이 아님 (폴백 대상)."""
 
 
 def _clamp_int(value: Any, default: int, low: int, high: int) -> int:
@@ -93,6 +104,16 @@ def normalize_budgets(raw: Any = None) -> Dict[str, Dict[str, int]]:
             "max_output_tokens": _clamp_int(spec.get("max_output_tokens"), out[task]["max_output_tokens"],
                                             1, HARD_MAX_TOKENS),
         }
+    return out
+
+
+def normalize_fallback_settings(raw: Any = None) -> Dict[str, Any]:
+    """폴백 설정 정규화 — 옵트인 기본 비활성 (`llm.fallback.groq.enabled is True` 일 때만)."""
+    out: Dict[str, Any] = {"groq": {"enabled": False}}
+    if isinstance(raw, dict):
+        groq = raw.get("groq")
+        if isinstance(groq, dict) and groq.get("enabled") is True:
+            out["groq"]["enabled"] = True
     return out
 
 
@@ -151,6 +172,10 @@ class LLMConfig:
     base_url: str
     timeout_seconds: float
     max_tokens: int
+    # Groq 무료 폴백 (환경변수 GROQ_API_KEY 가 있을 때만 채워짐 — 활성화는 config 옵트인)
+    groq_api_key: str = ""
+    groq_model: str = GROQ_DEFAULT_MODEL
+    groq_base_url: str = GROQ_DEFAULT_BASE
 
     @property
     def enabled(self) -> bool:
@@ -192,8 +217,20 @@ def load_llm_config(env: Optional[Dict[str, Any]] = None) -> LLMConfig:
                                 require_allowlist=True, check_dns=False)
         except (SSRFBlocked, SecurityError) as exc:
             raise LLMConfigError(f"LLM_BASE_URL rejected: {exc}") from None
+    # Groq 폴백 — 키는 환경변수에서만 읽는다. 잘못된 GROQ_BASE_URL 은 폴백만 비활성(주 프로바이더 보존).
+    groq_api_key = str(env.get("GROQ_API_KEY") or "").strip()
+    groq_model = str(env.get("GROQ_MODEL") or "").strip() or GROQ_DEFAULT_MODEL
+    groq_base_url = str(env.get("GROQ_BASE_URL") or "").strip() or GROQ_DEFAULT_BASE
+    if groq_api_key:
+        try:
+            validate_public_url(groq_base_url, [urlparse.urlsplit(groq_base_url).hostname or ""],
+                                require_allowlist=True, check_dns=False)
+        except (SSRFBlocked, SecurityError):
+            groq_api_key = ""
     return LLMConfig(provider=provider, api_key=api_key, model=model, base_url=base_url.rstrip("/"),
-                     timeout_seconds=timeout, max_tokens=max_tokens)
+                     timeout_seconds=timeout, max_tokens=max_tokens,
+                     groq_api_key=groq_api_key, groq_model=groq_model,
+                     groq_base_url=groq_base_url.rstrip("/"))
 
 
 class LLMClient:
@@ -202,14 +239,16 @@ class LLMClient:
     def __init__(self, config: LLMConfig, *, transport: Any = None,
                  resolver: Any = None, log: Optional[Callable[[str], None]] = None,
                  budgets: Any = None, cache: Any = None,
-                 clock: Optional[Callable[[], float]] = None) -> None:
+                 clock: Optional[Callable[[], float]] = None,
+                 fallback: Any = None) -> None:
         self.config = config
         self.transport = transport or UrllibTransport()
         self.resolver = resolver
         self.log = log or (lambda msg: None)
-        self.redactor = SecretRedactor([config.api_key])
+        self.redactor = SecretRedactor([config.api_key, config.groq_api_key])
         self.budgets = normalize_budgets(budgets)
         self.cache_settings = normalize_cache_settings(cache)
+        self.fallback_settings = normalize_fallback_settings(fallback)
         self._clock = clock or time.time
         self._cache: Dict[str, Tuple[float, str]] = {}
         self.cache_hits = 0
@@ -219,6 +258,11 @@ class LLMClient:
     @property
     def enabled(self) -> bool:
         return self.config.enabled
+
+    @property
+    def fallback_available(self) -> bool:
+        """Groq 폴백 사용 가능 — config 옵트인 + GROQ_API_KEY 설정 둘 다 필요."""
+        return bool(self.fallback_settings["groq"]["enabled"] and self.config.groq_api_key)
 
     def budget_for(self, task: Any) -> Dict[str, int]:
         """요청 목적(ask/coding)의 budget — 미지정·미상이면 가장 작은 ask budget 으로 보수적 적용."""
@@ -273,6 +317,24 @@ class LLMClient:
     def clear_cache(self) -> None:
         self._cache.clear()
 
+    def complete_with_task_fallback(self, task: str, prompt: str, *,
+                                    system: Optional[str] = None) -> str:
+        """폴백(Groq) 프로바이더를 직접 1회 호출 — 주 프로바이더가 invalid JSON 을 돌려줬을 때 재시도용."""
+        if not self.fallback_available:
+            raise LLMDisabled("Groq fallback is disabled")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise LLMError("prompt is empty")
+        task_key = str(task or "ask").strip().lower() or "ask"
+        budget = self.budget_for(task_key)
+        prompt_text = compact_prompt(prompt, dedupe_lines=(task_key == "ask"))
+        max_chars = int(budget["max_input_chars"])
+        if len(prompt_text) > max_chars:
+            prompt_text = prompt_text[:max_chars]
+        tokens = min(int(budget["max_output_tokens"]), HARD_MAX_TOKENS)
+        self.last_usage = {"task": task_key, "input_chars": len(prompt_text),
+                           "max_output_tokens": tokens, "cached": False, "fallback": "groq"}
+        return self._complete_groq(prompt_text, system, tokens)
+
     def complete(self, prompt: str, *, system: Optional[str] = None,
                  max_tokens: Optional[int] = None, respect_config_limit: bool = True) -> str:
         if not self.enabled:
@@ -299,16 +361,27 @@ class LLMClient:
         except (SSRFBlocked, SecurityError) as exc:
             raise LLMError(f"LLM base URL rejected: {exc}") from None
 
-        if self.config.provider == "gemini":
-            return self._complete_gemini(base, prompt, system, tokens)
-        return self._complete_openai(base, prompt, system, tokens)
+        try:
+            if self.config.provider == "gemini":
+                return self._complete_gemini(base, prompt, system, tokens)
+            return self._complete_openai(base, prompt, system, tokens)
+        except LLMTransientError as exc:
+            # 429 · 5xx · timeout/네트워크 · 응답 invalid JSON 에서만 폴백 1회 시도.
+            # 4xx 인증/요청 오류(LLMError)는 폴백하지 않고 즉시 실패한다.
+            if not self.fallback_available:
+                raise
+            self.log(self.redactor.redact(
+                f"[llm] primary failed ({type(exc).__name__}: {exc}); trying Groq fallback"))
+            return self._complete_groq(prompt, system, tokens)
 
     def _post_json(self, url: str, headers: Dict[str, str], payload: Dict[str, Any]) -> Dict[str, Any]:
         try:
             resp = self.transport.request("POST", url, headers, payload, self.config.timeout_seconds)
         except Exception as exc:
-            raise LLMError(f"network error: {type(exc).__name__}") from None
-        if not (200 <= int(resp.status) < 300):
+            # timeout · 네트워크 오류 → 폴백 대상
+            raise LLMTransientError(f"network error: {type(exc).__name__}") from None
+        status = int(resp.status)
+        if not (200 <= status < 300):
             message = ""
             try:
                 data = resp.json()
@@ -321,14 +394,29 @@ class LLMClient:
             except Exception:
                 message = ""
             message = self.redactor.redact(message)[:200]
-            raise LLMError(f"LLM HTTP {resp.status}: {message or 'request failed'}")
+            error_text = f"LLM HTTP {status}: {message or 'request failed'}"
+            if status == 429 or 500 <= status <= 599:
+                raise LLMTransientError(error_text)
+            raise LLMError(error_text)
         try:
             data = resp.json()
         except ValueError:
-            raise LLMError("LLM response is not valid JSON") from None
+            raise LLMInvalidResponseError("LLM response is not valid JSON") from None
         if not isinstance(data, dict):
-            raise LLMError("LLM response must be a JSON object")
+            raise LLMInvalidResponseError("LLM response must be a JSON object")
         return data
+
+    @staticmethod
+    def _extract_openai_content(data: Dict[str, Any]) -> str:
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise LLMError("LLM response has no choices")
+        first = choices[0]
+        message = first.get("message") if isinstance(first, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str):
+            raise LLMError("LLM response has no text content")
+        return content.strip()
 
     def _complete_openai(self, base: str, prompt: str, system: Optional[str], tokens: int) -> str:
         url = base + "/chat/completions"
@@ -349,15 +437,39 @@ class LLMClient:
             "User-Agent": f"s21-worker-llm/{VERSION}",
         }
         data = self._post_json(url, headers, payload)
-        choices = data.get("choices")
-        if not isinstance(choices, list) or not choices:
-            raise LLMError("LLM response has no choices")
-        first = choices[0]
-        message = first.get("message") if isinstance(first, dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, str):
-            raise LLMError("LLM response has no text content")
-        return content.strip()
+        return self._extract_openai_content(data)
+
+    def _complete_groq(self, prompt: str, system: Optional[str], tokens: int) -> str:
+        """Groq 무료 티어(OpenAI 호환) 1회 호출 — 키는 헤더에만, URL 에 넣지 않는다."""
+        if not self.config.groq_api_key:
+            raise LLMDisabled("GROQ_API_KEY is blank (Groq fallback disabled)")
+        host = urlparse.urlsplit(self.config.groq_base_url).hostname or ""
+        try:
+            base = validate_public_url(
+                self.config.groq_base_url, [host], resolver=self.resolver,
+                require_allowlist=True, check_dns=True,
+            ).rstrip("/")
+        except (SSRFBlocked, SecurityError) as exc:
+            raise LLMError(f"Groq base URL rejected: {exc}") from None
+        url = base + "/chat/completions"
+        messages: List[Dict[str, str]] = []
+        if system:
+            messages.append({"role": "system", "content": str(system)[:4000]})
+        messages.append({"role": "user", "content": prompt})
+        payload = {
+            "model": self.config.groq_model,
+            "messages": messages,
+            "max_tokens": tokens,
+            "temperature": 0.2,
+        }
+        headers = {
+            "Authorization": f"Bearer {self.config.groq_api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": f"s21-worker-llm/{VERSION}",
+        }
+        data = self._post_json(url, headers, payload)
+        return self._extract_openai_content(data)
 
     def _complete_gemini(self, base: str, prompt: str, system: Optional[str], tokens: int) -> str:
         url = f"{base}/v1beta/models/{self.config.model}:generateContent"

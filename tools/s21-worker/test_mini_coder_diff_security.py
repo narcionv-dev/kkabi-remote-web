@@ -334,7 +334,7 @@ class SubprocessOutputCapTests(unittest.TestCase):
 
     def test_default_config_has_new_thresholds(self):
         self.assertEqual(DEFAULT_MINI_CODER_CONFIG["max_changed_files"], 5)
-        self.assertEqual(DEFAULT_MINI_CODER_CONFIG["max_changed_lines"], 300)
+        self.assertEqual(DEFAULT_MINI_CODER_CONFIG["max_changed_lines"], 600)
         self.assertIn("github.com", DEFAULT_MINI_CODER_CONFIG["allowed_url_hosts"])
 
 

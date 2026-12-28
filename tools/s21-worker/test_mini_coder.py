@@ -170,7 +170,7 @@ class MiniCoderTestBase(unittest.TestCase):
         self.assertIs(DEFAULT_MINI_CODER_CONFIG["enabled"], False)
         self.assertEqual(DEFAULT_MINI_CODER_CONFIG["allowed_repos"], {})
         self.assertEqual(DEFAULT_MINI_CODER_CONFIG["allowed_path_prefixes"], [])
-        self.assertEqual(DEFAULT_MINI_CODER_CONFIG["max_files"], 3)
+        self.assertEqual(DEFAULT_MINI_CODER_CONFIG["max_files"], 5)
         self.assertEqual(DEFAULT_MINI_CODER_CONFIG["max_patch_bytes"], 16384)
         self.assertEqual(DEFAULT_MINI_CODER_CONFIG["max_tasks_per_day"], 20)
         self.assertIs(DEFAULT_MINI_CODER_CONFIG["open_draft_pr"], True)

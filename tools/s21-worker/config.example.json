@@ -318,22 +318,23 @@
   "llm": {
     "budgets": {
       "ask": {"max_input_chars": 6000, "max_output_tokens": 300},
-      "coding": {"max_input_chars": 12000, "max_output_tokens": 800}
+      "coding": {"max_input_chars": 12000, "max_output_tokens": 1500}
     },
-    "cache": {"enabled": true, "ttl_seconds": 900, "max_entries": 200}
+    "cache": {"enabled": true, "ttl_seconds": 900, "max_entries": 200},
+    "fallback": {"groq": {"enabled": false}}
   },
   "mini_coder": {
     "enabled": false,
     "allowed_repos": {},
     "allowed_path_prefixes": [],
-    "max_files": 3,
+    "max_files": 5,
     "max_patch_bytes": 16384,
     "max_tasks_per_day": 20,
     "open_draft_pr": true,
     "branch_prefix": "bot/s21-task-",
     "timeout_seconds": 120,
     "max_changed_files": 5,
-    "max_changed_lines": 300,
+    "max_changed_lines": 600,
     "allowed_url_hosts": [
       "github.com",
       "raw.githubusercontent.com",

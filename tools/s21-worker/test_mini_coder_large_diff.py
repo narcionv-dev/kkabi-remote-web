@@ -1,4 +1,4 @@
-"""Mini Coder 변경량 상한 테스트 — 파일 수 > 5 · 추가+삭제 라인 > 300 (설정으로 조정 가능)."""
+"""Mini Coder 변경량 상한 테스트 — 파일 수 > 5 · 추가+삭제 라인 > 600 (설정으로 조정 가능)."""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ class LargeDiffTests(DiffSecurityTestBase):
         self.assertEqual(len(self.github.calls), 1)
 
     def test_too_many_changed_lines_blocks_by_default(self):
-        big = "\n".join(f"line{i}" for i in range(320))
+        big = "\n".join(f"line{i}" for i in range(620))
         self.llm.response = self.plan([edit("app.py", "hello", big)])
         coder = self.build()
         out = coder.handle_command("demo 긴 변경")
@@ -72,9 +72,9 @@ class LargeDiffTests(DiffSecurityTestBase):
         self.assertEqual(self.github.calls, [])
         self.assertEqual((self.work / "app.py").read_text(encoding="utf-8"), "print('hello')\n")
 
-    def test_exactly_300_changed_lines_is_allowed(self):
-        # added 299 (+ removed 1) = 300 → 허용 경계
-        big = "\n".join(f"line{i}" for i in range(299))
+    def test_exactly_600_changed_lines_is_allowed(self):
+        # added 599 (+ removed 1) = 600 → 허용 경계
+        big = "\n".join(f"line{i}" for i in range(599))
         self.llm.response = self.plan([edit("app.py", "hello", big)])
         coder = self.build()
         out = coder.handle_command("demo 경계 변경")
