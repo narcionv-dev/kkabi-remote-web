@@ -68,7 +68,9 @@ python3 worker.py                   # 상시 실행
 | `ai_handoff.py` | 선택 `[S21일꾼]` 핸드오프 포스터 — Notion 댓글 / GitHub 이슈·PR 댓글 (기본 비활성). `worker.py` 의 `post_handoff` 경로(텔레그램 `/handoff`, commands.json `handoff`)로만 호출 |
 | `storage.py` | `.env` 파싱, 원자적 JSON 상태 저장(`tmp` → `fsync` → `os.replace`) |
 | `setkey.py` | 텔레그램 `/setkey` 용 `.env` 원자적 갱신(임시 파일 `O_EXCL`·`0o600` → `chmod` → `fsync` → `os.replace`, 백업 `.env.bak` 도 `0o600`, `LLM_PROVIDER`·`LLM_MODEL`·`LLM_API_KEY` 만 수정, 나머지 줄 원문 보존). v2.1.1: `mask_key`(`****ABCD`)·`/setkey status`·시작 시 `.env` 권한 검사/자동 0600 |
-| `modules/mini_coder.py` | 미니 코더 모드 — 텔레그램 `/task <repo_alias> <지시문>` (기본 비활성·opt-in). LLM JSON 계획의 정확 문자열 치환만 적용 → **최종 DIFF 보안 게이트(secret·위험코드·외부 URL·변경량)** → 하드코딩 테스트 게이트 → **2차 스캔** → 새 브랜치 → Draft PR 만. 자기 수정(worker·telegram_bot·mini_coder) 차단·출력 256KB 상한·실패 시 원복+브랜치 정리 |
+| `modules/mini_coder.py` | 미니 코더 모드 — 텔레그램 `/task <repo_alias> <지시문>` (기본 비활성·opt-in). LLM JSON 계획의 정확 문자열 치환만 적용 → **최종 DIFF 보안 게이트(secret·위험코드·외부 URL·변경량)** → 하드코딩 테스트 게이트 → **2차 스캔** → 새 브랜치 → Draft PR 만. 자기 수정(worker·telegram_bot·mini_coder) 차단·출력 256KB 상한·실패 시 원복+브랜치 정리. `self_improve.enabled=true` 옵트인 시 1단계 자기개선(repo-map·lessons·자율 수정 루프) |
+| `modules/repo_map.py` | 1단계 MVP — `ast` 시그니처 목차(파일당 40줄 상한) + 수정 대상 ±30줄 슬라이스. `ast.parse` 실패 시 정규식 `def/class` 폴백, 비-Python 헤더 정규식 지원. 입력 50%+ 절감 |
+| `modules/lessons.py` | 1단계 MVP — `state/lessons.jsonl` 오답노트(태그 정확 일치 최대 3건만 주입 · 200건 FIFO · `SecretRedactor` 필수 · `.tmp→os.replace` 원자적 쓰기) |
 | `run_watchdog.py` | worker 감시기 — 종료 시 5초 뒤 재시작, 연속 실패 3회 시 중지 + 텔레그램 알림(`⚠️ S21 Worker stopped repeatedly.`) |
 | `config.example.json` / `.env.example` / `manifest.example.json` / `commands.example.json` / `remote-config.example.json` | 예시 설정 |
 | `test_*.py` | 오프라인 `unittest` 모음 |
@@ -432,6 +434,23 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
 ```
 
 `allowed_repos` 항목은 `repo`·`test_profile`(하드코딩된 2종만) 외에 선택 `base_branch`(기본 `main`)·`work_dir`(기본 `base_dir/mini_coder_work/<alias>`)을 받습니다. `work_dir` 가 없으면 `https://github.com/<repo>.git` 을 `git clone` 합니다(공개 저장소 또는 이미 인증된 git 설정 기준 — 비공개 저장소는 미리 clone 해 둔 `work_dir` 를 지정). `open_draft_pr: false` 면 브랜치 푸시까지만 하고 PR 은 생략합니다(비-Draft PR 은 만들지 않음).
+
+### 1단계 MVP 자기개선 스킬 (`mini_coder.self_improve`, 옵트인 기본 `false`)
+
+```json
+"self_improve": {
+  "enabled": false,
+  "repo_map": true, "lessons": true, "auto_fix": true,
+  "max_fix_attempts": 2, "verify_timeout_seconds": 60,
+  "slice_radius_lines": 30, "outline_max_lines": 40, "error_context_lines": 10,
+  "lessons_max_records": 200, "lessons_max_inject": 3,
+  "lessons_path": "state/lessons.jsonl"
+}
+```
+
+- **repo-map**: 파일 전문 대신 시그니처 목차 + 지시문 키워드에 맞는 심볼 주변 ±30줄 슬라이스(예산 안에서 반경 자동 축소). 관련 없는 파일은 경로 목록만. `ast.parse` 실패 시 정규식 폴백.
+- **lessons.jsonl**: 검증 실패(`ci`)·보안 차단(`guard`) 시 태그·증상(≤80자)·수정 요약(≤120자) 기록. 200건 FIFO · `SecretRedactor` 통과 · 원자적 쓰기. 다음 프롬프트에는 태그가 **정확히 일치**하는 최대 3건만 주입(없으면 생략).
+- **자율 테스트-수정 루프**: Draft PR 전 `py_compile` + **변경 관련 테스트만**(전체는 CI 위임) · 실행당 **60초 강제 타임아웃** · 실패 시 오류 위치 ±10줄 발췌로 최대 **2회** 자율 수정 · 동일 오류 시그니처 반복 시 즉시 중단. 상한(`max_fix_attempts≤2`, `verify_timeout_seconds≤60`, `lessons_max_records≤200`, `lessons_max_inject≤3`)은 코드로 강제.
 
 ---
 
