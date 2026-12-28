@@ -430,7 +430,7 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
   "allowed_path_prefixes": ["tools/s21-worker"],
   "max_files": 3,
   "max_patch_bytes": 16384,
-  "max_tasks_per_day": 5,
+  "max_tasks_per_day": 20,
   "open_draft_pr": true,
   "branch_prefix": "bot/s21-task-",
   "timeout_seconds": 120

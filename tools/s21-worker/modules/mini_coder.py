@@ -157,7 +157,7 @@ DEFAULT_MINI_CODER_CONFIG: Dict[str, Any] = {
     "allowed_path_prefixes": [],
     "max_files": 3,
     "max_patch_bytes": 16384,
-    "max_tasks_per_day": 5,
+    "max_tasks_per_day": 20,
     "open_draft_pr": True,
     "branch_prefix": "bot/s21-task-",
     "timeout_seconds": 120,
@@ -379,7 +379,7 @@ def build_settings(config: Any) -> Dict[str, Any]:
     settings["open_draft_pr"] = section.get("open_draft_pr") is not False
     settings["max_files"] = _clamp_int(section.get("max_files"), 3, 1, 20)
     settings["max_patch_bytes"] = _clamp_int(section.get("max_patch_bytes"), 16384, 1, 131072)
-    settings["max_tasks_per_day"] = _clamp_int(section.get("max_tasks_per_day"), 5, 0, 100)
+    settings["max_tasks_per_day"] = _clamp_int(section.get("max_tasks_per_day"), 20, 0, 100)
     settings["timeout_seconds"] = _clamp_int(section.get("timeout_seconds"), 120, 5, 600)
     settings["max_changed_files"] = _clamp_int(section.get("max_changed_files"),
                                                 DEFAULT_MAX_CHANGED_FILES, 1, 50)

@@ -328,7 +328,7 @@
     "allowed_path_prefixes": [],
     "max_files": 3,
     "max_patch_bytes": 16384,
-    "max_tasks_per_day": 5,
+    "max_tasks_per_day": 20,
     "open_draft_pr": true,
     "branch_prefix": "bot/s21-task-",
     "timeout_seconds": 120,
