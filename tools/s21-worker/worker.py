@@ -3,7 +3,7 @@
 
 - 활성 모듈을 주기(interval_seconds)에 맞춰 실행하고, 알림은 텔레그램으로 보낸다.
 - 공유 제어판 commands.json 의 허용 명령을 처리한다 (command_runner.py).
-- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /place · /memo · /junior · /task · /update).
+- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /place · /memo · /junior · /task · /flag · /update).
 - 선택적 안전 자동 업데이트 (기본 비활성, auto_update.py).
 - 선택적 텔레그램 자체 업데이트 (/update [check|apply] — 기본 비활성, modules/self_update.py).
   ff-only pull → unittest 통과 시 `os.execv` 로 같은 인자·환경에서 스스로 재시작.
@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import signal
@@ -48,6 +49,7 @@ import remote_config
 import setkey
 import telegram_bot
 from modules.base import Alert, ModuleError
+from modules import flag_store
 from modules.ddalkak_watcher import DdalkakWatcherModule
 from modules.giveaway_watch import GiveawayWatchModule
 from modules.formatting import (
@@ -211,6 +213,7 @@ class Worker:
                  state_path: Optional[Path] = None,
                  commands_path: Optional[Path] = None,
                  env_path: Optional[Path] = None,
+                 config_path: Optional[Path] = None,
                  modules: Optional[Dict[str, Any]] = None,
                  transport: Any = None,
                  now_fn: Optional[Callable[[], float]] = None,
@@ -225,6 +228,10 @@ class Worker:
         self.base_dir = Path(base_dir)
         self.state_path = Path(state_path) if state_path else self.base_dir / "state.json"
         self.env_path = Path(env_path) if env_path else self.base_dir / ".env"
+        # /flag 가 실제로 읽고 쓰는 config.json 원문 경로 (기본은 worker 폴더의 config.json).
+        self.config_path = Path(config_path) if config_path else self.base_dir / "config.json"
+        self.flag_store = flag_store.FlagStore(
+            self.config_path, audit_path=self.base_dir / flag_store.AUDIT_RELATIVE_PATH)
         cmd_cfg = config.get("commands") if isinstance(config.get("commands"), dict) else {}
         self.commands_enabled = cmd_cfg.get("enabled", True) is not False
         if commands_path is not None:
@@ -1095,8 +1102,92 @@ class Worker:
                 "check": check, "pause": pause, "resume": resume,
                 "ask": ask, "handoff": handoff, "toggle": toggle,
                 "setkey": setkey_cmd, "place": place, "memo": memo, "junior": junior,
-                "task": task, "update": self.handle_update,
+                "task": task, "flag": self.handle_flag, "update": self.handle_update,
                 "task_status": task_status, "setkey_status": setkey_status}
+
+    # ---------------------------------------------------------------- /flag 안전 플래그
+
+    def _flag_chat_authorized(self, message: Any) -> bool:
+        """관리자 TELEGRAM_CHAT_ID 인가 재검증 — /update 와 같은 가드."""
+        if not isinstance(message, dict):
+            return False
+        chat = message.get("chat")
+        if not isinstance(chat, dict) or chat.get("id") is None:
+            return False
+        return self.bot.is_authorized_chat(str(chat.get("id")).strip())
+
+    def _flag_usage_text(self) -> str:
+        return ("사용법: /flag (전체 보기) · /flag list · /flag <키> on|off\n"
+                "허용 키: " + " · ".join(flag_store.FLAG_KEYS))
+
+    def _flag_list_text(self) -> str:
+        lines = [f"🚩 안전 플래그 ({len(flag_store.FLAG_KEYS)}종 · allowlist)"]
+        for key in flag_store.FLAG_KEYS:
+            lines.append(f"- {key} = {flag_store.format_bool(flag_store.read_flag(self.config, key))}")
+        lines.append("변경: /flag <키> on|off")
+        return "\n".join(lines)
+
+    def _apply_flag_to_runtime(self, key: str, value: bool) -> bool:
+        """config.json 저장값을 런타임 self.config · mini_coder 설정에도 즉시 반영한다."""
+        if key not in flag_store.FLAG_ALLOWLIST:
+            return False
+        try:
+            base = copy.deepcopy(self._base_config)
+            for path_tuple in flag_store.resolve_update_paths(base, key):
+                flag_store.set_path_value(base, path_tuple, value)
+            self._base_config = base
+            # 저장된 /toggle 덮어쓰기가 config 값을 가리지 않게 제거 — 이제 config 가 기준.
+            if key == "giveaway_watch.enabled":
+                toggles = self.state.get("module_toggles")
+                if isinstance(toggles, dict) and "giveaway_watch" in toggles:
+                    toggles.pop("giveaway_watch", None)
+                    self.save()
+            self._apply_effective_config()
+            if key == "mini_coder.self_improve.enabled":
+                settings = getattr(self.mini_coder, "settings", None)
+                si = settings.get("self_improve") if isinstance(settings, dict) else None
+                if not isinstance(si, dict):
+                    return False
+                si["enabled"] = bool(value)
+            return True
+        except Exception as exc:
+            self.log(f"[WARN] /flag runtime apply failed: {type(exc).__name__}")
+            return False
+
+    def handle_flag(self, arg: str, message: Optional[Dict[str, Any]] = None) -> str:
+        """텔레그램 /flag [list | <key> on|off] — allowlist boolean 플래그만 조회·변경."""
+        if not self._flag_chat_authorized(message):
+            self.log("[WARN] unauthorized /flag ignored")
+            return ""
+        text = str(arg or "").strip()
+        if not text or text.lower() == "list":
+            return self._flag_list_text()
+        parts = text.split()
+        if len(parts) != 2:
+            return self._flag_usage_text()
+        key, word = parts[0], parts[1]
+        if key not in flag_store.FLAG_ALLOWLIST:
+            safe_key = self.redactor.redact(key)[:60]
+            return f"⛔ 허용되지 않은 플래그: {safe_key} — 허용 {len(flag_store.FLAG_KEYS)}종만 조회·변경할 수 있어요."
+        value = flag_store.parse_bool_word(word)
+        if value is None:
+            return self._flag_usage_text()
+        try:
+            result = self.flag_store.set_flag(key, value)
+        except flag_store.FlagError as exc:
+            return f"❌ 플래그 저장 실패: {self.redactor.redact(str(exc))[:160]}"
+        except OSError as exc:
+            return f"❌ 플래그 저장 실패: {type(exc).__name__}"
+        applied = self._apply_flag_to_runtime(key, value)
+        state_text = "on" if value else "off"
+        if not result["changed"]:
+            if applied and flag_store.read_flag(self.config, key) == value:
+                return f"ℹ️ {key} 는 이미 {state_text} 예요 (변경 없음)"
+            return f"ℹ️ {key} 는 이미 {state_text} 예요 · 재시작 후 반영 확인 필요"
+        old_text = flag_store.format_bool(result["old"])
+        suffix = "즉시 반영" if applied else "재시작 후 반영"
+        self.log(f"[INFO] /flag {key} {old_text}->{state_text} applied={applied}")
+        return f"✅ {key}: {old_text} → {state_text} (config.json 저장 · {suffix})"
 
     # ---------------------------------------------------------------- /update 자체 업데이트
 
@@ -1613,7 +1704,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             worker = Worker(
                 config, env, base_dir, state_path=state_path, commands_path=commands_path,
-                env_path=env_path, log=log, dry_run=args.dry_run, instance_lock=lock,
+                env_path=env_path, config_path=config_path, log=log, dry_run=args.dry_run,
+                instance_lock=lock,
             )
         except Exception as exc:
             # 자체 업데이트 재시작 직후 새 코드가 시작에 실패한 경우 — 안내 로그 남기고 종료.

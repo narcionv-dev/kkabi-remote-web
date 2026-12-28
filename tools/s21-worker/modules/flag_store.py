@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""modules/flag_store.py — 텔레그램 `/flag` 안전 플래그 저장소.
+
+- **명시적 allowlist 의 boolean 플래그 4종만** 조회·변경할 수 있다.
+  - `junior_news.html_enabled`        → `modules.junior_news.html_enabled`
+  - `junior_news.dry_run`             → `modules.junior_news.dry_run`
+  - `giveaway_watch.enabled`          → `modules.giveaway_watch.enabled`
+  - `mini_coder.self_improve.enabled` → `modules.mini_coder.self_improve.enabled`
+- `auto_merge` · `allowed_repos` · `allow_hosts` · `telegram` · API 키·토큰·경로·명령어·비밀값·
+  알 수 없는 키는 **무조건 거부**한다. 저장 경로는 코드에 고정된 allowlist 뿐이라 임의 JSON 경로
+  쓰기 자체가 불가능하다.
+- 저장: 같은 디렉터리 `.tmp` → fsync → `os.replace` 원자적 쓰기 + `chmod 0o600`.
+  기존 config JSON 의 다른 키·구조는 그대로 보존한다.
+- 감사: 타임스탬프·키·이전값·새값(비밀값 없음)을 `state/flag_audit.jsonl` 에 추가, 200건 FIFO 회전.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+# 허용 플래그 → config.json 안의 고정 경로. 여기 없는 키는 전부 거부한다.
+# ※ real config.json 에서는 `mini_coder` 섹션이 최상위(`mini_coder`)에 있고 MiniCoder 도 거기를 읽는다.
+#   `modules.mini_coder` 아래에 두는 예전/별칭 배치는 둘째 경로로 함께 지원한다.
+FLAG_ALLOWLIST: Dict[str, Tuple[str, ...]] = {
+    "junior_news.html_enabled": ("modules", "junior_news", "html_enabled"),
+    "junior_news.dry_run": ("modules", "junior_news", "dry_run"),
+    "giveaway_watch.enabled": ("modules", "giveaway_watch", "enabled"),
+    "mini_coder.self_improve.enabled": ("mini_coder", "self_improve", "enabled"),
+}
+# 예전 배치 경로 — config 에 이미 존재할 때만 같이 읽고 같이 갱신한다(없는 경로는 새로 만들지 않음).
+FLAG_LEGACY_PATHS: Dict[str, Tuple[str, ...]] = {
+    "mini_coder.self_improve.enabled": ("modules", "mini_coder", "self_improve", "enabled"),
+}
+FLAG_KEYS: Tuple[str, ...] = tuple(FLAG_ALLOWLIST.keys())
+MAX_AUDIT_ENTRIES = 200
+AUDIT_RELATIVE_PATH = Path("state") / "flag_audit.jsonl"
+TRUE_WORDS = ("on", "true")
+FALSE_WORDS = ("off", "false")
+FILE_MODE = 0o600
+
+
+class FlagError(Exception):
+    """허용되지 않은 플래그 · 잘못된 config 등 /flag 오류."""
+
+
+def parse_bool_word(value: Any) -> Optional[bool]:
+    """on/off/true/false 만 boolean 으로 해석한다(그 밖은 None)."""
+    word = str(value or "").strip().lower()
+    if word in TRUE_WORDS:
+        return True
+    if word in FALSE_WORDS:
+        return False
+    return None
+
+
+def format_bool(value: Any) -> str:
+    if value is True:
+        return "on"
+    if value is False:
+        return "off"
+    return "미설정"
+
+
+def validate_flag_key(key: Any) -> str:
+    """allowlist 에 정확히 일치하는 키만 통과 — 대소문자·경로 우회 없음."""
+    if not isinstance(key, str) or key not in FLAG_ALLOWLIST:
+        raise FlagError("허용되지 않은 플래그")
+    return key
+
+
+def get_path_value(config: Any, path_tuple: Tuple[str, ...]) -> Any:
+    cur = config
+    for part in path_tuple:
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def set_path_value(config: Dict[str, Any], path_tuple: Tuple[str, ...], value: bool) -> None:
+    """allowlist 에 고정된 경로만 제자리에서 수정한다(중간 dict 가 없으면 만든다)."""
+    cur: Dict[str, Any] = config
+    for part in path_tuple[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[path_tuple[-1]] = bool(value)
+
+
+def candidate_paths(key: str) -> List[Tuple[str, ...]]:
+    """허용 키 → 읽기 후보 경로 목록(primary 먼저, 예전 경로가 있으면 그 다음)."""
+    key = validate_flag_key(key)
+    primary = FLAG_ALLOWLIST[key]
+    legacy = FLAG_LEGACY_PATHS.get(key)
+    return [primary] if legacy is None else [primary, legacy]
+
+
+def resolve_update_paths(config: Any, key: str) -> List[Tuple[str, ...]]:
+    """쓰기 대상 경로 — primary 는 항상, 예전 경로가 config 에 이미 있으면 함께 갱신."""
+    paths = candidate_paths(key)
+    if len(paths) == 1:
+        return paths
+    out = [paths[0]]
+    if get_path_value(config, paths[1]) is not None:
+        out.append(paths[1])
+    return out
+
+
+def read_flag(config: Any, key: str) -> Optional[bool]:
+    """유효 config 에서 허용 플래그의 boolean 값 — 없거나 boolean 이 아니면 None."""
+    for path in candidate_paths(key):
+        value = get_path_value(config, path)
+        if isinstance(value, bool):
+            return value
+    return None
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """같은 디렉터리 `.tmp` → fsync → `os.replace` + chmod 0o600."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(tmp_name, FILE_MODE)
+        except OSError:
+            pass
+        os.replace(tmp_name, path)
+        try:
+            os.chmod(path, FILE_MODE)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+class FlagStore:
+    """config.json 의 allowlist boolean 플래그 조회·원자적 저장·감사 기록."""
+
+    def __init__(self, config_path: Any, audit_path: Any = None) -> None:
+        self.config_path = Path(config_path)
+        self.audit_path = (Path(audit_path) if audit_path
+                           else self.config_path.parent / AUDIT_RELATIVE_PATH)
+
+    # ------------------------------------------------------------------ config
+
+    def load_config_document(self) -> Dict[str, Any]:
+        """config.json 원문(다른 키 보존 대상). 파일이 없으면 {}, 깨진 JSON 이면 FlagError."""
+        try:
+            raw = self.config_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        except OSError as exc:
+            raise FlagError(f"config 읽기 실패: {type(exc).__name__}") from exc
+        if not raw.strip():
+            return {}
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise FlagError("config.json 이 올바른 JSON 이 아님") from exc
+        if not isinstance(data, dict):
+            raise FlagError("config.json 최상위가 객체가 아님")
+        return data
+
+    def current_values(self, effective_config: Any = None) -> Dict[str, Optional[bool]]:
+        """유효 config(없으면 파일) 기준 4종 현재값."""
+        if isinstance(effective_config, dict):
+            source = effective_config
+        else:
+            try:
+                source = self.load_config_document()
+            except FlagError:
+                source = {}
+        out: Dict[str, Optional[bool]] = {}
+        for key in FLAG_KEYS:
+            value = get_path_value(source, FLAG_ALLOWLIST[key])
+            if not isinstance(value, bool) and key in FLAG_LEGACY_PATHS:
+                legacy = get_path_value(source, FLAG_LEGACY_PATHS[key])
+                value = legacy if isinstance(legacy, bool) else value
+            out[key] = value if isinstance(value, bool) else None
+        return out
+
+    def set_flag(self, key: Any, value: Any, *, ts: Optional[str] = None) -> Dict[str, Any]:
+        """허용 키 하나를 boolean 으로 저장. 금지 키는 파일을 읽기도 전에 거부한다."""
+        key = validate_flag_key(key)
+        if not isinstance(value, bool):
+            raise FlagError("값은 boolean 이어야 함")
+        doc = self.load_config_document()
+        paths = resolve_update_paths(doc, key)
+        old_values = [get_path_value(doc, path) for path in paths]
+        old_bool = next((v for v in old_values if isinstance(v, bool)), None)
+        changed = any(v != value for v in old_values) or old_bool is None
+        if changed:
+            for path in paths:
+                set_path_value(doc, path, value)
+            payload = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+            atomic_write_text(self.config_path, payload)
+            self.append_audit(key=key, old=old_bool, new=value, ts=ts)
+        return {"key": key, "old": old_bool, "new": value, "changed": changed,
+                "paths": tuple(paths)}
+
+    # ------------------------------------------------------------------ 감사
+
+    def _read_audit_lines(self) -> List[str]:
+        try:
+            text = self.audit_path.read_text(encoding="utf-8")
+        except OSError:
+            return []
+        return [line for line in text.splitlines() if line.strip()]
+
+    def append_audit(self, *, key: str, old: Optional[bool], new: bool,
+                     ts: Optional[str] = None) -> Dict[str, Any]:
+        """변경 전/후 1건을 추가하고 200건 FIFO 로 회전한다(비밀값 없음)."""
+        validate_flag_key(key)
+        entry = {
+            "ts": ts or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "key": key,
+            "old": old if isinstance(old, bool) else None,
+            "new": bool(new),
+        }
+        lines = self._read_audit_lines()
+        lines.append(json.dumps(entry, ensure_ascii=False, separators=(",", ":")))
+        lines = lines[-MAX_AUDIT_ENTRIES:]
+        atomic_write_text(self.audit_path, "".join(line + "\n" for line in lines))
+        return entry
+
+    def load_audit(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for line in self._read_audit_lines():
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                out.append(item)
+        return out

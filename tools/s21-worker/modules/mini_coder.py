@@ -1718,6 +1718,8 @@ class MiniCoder:
             if outline:
                 outline_parts.append(f"### OUTLINE {path}\n" + "\n".join(outline) + "\n")
         error_tail = _tail(self.redact(error_output), 500)
+        # 오류 발췌(작업 파일 ±radius줄)에도 비밀값이 섞일 수 있으므로 넣기 전에 반드시 마스킹한다.
+        safe_excerpts = self.redact(error_excerpts) if error_excerpts else ""
         prompt = (
             f"저장소: {repo} (별칭 {alias})\n"
             f"지시문: {self.redact(_short(instruction, MAX_INSTRUCTION_CHARS))}\n\n"
@@ -1727,7 +1729,7 @@ class MiniCoder:
             + ((lessons_block + "\n\n") if lessons_block else "")
             + "오류 요약:\n"
             + (error_tail or "(출력 없음)") + "\n\n"
-            + (error_excerpts + "\n" if error_excerpts else "")
+            + (safe_excerpts + "\n" if safe_excerpts else "")
             + ("".join(outline_parts) + "\n" if outline_parts else "")
         )
         return prompt[:MAX_PROMPT_CHARS]
@@ -1944,7 +1946,7 @@ class MiniCoder:
                         workspace=workspace, edited_paths=edited_paths, attempt=attempts_done,
                         error_label=str(verify.get("label") or profile),
                         error_output=str(verify.get("output") or ""),
-                        error_excerpts=excerpts, lessons_block=lessons_block)
+                        error_excerpts=self.redact(excerpts), lessons_block=lessons_block)
                     try:
                         raw_retry = self._llm_generate(retry_prompt)
                     except Exception as exc:
