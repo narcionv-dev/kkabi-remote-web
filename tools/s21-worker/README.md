@@ -64,7 +64,7 @@ python3 worker.py                   # 상시 실행
 | `remote_config.py` | 원격 스위치 — 공개 HTTPS `remote-config.json` 에서 **허용 키 화이트리스트만** 검증·적용 (기본 비활성, `allow_hosts` + SSRF 가드, 금지 키는 문서 전체 거부). v2.1.1: `remote-config.sig` RSA(PKCS#1 v1.5/SHA-256, 표준 라이브러리) 서명 검증 hook — 미설정 시 기존 검증만으로 fallback |
 | `command_runner.py` | 공유 제어판 허용 명령 실행기 (화이트리스트 + idempotent 처리 기록) |
 | `telegram_bot.py` | 선택적 텔레그램 long-polling 2-way 명령 (`/status` `/digest` `/ddalkak` `/check` `/pause` `/resume` `/ask` `/handoff` `/toggle` `/setkey` `/task`). `poll_timeout_seconds` 를 getUpdates 에 전달(0~50초 클램프) |
-| `llm_client.py` | 선택 AI 브리지 — OpenAI 호환 / Gemini REST (키 없으면 비활성). v2.1.1: `complete_with_task(task, …)` — `ask`(6000자/300토큰)·`coding`(12000자/800토큰) budget + 반복 질문 TTL 캐시(기본 900초·200건, 민감 프롬프트 비캐시) |
+| `llm_client.py` | 선택 AI 브리지 — OpenAI 호환 / Gemini REST (키 없으면 비활성). v2.1.1: `complete_with_task(task, …)` — `ask`(6000자/300토큰)·`coding`(12000자/1500토큰) budget + 반복 질문 TTL 캐시(기본 900초·200건, 민감 프롬프트 비캐시). Groq 무료 폴백(옵트인): 429·5xx·timeout/네트워크·invalid JSON 에서만 1회 전환(`llm.fallback.groq.enabled=true` + `GROQ_API_KEY`) |
 | `ai_handoff.py` | 선택 `[S21일꾼]` 핸드오프 포스터 — Notion 댓글 / GitHub 이슈·PR 댓글 (기본 비활성). `worker.py` 의 `post_handoff` 경로(텔레그램 `/handoff`, commands.json `handoff`)로만 호출 |
 | `storage.py` | `.env` 파싱, 원자적 JSON 상태 저장(`tmp` → `fsync` → `os.replace`) |
 | `setkey.py` | 텔레그램 `/setkey` 용 `.env` 원자적 갱신(임시 파일 `O_EXCL`·`0o600` → `chmod` → `fsync` → `os.replace`, 백업 `.env.bak` 도 `0o600`, `LLM_PROVIDER`·`LLM_MODEL`·`LLM_API_KEY` 만 수정, 나머지 줄 원문 보존). v2.1.1: `mask_key`(`****ABCD`)·`/setkey status`·시작 시 `.env` 권한 검사/자동 0600 |
@@ -219,7 +219,13 @@ LLM_MODEL=gpt-4o-mini    # 또는 gemini-1.5-flash
 LLM_BASE_URL=            # 비우면 기본 엔드포인트
 LLM_TIMEOUT_SECONDS=20   # 1..60
 LLM_MAX_TOKENS=512       # 최대 2048 상한
+# Groq 무료 폴백 (옵트인 · 기본 비활성): config.json llm.fallback.groq.enabled=true 와 함께 설정
+GROQ_API_KEY=            # 비우면 폴백 비활성 (유료 크레딧 미사용 · 무료 티어 모델)
+GROQ_MODEL=llama-3.3-70b-versatile
+GROQ_BASE_URL=           # 비우면 https://api.groq.com/openai/v1
 ```
+
+Groq 폴백은 주 프로바이더가 HTTP 429 · 5xx · timeout/네트워크 오류 · 응답 invalid JSON 으로 실패할 때만 1회 시도합니다(401/400 등 4xx 와 보안 가드 거부에는 폴백하지 않음). `mini_coder` 는 `parse_llm_plan` JSON 형식 오류 시에만 같은 폴백을 1회 재시도합니다. 키는 환경변수에서만 읽고 로그·에러 메시지는 `SecretRedactor` 로 마스킹합니다.
 
 활성화되면 허용된 텔레그램 채팅에서 `/ask 질문` 을 보내거나, `commands.json` 에
 `{"id": "ai-1", "command": "ask_llm", "args": {"prompt": "질문"}}` 를 넣으면 됩니다.
@@ -414,7 +420,7 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
 - **LLM 계약**: 기존 `LLMClient` 로 `{"summary": "…", "edits": [{"path", "search", "replace"}]}` JSON 만. 허용 외 필드(예: `commands`)는 거부하고 **LLM 응답의 셸 명령은 절대 실행하지 않음**. 오직 `search` 가 파일에서 정확히 1회 일치할 때만 `replace` 로 치환(0회/다중 일치 거부). `edits ≤ max_files`, `search+replace ≤ max_patch_bytes`.
 - **차단 경로(하드코딩 — 설정으로 우회 불가)**: `.env`, `.env.*`, `.git/`, `.github/workflows/`, `AndroidManifest.xml`, `signing/`, `*.keystore`, `*.jks`, `*.pem`, `*.key`, `security.py`, `setkey.py`, `mini_coder.py`, `worker.py`, `telegram_bot.py`, `secrets`, 절대 경로, `..`, 심링크. `allowed_path_prefixes` 가 비어 있지 않으면 그 prefix 안만 허용.
 - **최종 DIFF 보안 게이트 (v2.1.1)**: `LLM proposal → path validation → file modification → git diff → FINAL SECURITY SCAN → tests → SECOND SECURITY SCAN → Draft PR`
-  - 민감정보(`API_KEY`·`SECRET`·`TOKEN`·`PASSWORD`·`PRIVATE_KEY`·`ACCESS_TOKEN`·`AUTHORIZATION`·`BEARER`·`BEGIN … PRIVATE KEY`·`AWS_ACCESS_KEY`·`GITHUB_TOKEN`·`TELEGRAM_BOT_TOKEN`) · 위험 코드(`eval(`·`exec(`·`os.system(`·`subprocess`·`shell=True`·`chmod`·`curl`·`wget`·`powershell`·base64 decode·동적 import) · 신규 외부 URL(`allowed_url_hosts` 화이트리스트) · 변경량(`max_changed_files` 기본 5 · `max_changed_lines` 기본 300)을 검사
+  - 민감정보(`API_KEY`·`SECRET`·`TOKEN`·`PASSWORD`·`PRIVATE_KEY`·`ACCESS_TOKEN`·`AUTHORIZATION`·`BEARER`·`BEGIN … PRIVATE KEY`·`AWS_ACCESS_KEY`·`GITHUB_TOKEN`·`TELEGRAM_BOT_TOKEN`) · 위험 코드(`eval(`·`exec(`·`os.system(`·`subprocess`·`shell=True`·`chmod`·`curl`·`wget`·`powershell`·base64 decode·동적 import) · 신규 외부 URL(`allowed_url_hosts` 화이트리스트) · 변경량(`max_changed_files` 기본 5 · `max_changed_lines` 기본 600)을 검사
   - 탐지 시 **값 미출력**으로 차단: `SECURITY BLOCK` / 사유 1줄 / `PR creation cancelled.` (파일 원복, 커밋·푸시·PR 0회)
 - **브랜치/PR**: `main`/`master` 직접 커밋·푸시 금지. 항상 `branch_prefix + slug + timestamp` 새 브랜치 → **항상 Draft PR(`draft: true`)만**. PR 본문 ≤ 1,500 B, 모든 응답·본문·로그는 `SecretRedactor` 마스킹.
 - **검증 게이트**: 하드코딩 프로파일 `python_unittest` / `py_compile` 만 `shell=False`(argv, `git`·`python3` 외 실행 금지)로 실행. 실패 시 커밋·푸시·PR 0회, 수정 원복, 2줄 실패 요약.
@@ -428,7 +434,7 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
     "kkabi-remote-web": {"repo": "narcionv-dev/kkabi-remote-web", "test_profile": "python_unittest"}
   },
   "allowed_path_prefixes": ["tools/s21-worker"],
-  "max_files": 3,
+  "max_files": 5,
   "max_patch_bytes": 16384,
   "max_tasks_per_day": 20,
   "open_draft_pr": true,

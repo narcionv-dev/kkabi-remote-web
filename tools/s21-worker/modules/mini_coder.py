@@ -80,7 +80,7 @@ PER_FILE_CHARS = 2500
 MAX_INSTRUCTION_CHARS = 2000
 # §4·§5 보안 게이트 기본값
 DEFAULT_MAX_CHANGED_FILES = 5
-DEFAULT_MAX_CHANGED_LINES = 300
+DEFAULT_MAX_CHANGED_LINES = 600
 DEFAULT_ALLOWED_URL_HOSTS: Tuple[str, ...] = (
     "github.com", "raw.githubusercontent.com", "api.github.com",
     "narcion-spec.github.io", "narcionv-dev.github.io",
@@ -155,7 +155,7 @@ DEFAULT_MINI_CODER_CONFIG: Dict[str, Any] = {
     "enabled": False,
     "allowed_repos": {},
     "allowed_path_prefixes": [],
-    "max_files": 3,
+    "max_files": 5,
     "max_patch_bytes": 16384,
     "max_tasks_per_day": 20,
     "open_draft_pr": True,
@@ -206,6 +206,13 @@ MAX_SUBPROCESS_OUTPUT_BYTES = 256 * 1024
 
 class MiniCoderError(Exception):
     """미니 코더 가드가 작업을 거부했을 때. 비밀값을 메시지에 담지 않는다."""
+
+
+class PlanFormatError(MiniCoderError):
+    """LLM 응답이 JSON 계획 형식이 아닐 때만 — Groq 폴백 1회 재시도 대상.
+
+    경로·허용 필드 등 보안 가드 거부는 MiniCoderError 로 남아 폴백하지 않는다.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -377,7 +384,7 @@ def build_settings(config: Any) -> Dict[str, Any]:
     settings = dict(DEFAULT_MINI_CODER_CONFIG)
     settings["enabled"] = section.get("enabled") is True
     settings["open_draft_pr"] = section.get("open_draft_pr") is not False
-    settings["max_files"] = _clamp_int(section.get("max_files"), 3, 1, 20)
+    settings["max_files"] = _clamp_int(section.get("max_files"), 5, 1, 20)
     settings["max_patch_bytes"] = _clamp_int(section.get("max_patch_bytes"), 16384, 1, 131072)
     settings["max_tasks_per_day"] = _clamp_int(section.get("max_tasks_per_day"), 20, 0, 100)
     settings["timeout_seconds"] = _clamp_int(section.get("timeout_seconds"), 120, 5, 600)
@@ -975,9 +982,9 @@ def parse_llm_plan(raw_text: Any, *, max_files: int, max_patch_bytes: int,
     try:
         data = json.loads(text)
     except (ValueError, TypeError):
-        raise MiniCoderError("LLM 응답이 JSON 이 아님") from None
+        raise PlanFormatError("LLM 응답이 JSON 이 아님") from None
     if not isinstance(data, dict):
-        raise MiniCoderError("LLM 응답은 JSON 객체여야 함")
+        raise PlanFormatError("LLM 응답은 JSON 객체여야 함")
     extra = set(data.keys()) - {"summary", "edits"}
     if extra:
         raise MiniCoderError(f"허용되지 않은 필드: {', '.join(sorted(str(k) for k in extra))}")
@@ -1316,11 +1323,17 @@ class MiniCoder:
             self.env, transport=transport, log=self.log)
         self.save_fn = save_fn or (lambda: None)
         self.redactor = make_redactor(self.env)
-        api_key = getattr(getattr(llm_client, "config", None), "api_key", None)
-        if api_key:
-            self.redactor.add(api_key)
+        self._add_llm_keys(self.llm_client)
         self.settings = build_settings(config)
         self._ensure_state()
+
+    def _add_llm_keys(self, llm_client: Any) -> None:
+        """주 LLM 키 + Groq 폴백 키를 redactor 에 추가한다(값은 어디에도 출력하지 않는다)."""
+        cfg = getattr(llm_client, "config", None)
+        for attr in ("api_key", "groq_api_key"):
+            key = getattr(cfg, attr, None)
+            if key:
+                self.redactor.add(key)
 
     # ------------------------------------------------------------------ 상태
 
@@ -1372,9 +1385,7 @@ class MiniCoder:
         if llm_client is not None:
             self.llm_client = llm_client
         self.redactor = make_redactor(self.env)
-        api_key = getattr(getattr(self.llm_client, "config", None), "api_key", None)
-        if api_key:
-            self.redactor.add(api_key)
+        self._add_llm_keys(self.llm_client)
         client = self.github_client
         if isinstance(client, GitHubClient):
             if env is not None:
@@ -1802,6 +1813,22 @@ class MiniCoder:
             return complete_with_task("coding", prompt, system=SYSTEM_PROMPT)
         return self.llm_client.complete(prompt, system=SYSTEM_PROMPT)
 
+    def _fallback_available(self) -> bool:
+        """Groq 폴백 사용 가능 여부 — 목(mock) LLM 클라이언트는 기본 False."""
+        try:
+            return bool(getattr(self.llm_client, "fallback_available", False))
+        except Exception:
+            return False
+
+    def _llm_generate_fallback(self, prompt: str) -> str:
+        """invalid JSON 응답 시 폴백(Groq) 1회 직접 호출."""
+        complete_fallback = getattr(self.llm_client, "complete_with_task_fallback", None)
+        if callable(complete_fallback):
+            return complete_fallback("coding", prompt, system=SYSTEM_PROMPT)
+        if callable(getattr(self.llm_client, "complete", None)):
+            return self.llm_client.complete(prompt, system=SYSTEM_PROMPT)
+        raise MiniCoderError("폴백 LLM 호출 불가")
+
     def _run_verification(self, profile: str, edited_paths: Sequence[str],
                           work_dir: Path, si: Dict[str, Any]) -> Dict[str, Any]:
         """자율 루프용 검증 — py_compile + 변경 관련 테스트만, 실행당 최대 60초 강제."""
@@ -1900,11 +1927,29 @@ class MiniCoder:
             return self._fail(alias, "LLM 호출 실패", detail)
 
         # 5) 계획 엄격 검증 (허용 외 필드·차단 경로·크기 초과 거부)
+        #    JSON 형식 오류일 때만 Groq 폴백 1회 재시도(보안 가드 거부는 폴백하지 않음)
         try:
             plan = parse_llm_plan(
                 raw, max_files=settings["max_files"],
                 max_patch_bytes=settings["max_patch_bytes"],
                 allowed_prefixes=settings["allowed_path_prefixes"])
+        except PlanFormatError as exc:
+            if not self._fallback_available():
+                return self._fail(alias, "계획 거부", str(exc))
+            try:
+                fallback_raw = self._llm_generate_fallback(prompt)
+                plan = parse_llm_plan(
+                    fallback_raw, max_files=settings["max_files"],
+                    max_patch_bytes=settings["max_patch_bytes"],
+                    allowed_prefixes=settings["allowed_path_prefixes"])
+                raw = fallback_raw
+            except MiniCoderError as retry_exc:
+                self.log(f"[mini_coder] fallback plan rejected: {alias}")
+                return self._fail(alias, "계획 거부", str(retry_exc))
+            except Exception as retry_exc:
+                self.log(f"[mini_coder] fallback llm failed: {alias}: {type(retry_exc).__name__}")
+                detail = self.redact(str(retry_exc)) if str(retry_exc) else type(retry_exc).__name__
+                return self._fail(alias, "계획 거부", detail)
         except MiniCoderError as exc:
             return self._fail(alias, "계획 거부", str(exc))
         summary = plan.summary or _short(instruction, 120)

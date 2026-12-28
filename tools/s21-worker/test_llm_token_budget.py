@@ -26,7 +26,7 @@ def make_client(budgets=None, cache=None, transport=None):
 class TokenBudgetTests(unittest.TestCase):
     def test_default_task_budgets(self):
         self.assertEqual(TASK_BUDGETS["ask"], {"max_input_chars": 6000, "max_output_tokens": 300})
-        self.assertEqual(TASK_BUDGETS["coding"], {"max_input_chars": 12000, "max_output_tokens": 800})
+        self.assertEqual(TASK_BUDGETS["coding"], {"max_input_chars": 12000, "max_output_tokens": 1500})
         self.assertEqual(DEFAULT_CACHE_TTL_SECONDS, 900)
         self.assertEqual(DEFAULT_CACHE_MAX_ENTRIES, 200)
 
@@ -49,7 +49,7 @@ class TokenBudgetTests(unittest.TestCase):
         body = transport.requests[0]["body"]
         content = body["messages"][-1]["content"]
         self.assertEqual(len(content), 12000)
-        self.assertEqual(body["max_tokens"], 800)
+        self.assertEqual(body["max_tokens"], 1500)
 
     def test_unknown_task_falls_back_to_smallest_ask_budget(self):
         client, transport = make_client()
@@ -118,7 +118,7 @@ class TokenBudgetTests(unittest.TestCase):
         from worker import DEFAULT_CONFIG
         self.assertEqual(DEFAULT_CONFIG["llm"]["budgets"]["ask"]["max_input_chars"], 6000)
         self.assertEqual(DEFAULT_CONFIG["llm"]["budgets"]["ask"]["max_output_tokens"], 300)
-        self.assertEqual(DEFAULT_CONFIG["llm"]["budgets"]["coding"]["max_output_tokens"], 800)
+        self.assertEqual(DEFAULT_CONFIG["llm"]["budgets"]["coding"]["max_output_tokens"], 1500)
         self.assertEqual(DEFAULT_CONFIG["llm"]["cache"]["ttl_seconds"], 900)
 
 

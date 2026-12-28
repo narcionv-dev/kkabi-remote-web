@@ -128,23 +128,24 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "llm": {
         "budgets": {
             "ask": {"max_input_chars": 6000, "max_output_tokens": 300},
-            "coding": {"max_input_chars": 12000, "max_output_tokens": 800},
+            "coding": {"max_input_chars": 12000, "max_output_tokens": 1500},
         },
         "cache": {"enabled": True, "ttl_seconds": 900, "max_entries": 200},
+        "fallback": {"groq": {"enabled": False}},
     },
     # 미니 코더 모드 — 기본 비활성(opt-in). 텔레그램 /task 로만 동작.
     "mini_coder": {
         "enabled": False,
         "allowed_repos": {},
         "allowed_path_prefixes": [],
-        "max_files": 3,
+        "max_files": 5,
         "max_patch_bytes": 16384,
         "max_tasks_per_day": 20,
         "open_draft_pr": True,
         "branch_prefix": "bot/s21-task-",
         "timeout_seconds": 120,
         "max_changed_files": 5,
-        "max_changed_lines": 300,
+        "max_changed_lines": 600,
         "allowed_url_hosts": ["github.com", "raw.githubusercontent.com", "api.github.com",
                               "narcion-spec.github.io", "narcionv-dev.github.io"],
     },
@@ -417,6 +418,7 @@ class Worker:
         return llm_client.LLMClient(
             cfg, transport=self.transport, resolver=self.resolver, log=self.log,
             budgets=llm_cfg.get("budgets"), cache=llm_cfg.get("cache"), clock=self.now_fn,
+            fallback=llm_cfg.get("fallback"),
         )
 
     # ---------------------------------------------------------------- 선택 AI 브리지
