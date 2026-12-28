@@ -1494,6 +1494,68 @@ class MiniCoder:
             return []
         return [line for line in str(res.stdout or "").splitlines() if line.strip()]
 
+    def _current_branch(self, work_dir: Path, timeout: float) -> Optional[str]:
+        """현재 체크아웃된 브랜치 이름. detached HEAD·실패 시 None."""
+        if not work_dir.is_dir():
+            return None
+        try:
+            res = self.runner.run(
+                ["git", "-C", str(work_dir), "symbolic-ref", "--short", "HEAD"],
+                cwd=str(work_dir), timeout=timeout)
+        except Exception:
+            return None
+        if not res.ok:
+            return None
+        name = str(res.stdout or "").strip()
+        if not name or name.startswith("-") or not BRANCH_PATTERN.match(name):
+            return None
+        return name
+
+    def _restore_branch(self, work_dir: Path, original_branch: Optional[str],
+                        base_branch: str, timeout: float) -> None:
+        """bot 브랜치에 남아 있으면 원래 브랜치로 복귀한다 (best-effort · 파괴적 명령 금지).
+
+        미커밋 변경이 있거나 checkout 이 실패하면 reset --hard / clean -fd 없이
+        경고 로그만 남긴다. 어떤 예외도 원래 응답을 덮어쓰지 않는다.
+        """
+        prefix = str(self.settings.get("branch_prefix") or "")
+        try:
+            current = self._current_branch(work_dir, timeout)
+            if not current or not prefix or not current.startswith(prefix):
+                return
+            target = self._safe_branch_name(original_branch, prefix) or self._safe_branch_name(
+                base_branch, prefix)
+            if not target:
+                self.log("[WARN] mini_coder: 복귀 대상 브랜치가 유효하지 않아 건너뜀")
+                return
+            dirty = self._git_status_lines(work_dir, timeout)
+            if dirty:
+                self.log(
+                    f"[WARN] mini_coder: 작업 트리에 미커밋 변경이 있어 브랜치 복귀를 건너뜀 "
+                    f"(현재 {_short(current, 80)} · 변경 {len(dirty)}개)")
+                return
+            res = self.runner.run(
+                ["git", "-C", str(work_dir), "checkout", "--quiet", target],
+                cwd=str(work_dir), timeout=timeout)
+            if not res.ok:
+                tail = _tail(self.redact(f"{res.stdout or ''}\n{res.stderr or ''}"), 160)
+                self.log(f"[WARN] mini_coder: 브랜치 복귀 실패 exit {res.returncode}"
+                         + (f" · {tail}" if tail else ""))
+                return
+            self.log(f"[mini_coder] branch restored: {_short(current, 80)} -> {_short(target, 80)}")
+        except Exception as exc:  # 복귀 실패가 원래 결과를 덮지 않는다
+            self.log(f"[WARN] mini_coder: 브랜치 복귀 중 오류 {type(exc).__name__}")
+
+    @staticmethod
+    def _safe_branch_name(name: Optional[str], branch_prefix: str) -> str:
+        text = str(name or "").strip()
+        if (not text or text.startswith(("-", "/")) or ".." in text
+                or not BRANCH_PATTERN.match(text)):
+            return ""
+        if branch_prefix and text.startswith(branch_prefix):
+            return ""  # 복귀 대상으로 bot 브랜치를 다시 고르지 않는다
+        return text
+
     def _cleanup_branch(self, work_dir: Path, branch: str, base_branch: str,
                         timeout: float) -> None:
         """커밋·푸시 실패 시 임시 브랜치 정리 — 기준 브랜치로 돌아가고 만든 브랜치를 지운다."""
@@ -1762,6 +1824,24 @@ class MiniCoder:
         return {"ok": True, "returncode": 0, "label": label, "output": "", "runs": len(commands)}
 
     def run_task(self, alias: str, instruction: str) -> str:
+        """작업 전 현재 브랜치를 기록하고, 끝나면 bot 브랜치에서 원래 브랜치로 복귀한다."""
+        settings = self.settings
+        alias_key = str(alias or "").strip()
+        repo_entry = settings["allowed_repos"].get(alias_key)
+        # 가드에서 일찍 거절되는 경우(비활성·LLM 없음·미등록·일일 한도)는 git 을 건드리지 않는다.
+        if not (settings["enabled"] and self._llm_available() and repo_entry is not None):
+            return self._run_task_inner(alias, instruction)
+        if self._daily_count(self._today()) >= settings["max_tasks_per_day"]:
+            return self._run_task_inner(alias, instruction)
+        work_dir = self._work_dir(alias_key, repo_entry)
+        timeout = float(settings["timeout_seconds"])
+        original_branch = self._current_branch(work_dir, timeout)
+        try:
+            return self._run_task_inner(alias, instruction)
+        finally:
+            self._restore_branch(work_dir, original_branch, repo_entry["base_branch"], timeout)
+
+    def _run_task_inner(self, alias: str, instruction: str) -> str:
         settings = self.settings
         alias = str(alias or "").strip()
         instruction = _short(instruction, MAX_INSTRUCTION_CHARS)
