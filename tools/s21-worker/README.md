@@ -186,6 +186,8 @@ python3 worker.py                   # 상시 실행
 | `/task <repo_alias> <지시문>` · `/task status` | (미니 코더 — 기본 비활성) 허용 저장소의 작은 수정 1건 → 테스트 통과 시 새 브랜치 + Draft PR 만 (§11) |
 | `/update` · `/update check` · `/update apply` | (자기 업데이트 — 기본 비활성) `git fetch` → 새 커밋 확인 · `apply` 는 `ff-only pull` → `unittest` → 통과 시 `os.execv` 로 스스로 재시작 (§13) |
 
+- 📎 **`.txt` 첨부 명령**: 허용된 `TELEGRAM_CHAT_ID` 에서 32KB 이하 UTF-8 `.txt` 를 첨부하면 파일 안의 허용 명령을 일반 텍스트 명령과 같은 파서(`ALLOWED_BOT_COMMANDS`)로 실행합니다(캡션 `/task` + 본문 인자 조합 가능, 그 외 파일·초과 용량·경로 이상은 거부).
+
 - ⚠️ `/setkey` 의 키는 텔레그램 대화방에 **평문으로 전송**되므로 원본 메시지 삭제 실패·기기/계정 노출에 주의하고, 노출이 의심되면 발급처에서 키를 바로 폐기·재발급하세요.
 
 - `telegram_commands.poll_timeout_seconds`(기본 25초)는 `getUpdates` long-polling `timeout` 으로 전달되며 **0~50초**로 클램프됩니다. HTTP 타임아웃은 `max(봇 타임아웃 25초, poll timeout + 5초)`입니다.

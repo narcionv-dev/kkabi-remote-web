@@ -11,6 +11,8 @@
 /task <repo_alias> <지시문> | status (미니 코더 — 기본 비활성), /menu (또는 /m — 인라인 버튼 메뉴),
 /flag [list | <key> on|off] (allowlist 안전 플래그 조회·변경 — modules/flag_store.py),
 /update [check|apply] (git ff-only 자체 업데이트 — 기본 비활성, modules/self_update.py)
+- `.txt` 문서 첨부 (허용된 TELEGRAM_CHAT_ID 전용, 32KB 이하): 파일 안의 명령을 읽어
+  일반 텍스트 명령과 같은 ALLOWED_BOT_COMMANDS 파서/디스패처로 넘긴다.
 - 다른 chat_id 에서 온 업데이트는 조용히 무시한다 (핸들러 호출 없음 — callback_query 포함).
 - 봇 토큰이 포함된 URL 은 로그에 남기지 않는다 (예외는 타입만).
 - getUpdates offset 을 상태에 저장해 같은 업데이트를 다시 처리하지 않는다.
@@ -24,9 +26,21 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from security import SecretRedactor, UrllibTransport
 
-VERSION = "2.1.1"
+VERSION = "2.1.2"
 TELEGRAM_MAX_CHARS = 4096
 MAX_POLL_TIMEOUT_SECONDS = 50
+# .txt 문서 첨부 명령 제한 — 다운로드 전 file_size 검사 + 다운로드 본문 바이트 상한
+MAX_TXT_FILE_BYTES = 32 * 1024
+MAX_TXT_COMMAND_CHARS = 4000
+MAX_DOCUMENT_FILE_ID_CHARS = 256
+MAX_DOCUMENT_FILE_PATH_CHARS = 512
+DOCUMENT_FILE_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,512}\Z")
+TXT_ONLY_REPLY = "⚠️ .txt 텍스트 파일만 읽을 수 있어요."
+TXT_TOO_LARGE_REPLY = "⚠️ 파일이 너무 커요. 32KB 이하의 .txt 파일만 읽을 수 있어요."
+TXT_UNREADABLE_REPLY = "⚠️ 파일을 읽을 수 없어요. UTF-8 텍스트(.txt)만 지원해요."
+TXT_FETCH_FAILED_REPLY = "⚠️ 파일을 내려받지 못했어요. 잠시 후 다시 시도해 주세요."
+TXT_COMMAND_REQUIRED_REPLY = "📄 .txt 파일은 허용된 명령(예: /task remote ...)으로 시작해야 해요. 실행하지 않았어요."
+TXT_COMMAND_TOO_LONG_REPLY = "⚠️ 명령 내용이 너무 길어요. 4000자 이하로 줄여 주세요."
 
 ALLOWED_BOT_COMMANDS = ("status", "digest", "ddalkak", "check", "pause", "resume",
                         "ask", "handoff", "toggle", "setkey", "place", "memo", "junior",
@@ -97,6 +111,41 @@ def truncate_text(text: str, limit: int = TELEGRAM_MAX_CHARS) -> str:
             break
         out += ch
     return out.rstrip() + suffix
+
+
+def is_txt_document(document: Any) -> bool:
+    """.txt 파일명(대소문자 무시) 또는 text/plain MIME 문서만 허용한다."""
+    if not isinstance(document, dict):
+        return False
+    file_name = document.get("file_name")
+    if isinstance(file_name, str) and file_name.strip().lower().endswith(".txt"):
+        return True
+    mime_type = document.get("mime_type")
+    return isinstance(mime_type, str) and mime_type.split(";", 1)[0].strip().lower() == "text/plain"
+
+
+def validate_file_path(value: Any) -> bool:
+    """getFile 응답의 file_path 가 안전한 상대 경로인지 검증한다."""
+    if not isinstance(value, str) or not value or len(value) > MAX_DOCUMENT_FILE_PATH_CHARS:
+        return False
+    if not DOCUMENT_FILE_PATH_RE.match(value):
+        return False
+    if value.startswith("/") or "\\" in value:
+        return False
+    if any(seg in ("", ".", "..") for seg in value.split("/")):
+        return False
+    return True
+
+
+def combine_txt_command(caption: Any, body: Any) -> str:
+    """캡션과 .txt 본문을 하나의 명령 문자열로 합친다. 명령으로 시작하지 않으면 ''."""
+    body_text = body.strip() if isinstance(body, str) else ""
+    caption_text = caption.strip() if isinstance(caption, str) else ""
+    if body_text.startswith("/"):
+        return body_text
+    if caption_text.startswith("/"):
+        return f"{caption_text} {body_text}"
+    return ""
 
 
 def parse_bot_command(text: Any) -> Tuple[str, str]:
@@ -252,7 +301,8 @@ class TelegramCommandBot:
             "/setkey <provider> <api_key> [model] | status | off · /place <검색어> · /memo <텍스트> · "
             "/junior · /junior_answer [YYYY-MM-DD] · /task <repo_alias> <지시문> | status · "
             "/flag [list | <key> on|off] · "
-            "/update [check|apply] · /menu (버튼 메뉴)"
+            "/update [check|apply] · /menu (버튼 메뉴)\n"
+            "📎 .txt 파일을 첨부하면 파일 안의 허용 명령을 실행해요 (32KB 이하)."
         )
 
     def dispatch(self, message: Dict[str, Any], dispatchers: Dict[str, Callable[..., str]]) -> Tuple[bool, str]:
@@ -283,6 +333,84 @@ class TelegramCommandBot:
             reply = f"명령 처리 실패: {type(exc).__name__}"
         return True, self.redactor.redact(str(reply or ""))[:TELEGRAM_MAX_CHARS]
 
+    def _fetch_txt_body(self, document: Dict[str, Any]) -> Tuple[Optional[str], str]:
+        """.txt 문서를 getFile → 다운로드 → UTF-8 디코딩한다. (본문, 오류 안내문) — 토큰 비노출."""
+        file_id = document.get("file_id")
+        if (not isinstance(file_id, str) or not file_id.strip()
+                or len(file_id) > MAX_DOCUMENT_FILE_ID_CHARS
+                or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in file_id)):
+            return None, TXT_FETCH_FAILED_REPLY
+        data = self._post("getFile", {"file_id": file_id})
+        result = data.get("result") if isinstance(data, dict) else None
+        if not isinstance(result, dict):
+            return None, TXT_FETCH_FAILED_REPLY
+        reported_size = result.get("file_size")
+        if isinstance(reported_size, int) and not isinstance(reported_size, bool) and reported_size > MAX_TXT_FILE_BYTES:
+            return None, TXT_TOO_LARGE_REPLY
+        file_path = result.get("file_path")
+        if not validate_file_path(file_path):
+            self.log("[WARN] telegram document file_path rejected")
+            return None, TXT_FETCH_FAILED_REPLY
+        url = f"{self.api_base}/file/bot{self._bot_token}/{file_path}"
+        try:
+            resp = self.transport.request("GET", url, {"Accept": "text/plain, */*"}, None,
+                                          min(self.timeout, 20.0))
+        except Exception as exc:
+            # 예외 문자열에 URL(토큰 포함)이 들어갈 수 있어 타입만 남긴다.
+            self.log(f"[WARN] telegram document download failed: {type(exc).__name__}")
+            return None, TXT_FETCH_FAILED_REPLY
+        status = int(getattr(resp, "status", 0) or 0)
+        if not (200 <= status < 300):
+            self.log(f"[WARN] telegram document download HTTP {status}")
+            return None, TXT_FETCH_FAILED_REPLY
+        headers = getattr(resp, "headers", None)
+        content_length = headers.get("content-length") if isinstance(headers, dict) else None
+        if content_length is not None:
+            try:
+                if int(str(content_length).strip()) > MAX_TXT_FILE_BYTES:
+                    return None, TXT_TOO_LARGE_REPLY
+            except (TypeError, ValueError):
+                pass
+        body = getattr(resp, "body", b"") or b""
+        if not isinstance(body, (bytes, bytearray)):
+            return None, TXT_UNREADABLE_REPLY
+        if len(body) > MAX_TXT_FILE_BYTES:
+            return None, TXT_TOO_LARGE_REPLY
+        if b"\x00" in body:
+            return None, TXT_UNREADABLE_REPLY
+        try:
+            text = bytes(body).decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return None, TXT_UNREADABLE_REPLY
+        if "\x00" in text:
+            return None, TXT_UNREADABLE_REPLY
+        return text, ""
+
+    def _handle_document(self, message: Dict[str, Any],
+                         dispatchers: Dict[str, Callable[..., str]]) -> Tuple[bool, str]:
+        """권한이 확인된 .txt 문서를 일반 명령과 같은 파서/디스패처로 처리한다."""
+        document = message.get("document")
+        if not is_txt_document(document):
+            return True, self.redactor.redact(TXT_ONLY_REPLY)
+        file_size = document.get("file_size")
+        if (isinstance(file_size, int) and not isinstance(file_size, bool)
+                and file_size > MAX_TXT_FILE_BYTES):
+            return True, self.redactor.redact(TXT_TOO_LARGE_REPLY)
+        body, error_reply = self._fetch_txt_body(document)
+        if body is None:
+            return True, self.redactor.redact(error_reply)
+        command_text = combine_txt_command(message.get("caption"), body)
+        if not command_text:
+            return True, self.redactor.redact(TXT_COMMAND_REQUIRED_REPLY)
+        if len(command_text) > MAX_TXT_COMMAND_CHARS:
+            return True, self.redactor.redact(TXT_COMMAND_TOO_LONG_REPLY)
+        if parse_bot_command(command_text)[0] in MENU_COMMANDS:
+            self.send_menu()
+            return True, ""
+        dispatch_message = dict(message)
+        dispatch_message["text"] = command_text
+        return self.dispatch(dispatch_message, dispatchers)
+
     def poll_once(self, state: Dict[str, Any], dispatchers: Dict[str, Callable[..., str]], *,
                   timeout: float = 0, limit: int = 20) -> int:
         """getUpdates 를 한 번 호출해 처리한 메시지 수를 돌려준다. state 를 제자리 갱신."""
@@ -312,6 +440,13 @@ class TelegramCommandBot:
                 state["telegram_update_offset"] = update_id + 1
             message = self._authorized(update)
             if message is not None:
+                if not isinstance(message.get("text"), str) and "document" in message:
+                    did_handle, reply = self._handle_document(message, dispatchers)
+                    if did_handle:
+                        if reply:
+                            self.send_message(reply)
+                        handled += 1
+                    continue
                 if parse_bot_command(message.get("text"))[0] in MENU_COMMANDS:
                     self.send_menu()
                     handled += 1
