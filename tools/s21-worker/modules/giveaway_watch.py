@@ -685,6 +685,8 @@ def format_new_items_alert(shown: List[Dict[str, Any]], *, total_new: int,
     if parts:
         header += f" ({' · '.join(parts)})"
     lines = [header]
+    _wk = ("당첨자 발표", "당첨 발표", "선정 결과", "당첨 확인")
+    shown = sorted(shown, key=lambda it: 0 if any(k in f"{it.get('title') or ''} {it.get('summary') or ''} {it.get('url') or ''}" for k in _wk) else 1)
     for index, item in enumerate(shown, 1):
         label = item.get("source_label") or labels.get(item.get("source_key")) or item.get("source_key") or "출처"
         title = _truncate(str(item.get("title") or "(제목 없음)"), 90)
