@@ -67,5 +67,36 @@ class BuildPipelineSkeletonTests(unittest.TestCase):
         self.assertEqual(secret_calls, [])
 
 
+class FakeTrigTransport:
+    def __init__(self):
+        self.calls = []
+    def request(self, method, url, headers, payload, timeout):
+        self.calls.append((method, url))
+        code = 204 if method == "POST" else 200
+        class Resp:
+            status = code
+            def json(self):
+                return {"workflow_runs": [{"id": 123, "html_url": "https://github.com/o/r/actions/runs/123"}]}
+        return Resp()
+
+class BuildPipelineTriggerTests(unittest.TestCase):
+    def test_trigger_and_guards(self):
+        from modules.build_pipeline import BuildPipelineError, BuildRequest
+        fake = FakeTrigTransport()
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        p = BuildPipeline({"GITHUB_TOKEN": token}, {"enabled": True}, transport=fake)
+        res = p.trigger(BuildRequest(repo="narcionv-dev/kkabi-remote-web", branch="bot/x"))
+        self.assertEqual((res.status, res.workflow_run_id, len(fake.calls)), ("QUEUED", 123, 2))
+        self.assertIn("/dispatches", fake.calls[0][1])
+        cases = [
+            ({"GITHUB_TOKEN": token}, {}, BuildRequest(repo="a/b", branch="x")),
+            ({}, {"enabled": True}, BuildRequest(repo="a/b", branch="x")),
+            ({"GITHUB_TOKEN": token}, {"enabled": True}, BuildRequest(repo="bad", branch="x")),
+            ({"GITHUB_TOKEN": token}, {"enabled": True}, BuildRequest(repo="a/b", branch="-x"))
+        ]
+        for env, cfg, req in cases:
+            with self.assertRaises(BuildPipelineError):
+                BuildPipeline(env, cfg, transport=FakeTrigTransport()).trigger(req)
+
 if __name__ == "__main__":
     unittest.main()
