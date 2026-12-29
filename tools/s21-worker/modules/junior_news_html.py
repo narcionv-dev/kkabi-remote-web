@@ -33,6 +33,9 @@ ARCHIVE_HREF_RE = re.compile(r"^issues/(\d{4}-\d{2}-\d{2})\.html$")
 SCHOOL_TERM_PATTERN = re.compile(r"[가-힣]{2,}(?:초등학교|중학교|고등학교|유치원|어린이집)")
 FORBIDDEN_TOKENS = ("answer_key", "answer_index", "answer_text", "correct_answer",
                     "correct_index", "explanation")
+# 'explanation' 은 평범한 영어 산문(예: "a clear explanation")에도 쓰이므로,
+# JS/JSON 키·속성("explanation": ..., explanation: ..., explanation=...)으로 쓰일 때만 막는다.
+_EXPLANATION_KEY_RE = re.compile(r"""["']?explanation["']?\s*[:=]""")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _NON_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -712,7 +715,10 @@ def check_public_html(html_text: Any, *, answer_key: Optional[Dict[str, Any]] = 
         return ["html must be a string"]
     lowered = html_text.lower()
     for idx, token in enumerate(FORBIDDEN_TOKENS, 1):
-        if token in lowered:
+        if token == "explanation":
+            if _EXPLANATION_KEY_RE.search(lowered):
+                problems.append(f"forbidden token: {token} [#{idx}:{token[:3]}]")
+        elif token in lowered:
             problems.append(f"forbidden token: {token} [#{idx}:{token[:3]}]")
 
     visible = _visible_text(html_text)

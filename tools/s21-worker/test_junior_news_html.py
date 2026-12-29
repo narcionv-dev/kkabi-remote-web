@@ -284,7 +284,7 @@ class RenderIssueHtmlTests(unittest.TestCase):
     def test_check_public_html_detects_leaks(self):
         self.assertEqual(check_public_html("<html><body><p>깨끗한 기사</p></body></html>"), [])
         self.assertTrue(check_public_html("<p>answer_key: q1</p>"))
-        self.assertTrue(check_public_html("<p>explanation leak</p>"))
+        self.assertTrue(check_public_html("<p>\"explanation\": \"leak\"</p>"))
         self.assertTrue(check_public_html("<p>서울초등학교 친구들</p>"))
         self.assertTrue(check_public_html("<p>하 늘 친구</p>", blocked_terms=["하늘"]))
         self.assertTrue(check_public_html("<p>연락은 a@b.com</p>"))
@@ -296,6 +296,34 @@ class RenderIssueHtmlTests(unittest.TestCase):
         self.assertEqual(check_public_html(html, answer_key=key), [])
         exp = next(v["explanation"] for v in key["answers"].values() if len(v.get("explanation", "")) >= 8)
         self.assertTrue(check_public_html(html + f"<p>{exp}</p>", answer_key=key))
+
+    def test_explanation_in_harmless_english_prose_is_allowed(self):
+        # 영어 코너의 평범한 산문에 쓰인 'explanation' 은 금칙어로 오탐하지 않는다.
+        self.assertEqual(check_public_html("<p>a clear explanation</p>"), [])
+        self.assertEqual(check_public_html("<p>Here is an explanation of the word.</p>"), [])
+        self.assertEqual(check_public_html("<p>Good explanations help us learn.</p>"), [])
+
+    def test_explanation_as_key_or_attribute_is_still_blocked(self):
+        # JS/JSON 키·속성으로 쓰인 'explanation' 은 계속 차단하고 [#6:exp] 를 붙인다.
+        samples = (
+            '<p>"explanation": "정답은 3번"</p>',
+            "<p>'explanation': '정답은 3번'</p>",
+            '<p>explanation: "정답은 3번"</p>',
+            '<p>explanation="정답은 3번"</p>',
+            '<p>"explanation" : "정답은 3번"</p>',
+            '<p>explanation = "정답은 3번"</p>',
+        )
+        for sample in samples:
+            problems = check_public_html(sample)
+            self.assertTrue(problems, sample)
+            self.assertIn("forbidden token: explanation [#6:exp]", problems, sample)
+
+    def test_other_forbidden_tokens_are_still_blocked_as_substrings(self):
+        for token in ("answer_key", "answer_index", "answer_text", "correct_answer",
+                      "correct_index"):
+            problems = check_public_html(f"<p>prefix {token} suffix</p>")
+            self.assertTrue(problems, token)
+            self.assertTrue(any(token in p for p in problems), problems)
 
     def test_school_name_pattern_allows_generic_terms_but_blocks_named_schools(self):
         # '초등학교' 같은 일반어 단독은 막지 않는다(수집률 보호)
