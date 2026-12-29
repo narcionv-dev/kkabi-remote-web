@@ -144,6 +144,21 @@ def can_retry(retries: Any, *, max_retries: int = 2, force: bool = False) -> boo
     return retries < limit
 
 
+def extract_build_error(log_text: Any, *, max_chars: int = 800, redactor: Any = None) -> str:
+    text = redactor.redact(str(log_text or "")) if redactor is not None else str(log_text or "")
+    picked = []
+    for line in text.splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        if "FAILED" in clean or clean.startswith(("FAILURE:", "e: ", "error:", "Caused by:")) or "Unresolved reference" in clean or "Exception" in clean:
+            if clean not in picked:
+                picked.append(clean[:200])
+                if len(picked) >= 12:
+                    break
+    return "\n".join(picked)[:max(0, int(max_chars))]
+
+
 class BuildPipeline:
     """APK 빌드 파이프라인 껍데기 — 모든 외부 동작은 후속 PR 에서 구현한다."""
 
@@ -280,6 +295,29 @@ class BuildPipeline:
                 return BuildResult(status="FAILED", workflow_run_id=result.workflow_run_id, run_url=result.run_url, error="APK 검증 실패: SHA-256")
         return result
 
-    def format_result(self, result: BuildResult) -> str:
-        """TODO(PR-4): 텔레그램 결과 요약 문구(SecretRedactor 마스킹)."""
-        raise BuildPipelineError("build_pipeline 스켈레톤: format_result 미구현 (PR-4)")
+    def format_result(self, result: BuildResult, *, repo: str = "", branch: str = "", pr_number: Optional[int] = None) -> str:
+        if result.status == "SUCCESS":
+            lines = [
+                "✅ APK BUILD SUCCESS",
+                "",
+                f"Repo: {repo}",
+                f"Branch: {branch}",
+                (f"PR: #{pr_number}" if pr_number else "PR: -"),
+                "",
+                f"APK: {result.apk_name}",
+                f"Size: {result.apk_size} bytes",
+            ]
+            if result.sha256:
+                lines.append(f"SHA256: {result.sha256}")
+            if result.artifact_url:
+                lines.append(f"Artifact: {result.artifact_url}")
+        else:
+            lines = [
+                "❌ TASK FAILED",
+                "",
+                f"Repo: {repo}",
+                f"Status: {result.status}",
+            ]
+            if result.error:
+                lines.append(f"Error: {result.error[:300]}")
+        return self.redactor.redact("\n".join(lines))[:3000]

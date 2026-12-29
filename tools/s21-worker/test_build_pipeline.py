@@ -6,9 +6,11 @@ import unittest
 
 from modules.build_pipeline import (
     BUILD_STATUSES, BuildPipeline, DEFAULT_POLL_SCHEDULE, DEFAULT_TIMEOUT_SECONDS,
-    build_dedupe_key, build_settings, can_retry, is_terminal, next_poll_delay,
-    remaining_seconds, should_skip_build,
+    build_dedupe_key, build_settings, can_retry, extract_build_error, is_terminal,
+    next_poll_delay, remaining_seconds, should_skip_build,
 )
+
+from modules.formatting import make_redactor
 
 GITHUB_SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
@@ -349,6 +351,64 @@ class BuildPipelineBudgetTests(unittest.TestCase):
         self.assertTrue(can_retry(0, max_retries=9))
         self.assertTrue(can_retry(1, max_retries=9))
         self.assertFalse(can_retry(2, max_retries=9))
+
+
+
+class BuildPipelineErrorExtractTests(unittest.TestCase):
+    def test_extract_build_error_picks_failure_lines(self):
+        log = ("BUILD FAILED\n"
+               "> Task :app:compileDebugKotlin FAILED\n"
+               "e: Unresolved reference: Foo\n"
+               "some noise line\n")
+        out = extract_build_error(log, redactor=None)
+        self.assertIn("FAILED", out)
+        self.assertIn("Unresolved reference", out)
+        self.assertNotIn("some noise line", out)
+
+    def test_extract_build_error_empty_log_returns_empty(self):
+        self.assertEqual(extract_build_error("all good\n"), "")
+
+    def test_extract_build_error_respects_max_chars(self):
+        log = "BUILD FAILED\n> Task :app:compileDebugKotlin FAILED\ne: Unresolved reference: Foo\n"
+        self.assertLessEqual(len(extract_build_error(log, max_chars=20)), 20)
+
+    def test_extract_build_error_redacts_token(self):
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        log = "Exception " + token
+        out = extract_build_error(log, redactor=make_redactor({"GITHUB_TOKEN": token}))
+        self.assertNotIn("ghp_", out)
+        self.assertNotIn(token, out)
+
+
+class BuildPipelineFormatTests(unittest.TestCase):
+    def _pipeline(self):
+        return BuildPipeline(env={"GITHUB_TOKEN": GITHUB_SECRET}, config={"enabled": True})
+
+    def test_format_result_success(self):
+        from modules.build_pipeline import BuildResult
+        result = BuildResult(
+            status="SUCCESS",
+            apk_name="app-debug.apk",
+            apk_size=1234,
+            sha256="a" * 64,
+            artifact_url="https://github.com/o/r/actions/runs/1/artifacts/9",
+        )
+        text = self._pipeline().format_result(
+            result, repo="narcionv-dev/kkabi-remote-web", branch="bot/x", pr_number=12)
+        self.assertIn("✅ APK BUILD SUCCESS", text)
+        self.assertIn("PR: #12", text)
+        self.assertIn("app-debug.apk", text)
+        self.assertIn("SHA256", text)
+        self.assertNotIn(GITHUB_SECRET, text)
+
+    def test_format_result_failed_redacts_token(self):
+        from modules.build_pipeline import BuildResult
+        result = BuildResult(status="FAILED", error="토큰 " + GITHUB_SECRET)
+        text = self._pipeline().format_result(
+            result, repo="narcionv-dev/kkabi-remote-web", branch="bot/x", pr_number=12)
+        self.assertIn("❌ TASK FAILED", text)
+        self.assertNotIn("ghp_", text)
+        self.assertNotIn(GITHUB_SECRET, text)
 
 
 if __name__ == "__main__":
