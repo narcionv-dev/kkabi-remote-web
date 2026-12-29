@@ -51,6 +51,7 @@ import setkey
 import telegram_bot
 from modules.base import Alert, ModuleError
 from modules import flag_store
+from modules.build_pipeline import BuildPipeline, BuildRequest
 from modules.ddalkak_watcher import DdalkakWatcherModule
 from modules.giveaway_watch import GiveawayWatchModule
 from modules.formatting import (
@@ -71,6 +72,8 @@ from modules.junior_news import (AnswerKeyError, JuniorNewsError, JuniorNewsModu
                                  format_answer_key_telegram, format_live_issue,
                                  get_stored_answer_key)
 from modules.web_qa import WebQaModule
+from modules.task_state import (STATE_RELATIVE_PATH as TASK_STATE_RELATIVE_PATH,
+                                TaskStateStore, resume_action)
 from modules.worker_health import WorkerHealthModule
 from instance_lock import InstanceLock, busy_message, lock_path_for
 
@@ -148,6 +151,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "max_changed_lines": 600,
         "allowed_url_hosts": ["github.com", "raw.githubusercontent.com", "api.github.com",
                               "narcion-spec.github.io", "narcionv-dev.github.io"],
+    },
+    # APK 자동화 배관 — 기본 비활성(opt-in). 꺼져 있으면 시작·틱·네트워크 변화 0.
+    "build_pipeline": {
+        "enabled": False,
+        "workflow_file": "android-build.yml",
+        "mode": "normal",
     },
     "alerts": {
         "format_mode": "default",
@@ -302,6 +311,14 @@ class Worker:
         )
         # 텔레그램 /update 자체 업데이트 — 기본 비활성(config.json self_update.enabled=false).
         self.self_update = SelfUpdate(self.config, self.env, self.base_dir, log=self.log)
+        # APK 자동화 배관(opt-in) — build_pipeline.enabled=true 일 때만 tick 에서 재개 조회.
+        self.build_pipeline = BuildPipeline(
+            self.env, self.config, transport=self.transport,
+            now_fn=self.now_fn, log=self.log,
+        )
+        self.task_state = TaskStateStore(
+            self.base_dir / TASK_STATE_RELATIVE_PATH, redactor=self.redactor, now_fn=self.now_fn,
+        )
 
     # ------------------------------------------------------------------ 상태
 
@@ -564,6 +581,34 @@ class Worker:
         if callable(sync):
             sync(env=self.env, log=self.log, llm_client=self.llm_client)
         return self.mini_coder.handle_command(arg)
+
+    # ---------------------------------------------------------------- APK 자동화 배관 (opt-in)
+
+    def build_request(self, repo: str, branch: str, *, pr_number: Optional[int] = None,
+                      commit_sha: str = "", mode: str = "") -> BuildRequest:
+        """BuildPipeline 에 넘길 요청 객체(네트워크 호출 없음)."""
+        return BuildRequest(repo=repo, branch=branch, pr_number=pr_number,
+                            commit_sha=commit_sha,
+                            mode=mode or str(self.build_pipeline.settings.get("mode") or "normal"))
+
+    def resume_pending_tasks(self) -> List[Dict[str, Any]]:
+        """중단된 task_state 작업의 재개 동작 조회(§39 — build_pipeline 옵트인 시에만)."""
+        if not self.build_pipeline.enabled:
+            return []
+        candidates: List[Dict[str, Any]] = []
+        for task in self.task_state.pending():
+            action = resume_action(task)
+            if action == "none":
+                continue
+            candidates.append({
+                "id": task.get("id"),
+                "status": task.get("status"),
+                "repo": task.get("repo"),
+                "action": action,
+            })
+        if candidates:
+            self.log(f"[INFO] task_state resume candidates: {len(candidates)}")
+        return candidates
 
     def now(self) -> float:
         return float(self.now_fn())
@@ -1567,6 +1612,12 @@ class Worker:
         summary["paused"] = paused
 
         if not paused:
+            if self.build_pipeline.enabled:
+                try:
+                    summary["task_resume"] = self.resume_pending_tasks()
+                except Exception as exc:
+                    self.log(f"[ERROR] task_state: {type(exc).__name__}: {exc}")
+                    self._record_error("task_state")
             for name in self.due_modules(now_ts):
                 result = self.run_module(name)
                 summary["modules"][name] = result
@@ -1754,6 +1805,8 @@ class Worker:
         lines.append(f"AI 브리지(LLM): {'활성' if self.llm_enabled() else '비활성'}")
         lines.append(f"AI 핸드오프([S21일꾼]): {'활성' if self.handoff_enabled() else '비활성'}")
         lines.append(f"미니 코더: {'활성' if mini_on else '비활성'}")
+        if self.build_pipeline.enabled:
+            lines.append("APK 빌드 파이프라인: 활성")
         return "\n".join(lines)
 
 
