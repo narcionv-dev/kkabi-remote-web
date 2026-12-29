@@ -134,9 +134,57 @@ class BuildPipeline:
     def enabled(self) -> bool:
         return self.settings["enabled"] is True
 
+    def _request(self, method: str, path: str, payload: Any = None) -> Any:
+        if not self.enabled:
+            raise BuildPipelineError("build_pipeline 비활성")
+        if not self.env.get("GITHUB_TOKEN"):
+            raise BuildPipelineError("GITHUB_TOKEN 미설정")
+        if self.transport is None:
+            raise BuildPipelineError("transport 미설정")
+        url = self.api_base + path
+        headers = {
+            "Authorization": f"Bearer {self.env.get('GITHUB_TOKEN')}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": f"s21-worker-build-pipeline/{VERSION}",
+        }
+        try:
+            resp = self.transport.request(method, url, headers, payload, 20)
+        except Exception as exc:
+            raise BuildPipelineError(f"GitHub API 네트워크 오류: {type(exc).__name__}")
+        status = int(resp.status)
+        if not (200 <= status <= 299):
+            raise BuildPipelineError(f"GitHub API HTTP {status}")
+        if status == 204:
+            return {}
+        try:
+            return resp.json()
+        except (ValueError, AttributeError):
+            raise BuildPipelineError("GitHub API 응답이 JSON 이 아님")
+
     def trigger(self, request: BuildRequest) -> BuildResult:
-        """TODO(PR-2): workflow_dispatch 실행 후 run id·run URL 확인."""
-        raise BuildPipelineError("build_pipeline 스켈레톤: trigger 미구현 (PR-2)")
+        if not self.enabled:
+            raise BuildPipelineError("build_pipeline 비활성")
+        repo = str(request.repo or "").strip()
+        if repo.count("/") != 1 or ".." in repo or " " in repo:
+            raise BuildPipelineError("저장소 형식 오류")
+        parts = repo.split("/")
+        if not parts[0] or not parts[1]:
+            raise BuildPipelineError("저장소 형식 오류")
+        branch = str(request.branch or "").strip()
+        if not branch or ".." in branch or " " in branch or branch.startswith("-") or branch.startswith("/"):
+            raise BuildPipelineError("브랜치 형식 오류")
+        wf = self.settings["workflow_file"]
+        mode = request.mode if request.mode in BUILD_MODES else self.settings["mode"]
+        self._request("POST", f"/repos/{repo}/actions/workflows/{wf}/dispatches", {"ref": branch, "inputs": {"mode": mode}})
+        data = self._request("GET", f"/repos/{repo}/actions/workflows/{wf}/runs?event=workflow_dispatch&branch={branch}&per_page=1")
+        runs = data.get("workflow_runs") if isinstance(data, dict) else None
+        if not runs or not isinstance(runs, list):
+            return BuildResult(status="QUEUED", workflow_run_id=None, run_url="")
+        run = runs[0]
+        run_id = int(run["id"]) if run.get("id") is not None else None
+        run_url = str(run.get("html_url") or "")
+        return BuildResult(status="QUEUED", workflow_run_id=run_id, run_url=run_url)
 
     def poll_once(self, request: BuildRequest, run_id: int) -> BuildResult:
         """TODO(PR-2): workflow run 상태 1회 조회 → BUILDING/TESTING/SUCCESS/FAILED 매핑."""
