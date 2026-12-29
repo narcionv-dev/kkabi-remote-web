@@ -218,9 +218,29 @@ class BuildPipeline:
             status = "BUILDING"
         return BuildResult(status=status, workflow_run_id=run_id, run_url=str(data.get("html_url") or ""), error="" if status == "SUCCESS" else conclusion)
 
-    def wait(self, request: BuildRequest, *, on_update: Any = None) -> BuildResult:
-        """TODO(PR-2): trigger → poll_once 를 next_poll_delay 로 반복, timeout_seconds 초과 시 TIMEOUT."""
-        raise BuildPipelineError("build_pipeline 스켈레톤: wait 미구현 (PR-2)")
+    def wait(self, request: BuildRequest, *, on_update: Any = None, max_polls: int = 60) -> BuildResult:
+        """trigger → poll_once 를 next_poll_delay 로 반복, timeout_seconds 초과 시 TIMEOUT."""
+        started_at = float(self.now_fn())
+        kicked = self.trigger(request)
+        if kicked.status != "QUEUED" or kicked.workflow_run_id is None:
+            return kicked
+        run_id = kicked.workflow_run_id
+        result = kicked
+        attempt = 0
+        while attempt < max_polls:
+            result = self.poll_once(request, run_id)
+            if is_terminal(result.status):
+                return result
+            if callable(on_update):
+                try:
+                    on_update(result)
+                except Exception:
+                    pass
+            if remaining_seconds(started_at, float(self.now_fn()), float(self.settings["timeout_seconds"])) <= 0:
+                return BuildResult(status="TIMEOUT", workflow_run_id=run_id, run_url=result.run_url, error="build timeout")
+            self.sleep_fn(next_poll_delay(attempt, self.settings["poll_schedule_seconds"]))
+            attempt += 1
+        return BuildResult(status="TIMEOUT", workflow_run_id=run_id, run_url=result.run_url, error="poll limit reached")
 
     def validate_artifact(self, result: BuildResult) -> BuildResult:
         """TODO(PR-3): APK 존재 · 크기>0 · .apk 확장자 · 예상 경로 · SHA-256 검증."""

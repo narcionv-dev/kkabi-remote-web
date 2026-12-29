@@ -235,5 +235,51 @@ class BuildPipelinePollTests(unittest.TestCase):
         self.assertIn("JSON", str(ctx.exception))
         self.assertNotIn(GITHUB_SECRET, str(ctx.exception))
 
+class BuildPipelineWaitTests(unittest.TestCase):
+    def _pipeline(self):
+        sleeps = []
+        clock = {"t": 1000.0}
+        pipeline = BuildPipeline(
+            env={"GITHUB_TOKEN": GITHUB_SECRET}, config={"enabled": True},
+            now_fn=lambda: clock["t"],
+            sleep_fn=lambda s: (sleeps.append(s), clock.__setitem__("t", clock["t"] + s)),
+        )
+        return pipeline, sleeps
+
+    def test_wait_polls_until_success_with_backoff(self):
+        from modules.build_pipeline import BuildRequest, BuildResult
+        pipeline, sleeps = self._pipeline()
+        pipeline.trigger = lambda req: BuildResult(status="QUEUED", workflow_run_id=7)
+        statuses = ["BUILDING", "BUILDING", "SUCCESS"]
+        pipeline.poll_once = lambda req, run_id: BuildResult(
+            status=statuses.pop(0), workflow_run_id=run_id)
+        result = pipeline.wait(BuildRequest(repo="a/b", branch="x"))
+        self.assertEqual(result.status, "SUCCESS")
+        self.assertEqual(result.workflow_run_id, 7)
+        self.assertEqual(sleeps, [10.0, 20.0])
+
+    def test_wait_times_out_when_still_building(self):
+        from modules.build_pipeline import BuildRequest, BuildResult
+        pipeline, sleeps = self._pipeline()
+        pipeline.settings["timeout_seconds"] = 15
+        pipeline.trigger = lambda req: BuildResult(status="QUEUED", workflow_run_id=7)
+        pipeline.poll_once = lambda req, run_id: BuildResult(status="BUILDING", workflow_run_id=run_id)
+        result = pipeline.wait(BuildRequest(repo="a/b", branch="x"))
+        self.assertEqual(result.status, "TIMEOUT")
+        self.assertEqual(result.error, "build timeout")
+        self.assertEqual(sleeps, [10.0, 20.0])
+
+    def test_wait_returns_early_when_not_queued_or_no_run(self):
+        from modules.build_pipeline import BuildRequest, BuildResult
+        pipeline, sleeps = self._pipeline()
+        pipeline.trigger = lambda req: BuildResult(status="FAILED", workflow_run_id=None)
+        polled = []
+        pipeline.poll_once = lambda req, run_id: polled.append(run_id)
+        result = pipeline.wait(BuildRequest(repo="a/b", branch="x"))
+        self.assertEqual(result.status, "FAILED")
+        self.assertEqual(sleeps, [])
+        self.assertEqual(polled, [])
+
+
 if __name__ == "__main__":
     unittest.main()
