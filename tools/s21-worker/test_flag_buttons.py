@@ -144,6 +144,37 @@ class FlagKeyboardTests(unittest.TestCase):
         self.assertEqual(len(FLAG_KEYS), 4)
         self.assertEqual(set(telegram_bot.FLAG_BUTTON_LABELS), set(FLAG_KEYS))
 
+    def test_limit_button_toggles_between_5_and_20(self):
+        low_keyboard = build_flag_keyboard({flag_store.LIMIT_FLAG_KEY: 5})
+        self.assertEqual(len(low_keyboard["inline_keyboard"]), 5)
+        row = low_keyboard["inline_keyboard"][-1]
+        self.assertEqual(len(row), 1)
+        self.assertEqual(row[0]["callback_data"], "flag:lim:20")
+        self.assertIn("5회 → 20회", row[0]["text"])
+        high_keyboard = build_flag_keyboard({flag_store.LIMIT_FLAG_KEY: 20})
+        row = high_keyboard["inline_keyboard"][-1]
+        self.assertEqual(row[0]["callback_data"], "flag:lim:5")
+        self.assertIn("20회 → 5회", row[0]["text"])
+        unset_keyboard = build_flag_keyboard({flag_store.LIMIT_FLAG_KEY: None})
+        row = unset_keyboard["inline_keyboard"][-1]
+        self.assertEqual(row[0]["callback_data"], "flag:lim:5")
+        self.assertIn("기본 20회 → 5회", row[0]["text"])
+        # 4종 boolean 키만 있는 값 dict 에서는 기존처럼 4줄만 (한도 버튼 없음)
+        self.assertEqual(len(build_flag_keyboard({})["inline_keyboard"]), 4)
+
+    def test_parse_flag_callback_limit_allowlist(self):
+        for word, expected in (("5", 5), ("20", 20)):
+            with self.subTest(word=word):
+                self.assertEqual(parse_flag_callback(f"flag:lim:{word}"),
+                                 (flag_store.LIMIT_FLAG_KEY, word))
+                self.assertEqual(flag_store.parse_limit_word(word), expected)
+        for bad in ("flag:lim:7", "flag:lim:10", "flag:lim:0", "flag:lim:100",
+                    "flag:lim:on", "flag:lim:off", "flag:lim:020", "flag:lim:+20",
+                    "flag:lim:20.0", "flag:lim:", "flag:lim:20:extra", "flag:5:on",
+                    "flag:LIM:20", "flag:lim:20" + " " * 60):
+            with self.subTest(bad=bad):
+                self.assertIsNone(parse_flag_callback(bad))
+
 
 class FlagButtonWorkerTests(unittest.TestCase):
     def setUp(self):
@@ -181,14 +212,15 @@ class FlagButtonWorkerTests(unittest.TestCase):
         return {b["callback_data"]: b["text"]
                 for row in body["reply_markup"]["inline_keyboard"] for b in row}
 
-    def test_flag_command_sends_four_buttons_matching_current_state(self):
+    def test_flag_command_sends_five_buttons_matching_current_state(self):
         w = self.make_worker([[tg_update(1, "/flag")]])
         self.assertEqual(w.poll_telegram(timeout=0), 1)
         sends = self.world.sends()
         self.assertEqual(len(sends), 1)
         self.assertIn("junior_news.dry_run = on", sends[0]["text"])
+        self.assertIn("mini_coder.max_tasks_per_day = 미설정", sends[0]["text"])
         rows = sends[0]["reply_markup"]["inline_keyboard"]
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows), 5)
         buttons = self.button_map(sends[0])
         # False → ⚪ OFF · 다음 클릭은 on
         self.assertTrue(buttons["flag:0:on"].startswith("⚪ ") and "OFF" in buttons["flag:0:on"])
@@ -198,6 +230,9 @@ class FlagButtonWorkerTests(unittest.TestCase):
         self.assertTrue(buttons["flag:2:on"].startswith("⚪ "))
         # True → 🟢 ON
         self.assertTrue(buttons["flag:3:off"].startswith("🟢 "))
+        # 한도 미설정(기본 20회) → 다음 클릭은 5회
+        self.assertIn("flag:lim:5", buttons)
+        self.assertIn("기본 20회 → 5회", buttons["flag:lim:5"])
         for data in buttons:
             self.assertLessEqual(len(data.encode("utf-8")), 64)
 
@@ -315,10 +350,83 @@ class FlagButtonWorkerTests(unittest.TestCase):
         self.assertIn("🚩 안전 플래그", flag_body["text"])
         self.assertIn("junior_news.dry_run = on", flag_body["text"])
         flag_buttons = self.button_map(flag_body)
-        self.assertEqual(len(flag_buttons), 4)
+        self.assertEqual(len(flag_buttons), 5)
         self.assertIn("flag:1:off", flag_buttons)
+        self.assertIn("flag:lim:5", flag_buttons)
         answers = [a["callback_query_id"] for a in self.world.bodies("answerCallbackQuery")]
         self.assertEqual(answers, ["m1"])
+
+    def test_limit_callback_5_to_20_and_back_applies_runtime(self):
+        def set_five(doc):
+            doc["mini_coder"]["max_tasks_per_day"] = 5
+
+        w = self.make_worker([[callback_update(1, "flag:lim:20", cb_id="lim-20")]],
+                             config_mutator=set_five)
+        self.assertEqual(w.mini_coder.settings["max_tasks_per_day"], 5)
+        self.assertEqual(w.poll_telegram(timeout=0), 1)
+        body = self.world.sends()[0]
+        self.assertIn("✅ mini_coder.max_tasks_per_day: 5회 → 20회", body["text"])
+        self.assertIn("즉시 반영", body["text"])
+        self.assertEqual(self.read_config()["mini_coder"]["max_tasks_per_day"], 20)
+        self.assertEqual(w.config["mini_coder"]["max_tasks_per_day"], 20)
+        self.assertEqual(w.mini_coder.settings["max_tasks_per_day"], 20)
+        self.assertEqual(self.config_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([p.name for p in self.base.iterdir() if ".tmp" in p.name], [])
+        audit = self.audit()
+        self.assertEqual(len(audit), 1)
+        self.assertEqual(audit[-1]["key"], "mini_coder.max_tasks_per_day")
+        self.assertEqual(audit[-1]["old"], 5)
+        self.assertEqual(audit[-1]["new"], 20)
+        buttons = self.button_map(body)
+        self.assertIn("flag:lim:5", buttons)
+        self.assertIn("20회 → 5회", buttons["flag:lim:5"])
+        # 두 번째 탭: 20 → 5
+        self.world.batches.append([callback_update(2, "flag:lim:5", cb_id="lim-5")])
+        self.assertEqual(w.poll_telegram(timeout=0), 1)
+        body2 = self.world.sends()[1]
+        self.assertIn("✅ mini_coder.max_tasks_per_day: 20회 → 5회", body2["text"])
+        self.assertEqual(self.read_config()["mini_coder"]["max_tasks_per_day"], 5)
+        self.assertEqual(w.config["mini_coder"]["max_tasks_per_day"], 5)
+        self.assertEqual(w.mini_coder.settings["max_tasks_per_day"], 5)
+        self.assertIn("flag:lim:20", self.button_map(body2))
+        self.assertEqual(len(self.audit()), 2)
+
+    def test_limit_forbidden_callback_rejected_without_change(self):
+        bad_data = ("flag:lim:7", "flag:lim:0", "flag:lim:on",
+                    "flag:lim:020", "flag:5:on")
+        w = self.make_worker([[callback_update(i + 1, data, cb_id=f"bad-lim-{i}")
+                               for i, data in enumerate(bad_data)]])
+        before = self.config_path.read_bytes()
+        self.assertEqual(w.poll_telegram(timeout=0), len(bad_data))
+        for body in self.world.sends():
+            self.assertIn("⛔ 허용되지 않은 플래그 동작", body["text"])
+            self.assertNotIn("reply_markup", body)
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertEqual(self.audit(), [])
+
+    def test_limit_callback_from_other_chat_ignored_silently(self):
+        def set_five(doc):
+            doc["mini_coder"]["max_tasks_per_day"] = 5
+
+        w = self.make_worker([[callback_update(1, "flag:lim:20", chat_id="999999", cb_id="x")]],
+                             config_mutator=set_five)
+        before = self.config_path.read_bytes()
+        self.assertEqual(w.poll_telegram(timeout=0), 0)
+        self.assertEqual(self.world.sends(), [])
+        self.assertEqual(self.world.bodies("answerCallbackQuery"), [])
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertEqual(self.audit(), [])
+        self.assertEqual(w.bot.unauthorized_ignored, 1)
+
+    def test_limit_text_command_5_20_toggle(self):
+        w = self.make_worker([[tg_update(1, "/flag mini_coder.max_tasks_per_day 20")]])
+        self.assertEqual(w.poll_telegram(timeout=0), 1)
+        body = self.world.sends()[0]
+        self.assertIn("✅ mini_coder.max_tasks_per_day: 미설정 → 20회", body["text"])
+        self.assertIn("즉시 반영", body["text"])
+        self.assertEqual(self.read_config()["mini_coder"]["max_tasks_per_day"], 20)
+        self.assertEqual(w.mini_coder.settings["max_tasks_per_day"], 20)
+        self.assertIn("flag:lim:5", self.button_map(body))
 
     def test_flag_provider_failure_falls_back_to_safe_keyboard(self):
         self.world = FlagWorld([[tg_update(1, "/flag")], []])

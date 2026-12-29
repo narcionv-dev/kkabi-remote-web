@@ -6,6 +6,8 @@
   - `junior_news.dry_run`             → `modules.junior_news.dry_run`
   - `giveaway_watch.enabled`          → `modules.giveaway_watch.enabled`
   - `mini_coder.self_improve.enabled` → `modules.mini_coder.self_improve.enabled`
+- 숫자 플래그 `mini_coder.max_tasks_per_day` (1탭 5↔20 토글)만 별도 allowlist 로 변경할 수 있다.
+  값은 아래 허용 상수 `LIMIT_VALUES = (5, 20)` 만 가능 — 그 밖의 숫자 입력은 전부 거부한다.
 - `auto_merge` · `allowed_repos` · `allow_hosts` · `telegram` · API 키·토큰·경로·명령어·비밀값·
   알 수 없는 키는 **무조건 거부**한다. 저장 경로는 코드에 고정된 allowlist 뿐이라 임의 JSON 경로
   쓰기 자체가 불가능하다.
@@ -37,6 +39,18 @@ FLAG_LEGACY_PATHS: Dict[str, Tuple[str, ...]] = {
     "mini_coder.self_improve.enabled": ("modules", "mini_coder", "self_improve", "enabled"),
 }
 FLAG_KEYS: Tuple[str, ...] = tuple(FLAG_ALLOWLIST.keys())
+# 숫자 플래그 — 1탭 한도 토글용. 키 1종·값은 LIMIT_VALUES 두 개만 허용(임의 숫자 입력 불가).
+LIMIT_FLAG_KEY = "mini_coder.max_tasks_per_day"
+LIMIT_ALLOWLIST: Dict[str, Tuple[str, ...]] = {
+    LIMIT_FLAG_KEY: ("mini_coder", "max_tasks_per_day"),
+}
+# 예전 배치 경로 — config 에 이미 존재할 때만 같이 읽고 같이 갱신한다(없는 경로는 새로 만들지 않음).
+LIMIT_LEGACY_PATHS: Dict[str, Tuple[str, ...]] = {
+    LIMIT_FLAG_KEY: ("modules", "mini_coder", "max_tasks_per_day"),
+}
+LIMIT_VALUES: Tuple[int, ...] = (5, 20)
+LIMIT_TEXT_VALUES: Tuple[str, ...] = tuple(str(v) for v in LIMIT_VALUES)
+DEFAULT_LIMIT_VALUE = 20
 MAX_AUDIT_ENTRIES = 200
 AUDIT_RELATIVE_PATH = Path("state") / "flag_audit.jsonl"
 TRUE_WORDS = ("on", "true")
@@ -73,6 +87,33 @@ def validate_flag_key(key: Any) -> str:
     return key
 
 
+def validate_limit_key(key: Any) -> str:
+    """숫자 플래그 allowlist 에 정확히 일치하는 키만 통과."""
+    if not isinstance(key, str) or key not in LIMIT_ALLOWLIST:
+        raise FlagError("허용되지 않은 플래그")
+    return key
+
+
+def parse_limit_word(value: Any) -> Optional[int]:
+    """'5' 또는 '20' 만 int 로 해석한다 — bool·앞자리 0·여분 문자·허용 외 숫자는 None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value in LIMIT_VALUES else None
+    if not isinstance(value, str):
+        return None
+    word = value.strip()
+    if word not in LIMIT_TEXT_VALUES:
+        return None
+    return int(word)
+
+
+def format_limit(value: Any) -> str:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return f"{value}회"
+    return "미설정"
+
+
 def get_path_value(config: Any, path_tuple: Tuple[str, ...]) -> Any:
     cur = config
     for part in path_tuple:
@@ -82,7 +123,7 @@ def get_path_value(config: Any, path_tuple: Tuple[str, ...]) -> Any:
     return cur
 
 
-def set_path_value(config: Dict[str, Any], path_tuple: Tuple[str, ...], value: bool) -> None:
+def set_path_value(config: Dict[str, Any], path_tuple: Tuple[str, ...], value: Any) -> None:
     """allowlist 에 고정된 경로만 제자리에서 수정한다(중간 dict 가 없으면 만든다)."""
     cur: Dict[str, Any] = config
     for part in path_tuple[:-1]:
@@ -91,7 +132,7 @@ def set_path_value(config: Dict[str, Any], path_tuple: Tuple[str, ...], value: b
             nxt = {}
             cur[part] = nxt
         cur = nxt
-    cur[path_tuple[-1]] = bool(value)
+    cur[path_tuple[-1]] = value
 
 
 def candidate_paths(key: str) -> List[Tuple[str, ...]]:
@@ -118,6 +159,34 @@ def read_flag(config: Any, key: str) -> Optional[bool]:
     for path in candidate_paths(key):
         value = get_path_value(config, path)
         if isinstance(value, bool):
+            return value
+    return None
+
+
+def limit_candidate_paths(key: str) -> List[Tuple[str, ...]]:
+    """숫자 플래그 키 → 읽기 후보 경로 목록(primary 먼저, 예전 경로가 있으면 그 다음)."""
+    key = validate_limit_key(key)
+    primary = LIMIT_ALLOWLIST[key]
+    legacy = LIMIT_LEGACY_PATHS.get(key)
+    return [primary] if legacy is None else [primary, legacy]
+
+
+def resolve_limit_update_paths(config: Any, key: str) -> List[Tuple[str, ...]]:
+    """쓰기 대상 경로 — primary 는 항상, 예전 경로가 config 에 이미 있으면 함께 갱신."""
+    paths = limit_candidate_paths(key)
+    if len(paths) == 1:
+        return paths
+    out = [paths[0]]
+    if get_path_value(config, paths[1]) is not None:
+        out.append(paths[1])
+    return out
+
+
+def read_limit(config: Any, key: str = LIMIT_FLAG_KEY) -> Optional[int]:
+    """유효 config 에서 허용 한도 플래그의 int 값 — 없거나 int(≠bool) 가 아니면 None."""
+    for path in limit_candidate_paths(key):
+        value = get_path_value(config, path)
+        if isinstance(value, int) and not isinstance(value, bool):
             return value
     return None
 
@@ -217,6 +286,26 @@ class FlagStore:
         return {"key": key, "old": old_bool, "new": value, "changed": changed,
                 "paths": tuple(paths)}
 
+    def set_limit(self, key: Any, value: Any, *, ts: Optional[str] = None) -> Dict[str, Any]:
+        """허용 한도 키 하나를 LIMIT_VALUES(5|20) 정수로 저장. 금지 키·값은 파일을 읽기 전에 거부."""
+        key = validate_limit_key(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value not in LIMIT_VALUES:
+            raise FlagError("한도 값은 5 또는 20 만 허용됨")
+        doc = self.load_config_document()
+        paths = resolve_limit_update_paths(doc, key)
+        old_values = [get_path_value(doc, path) for path in paths]
+        old_int = next((v for v in old_values
+                        if isinstance(v, int) and not isinstance(v, bool)), None)
+        changed = any(v != value for v in old_values) or old_int is None
+        if changed:
+            for path in paths:
+                set_path_value(doc, path, value)
+            payload = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+            atomic_write_text(self.config_path, payload)
+            self.append_audit(key=key, old=old_int, new=value, ts=ts)
+        return {"key": key, "old": old_int, "new": value, "changed": changed,
+                "paths": tuple(paths)}
+
     # ------------------------------------------------------------------ 감사
 
     def _read_audit_lines(self) -> List[str]:
@@ -226,15 +315,22 @@ class FlagStore:
             return []
         return [line for line in text.splitlines() if line.strip()]
 
-    def append_audit(self, *, key: str, old: Optional[bool], new: bool,
+    def append_audit(self, *, key: str, old: Any, new: Any,
                      ts: Optional[str] = None) -> Dict[str, Any]:
         """변경 전/후 1건을 추가하고 200건 FIFO 로 회전한다(비밀값 없음)."""
-        validate_flag_key(key)
+        if isinstance(key, str) and key in LIMIT_ALLOWLIST:
+            validate_limit_key(key)
+            old_value: Any = old if isinstance(old, int) and not isinstance(old, bool) else None
+            new_value: Any = new if isinstance(new, int) and not isinstance(new, bool) else None
+        else:
+            validate_flag_key(key)
+            old_value = old if isinstance(old, bool) else None
+            new_value = bool(new)
         entry = {
             "ts": ts or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "key": key,
-            "old": old if isinstance(old, bool) else None,
-            "new": bool(new),
+            "old": old_value,
+            "new": new_value,
         }
         lines = self._read_audit_lines()
         lines.append(json.dumps(entry, ensure_ascii=False, separators=(",", ":")))
