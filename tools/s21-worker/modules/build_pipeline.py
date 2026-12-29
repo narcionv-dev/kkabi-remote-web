@@ -121,6 +121,29 @@ def remaining_seconds(started_at: float, now: float,
     return max(0.0, float(timeout_seconds) - max(0.0, float(now) - float(started_at)))
 
 
+    @staticmethod
+    def build_dedupe_key(request: BuildRequest) -> str:
+        sha = str(request.commit_sha or "").strip().lower() or str(request.branch or "").strip()
+        return f"{request.repo}::{sha}::mode-{request.mode}"
+
+    @staticmethod
+    def should_skip_build(last_built_at: Any, now: float, *, cooldown_seconds: int = 1800, force: bool = False) -> bool:
+        if force:
+            return False
+        if not isinstance(last_built_at, (int, float)) or isinstance(last_built_at, bool):
+            return False
+        delta = float(now) - float(last_built_at)
+        return 0 <= delta < max(0, int(cooldown_seconds))
+
+    @staticmethod
+    def can_retry(retries: Any, *, max_retries: int = 2, force: bool = False) -> bool:
+        if force:
+            return True
+        if not isinstance(retries, int) or isinstance(retries, bool) or retries < 0:
+            return False
+        limit = max(0, min(int(max_retries), 2))
+        return retries < limit
+
 class BuildPipeline:
     """APK 빌드 파이프라인 껍데기 — 모든 외부 동작은 후속 PR 에서 구현한다."""
 
@@ -242,9 +265,20 @@ class BuildPipeline:
             attempt += 1
         return BuildResult(status="TIMEOUT", workflow_run_id=run_id, run_url=result.run_url, error="poll limit reached")
 
-    def validate_artifact(self, result: BuildResult) -> BuildResult:
-        """TODO(PR-3): APK 존재 · 크기>0 · .apk 확장자 · 예상 경로 · SHA-256 검증."""
-        raise BuildPipelineError("build_pipeline 스켈레톤: validate_artifact 미구현 (PR-3)")
+    def validate_artifact(self, result: BuildResult, *, expected_path: str = "") -> BuildResult:
+        name = str(result.apk_name or "").strip()
+        if not name or "/" in name or "\\" in name or ".." in name or not name.endswith(".apk"):
+            return BuildResult(status="FAILED", workflow_run_id=result.workflow_run_id, run_url=result.run_url, error="APK 검증 실패: 이름/확장자")
+        if not isinstance(result.apk_size, int) or isinstance(result.apk_size, bool) or result.apk_size <= 0:
+            return BuildResult(status="FAILED", workflow_run_id=result.workflow_run_id, run_url=result.run_url, error="APK 검증 실패: 크기")
+        if expected_path:
+            if not expected_path.endswith(".apk") or name != expected_path.rsplit("/", 1)[-1]:
+                return BuildResult(status="FAILED", workflow_run_id=result.workflow_run_id, run_url=result.run_url, error="APK 검증 실패: 예상 경로")
+        sha = str(result.sha256 or "").strip().lower()
+        if sha:
+            if len(sha) != 64 or not all(c in "0123456789abcdef" for c in sha):
+                return BuildResult(status="FAILED", workflow_run_id=result.workflow_run_id, run_url=result.run_url, error="APK 검증 실패: SHA-256")
+        return result
 
     def format_result(self, result: BuildResult) -> str:
         """TODO(PR-4): 텔레그램 결과 요약 문구(SecretRedactor 마스킹)."""
