@@ -6,7 +6,7 @@ import unittest
 
 from modules.build_pipeline import (
     BUILD_STATUSES, BuildPipeline, DEFAULT_POLL_SCHEDULE, DEFAULT_TIMEOUT_SECONDS,
-    build_settings, is_terminal, next_poll_delay, remaining_seconds,
+    build_settings, is_terminal, next_poll_delay, remaining_seconds, extract_build_error,
 )
 
 GITHUB_SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
