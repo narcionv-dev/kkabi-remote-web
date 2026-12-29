@@ -20,6 +20,11 @@ RSS 소스 메모(2026-12-27 실측 1회 GET 확인):
   - korea.kr RSS 는 2026-07-01 중단, 기상청 날씨누리 RSS 는 2025-02 중단 공지.
   - 날짜 간 중복 차단: 발행 성공한 기사의 URL·정규화 제목을 state.seen_article_urls /
     seen_article_titles(각 최대 200건)에 남기고, 다음 날 이미 본 기사는 건너뛰어 새 기사로만 채운다.
+  - 게임 피드(2026-12-30 실측 1회 GET 확인): Nintendo Life(www.nintendolife.com/feeds/news),
+    Nintendo Everything(nintendoeverything.com/feed/) — 모두 200 + RSS 2.0 + items>=1, 로그인 불필요.
+    성인·폭력 게임 기사는 GAME_BLOCKED_TERMS 로 걸러 아이들이 볼 게임 소식만 싣는다.
+  - 아재개그 중복 차단: 발행 성공한 호의 개그 질문(정규화)을 state.seen_joke_questions 에 남기고,
+    다음 호에는 아직 안 쓴 개그부터 고른다(풀을 다 쓰면 새 주기로 리셋).
 """
 
 from __future__ import annotations
@@ -110,6 +115,8 @@ DEFAULT_ALLOW_HOSTS = [
     "newsforkids.net",
     "www.esa.int",
     "www.sciencedaily.com",
+    "www.nintendolife.com",  # 게임 피드 RSS·item 링크 호스트
+    "nintendoeverything.com",
     "www.korea.kr",
     "www.weather.go.kr",
     "www.kasa.go.kr",
@@ -130,6 +137,10 @@ DEFAULT_FEEDS: List[Dict[str, str]] = [
      "url": "https://www.esa.int/rssfeed/Our_Activities/Space_Science"},
     {"id": "sciencedaily", "name": "ScienceDaily", "category": "science",
      "url": "https://www.sciencedaily.com/rss/top/science.xml"},
+    {"id": "nintendolife", "name": "Nintendo Life", "category": "game",
+     "url": "https://www.nintendolife.com/feeds/news"},
+    {"id": "nintendoeverything", "name": "Nintendo Everything", "category": "game",
+     "url": "https://nintendoeverything.com/feed/"},
 ]
 
 SECTION_DEFS: Tuple[Tuple[str, str], ...] = (
@@ -214,6 +225,19 @@ DAILY_JOKES: List[Dict[str, str]] = [
     {"question": "임금님의 딸과 이름이 같은 도시는?", "answer": "공주!"},
     {"question": "시장에서 파를 덤으로 주는 도시는?", "answer": "파주!"},
 ]
+
+MAX_SEEN_JOKES = len(DAILY_JOKES)  # seen_joke_questions 상한 = 풀 크기(다 쓰면 새 주기로 리셋)
+
+# 게임 코너 전용 어린이 안전 필터 — 성인·폭력·잔혹 게임 기사는 공개 이슈에서 뺀다.
+GAME_BLOCKED_TERMS: Tuple[str, ...] = (
+    "성인 게임", "성인게임", "19금", "청소년 이용불가", "청불", "선정적", "잔혹", "폭력적",
+    "살인", "고어", "도박", "자살",
+    "Grand Theft Auto", "GTA 3", "GTA 4", "GTA 5", "GTA 6", "GTA V", "GTA VI",
+    "Call of Duty", "Resident Evil", "Mortal Kombat", "Bayonetta", "Doom", "Cyberpunk",
+    "Dead by Daylight", "Silent Hill", "Diablo", "Elden Ring", "Dark Souls", "Bloodborne",
+    "Red Dead", "Battlefield", "Wolfenstein", "Dying Light", "The Last of Us",
+    "God of War", "Assassin's Creed", "Far Cry", "Hitman", "Manhunt",
+)
 
 DEFAULTS: Dict[str, Any] = {
     "enabled": False,
@@ -684,6 +708,10 @@ def select_live_items(items: Sequence[Dict[str, Any]], *, blocked_terms: Sequenc
             continue
         if find_blocked_content([title, item.get("summary"), item.get("source_name")], blocked_terms):
             continue
+        if (str(item.get("category") or "") == "game"
+                and find_blocked_content([title, item.get("summary"), item.get("source_name")],
+                                         GAME_BLOCKED_TERMS)):
+            continue  # 성인·폭력 게임 기사는 실시간 발송에서도 제외
         seen_links.add(link)
         if norm_title:
             seen_titles.add(norm_title)
@@ -752,7 +780,7 @@ def format_live_issue(state: Optional[Dict[str, Any]], now: float, *,
         lines = [f"📰 주니어 오늘 신문 {today} — 실시간 소식"]
     for item in items:
         lines.append(f"• {clean_text(item.get('title'), max_length=LIVE_TITLE_MAX)}")
-    joke = pick_daily_joke(today)
+    joke = pick_daily_joke(today, state.get("seen_joke_questions"))
     lines.append(f"😄 오늘의 아재개그: Q. {clean_text(joke.get('question'), max_length=80)} / "
                  f"A. {clean_text(joke.get('answer'), max_length=80)}")
     lines.append(f"🔗 {issue_public_url(live_cfg['public_site_url'], today)}")
@@ -926,6 +954,13 @@ def _clean_seen_list(value: Any) -> List[str]:
     return out
 
 
+def normalize_joke_question(value: Any) -> str:
+    """아재개그 질문 비교용 정규화 — 소문자 + 공백·구두점·기호 제거."""
+    if not isinstance(value, str):
+        return ""
+    return _NON_WORD_RE.sub("", value.casefold())
+
+
 def filter_unseen_items(items: Sequence[Dict[str, Any]], seen_urls: Sequence[str] = (),
                         seen_titles: Sequence[str] = ()) -> List[Dict[str, Any]]:
     """이미 발행에 쓴 적 있는 URL·정규화 제목을 뺀 '새 기사'만 순서 그대로 돌려준다."""
@@ -991,6 +1026,34 @@ def record_seen_articles(state: Dict[str, Any], issue: Dict[str, Any]) -> Dict[s
     return state
 
 
+def record_seen_joke(state: Dict[str, Any], issue: Dict[str, Any]) -> Dict[str, Any]:
+    """발행 성공한 이슈의 아재개그 질문(정규화)을 state.seen_joke_questions 에 남긴다.
+
+    풀(DAILY_JOKES)의 모든 질문을 다 쓴 호를 기록하면 그날 개그 1개만 남기고 새 주기를 시작한다.
+    풀에 없는 옛 질문은 정리하고, 같은 질문을 다시 기록해도 중복으로 쌓지 않는다.
+    """
+    joke = issue.get("daily_joke") if isinstance(issue, dict) else None
+    question = joke.get("question") if isinstance(joke, dict) else None
+    norm = normalize_joke_question(question)
+    if not norm:
+        return state
+    pool = [normalize_joke_question(j["question"]) for j in DAILY_JOKES]
+    known = set(pool)
+    if norm not in known:
+        return state
+    seen: List[str] = []
+    for entry in _clean_seen_list(state.get("seen_joke_questions")):
+        item = normalize_joke_question(entry)
+        if item in known and item not in seen:
+            seen.append(item)
+    if norm not in seen:
+        seen.append(norm)
+    if len(seen) >= len(known):
+        seen = [norm]  # 한 바퀴 다 씀 → 오늘 개그부터 새 주기
+    state["seen_joke_questions"] = seen[-MAX_SEEN_JOKES:]
+    return state
+
+
 # ---------------------------------------------------------------------------
 # 역사 샘플 · 초안 퀴즈
 # ---------------------------------------------------------------------------
@@ -1033,15 +1096,27 @@ def find_history_sample(date_str: str, samples: Optional[Sequence[Dict[str, Any]
     return pool[day_of_year % len(pool)]
 
 
-def pick_daily_joke(issue_date: str) -> Dict[str, str]:
+def pick_daily_joke(issue_date: str,
+                    seen_questions: Optional[Sequence[str]] = None) -> Dict[str, str]:
     """날짜(YYYY-MM-DD)로 매일 결정적으로 아재개그 1개를 고른다.
 
-    day-of-year 순환(1월 1일=0번)이라 연속한 날에는 절대 같은 개그가 나오지 않는다.
+    day-of-year 순환(1월 1일=0번)에서 시작해 seen_questions(이미 낸 질문, 정규화 비교)에
+    없는 첫 개그를 고른다. 풀을 전부 썼으면 날짜 순환 자리로 돌아와 새 주기를 시작한다.
+    seen_questions=None 이면 기존과 같이 날짜 순환 그대로다.
     반환값은 사본이라 호출자가 변형해도 DAILY_JOKES 는 그대로다.
     """
     _validate_date(issue_date)
     day_of_year = datetime.strptime(issue_date, "%Y-%m-%d").timetuple().tm_yday
-    return dict(DAILY_JOKES[(day_of_year - 1) % len(DAILY_JOKES)])
+    pool_len = len(DAILY_JOKES)
+    start = (day_of_year - 1) % pool_len
+    seen = {normalize_joke_question(q) for q in (seen_questions or ()) if isinstance(q, str)}
+    seen.discard("")
+    if seen:
+        for offset in range(pool_len):
+            candidate = DAILY_JOKES[(start + offset) % pool_len]
+            if normalize_joke_question(candidate["question"]) not in seen:
+                return dict(candidate)
+    return dict(DAILY_JOKES[start])
 
 
 def _ordered_choices(correct: str, distractors: Sequence[str], date_str: str) -> Tuple[List[str], int]:
@@ -1268,7 +1343,8 @@ def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources
                       history_samples: Optional[Sequence[Dict[str, Any]]] = None,
                       blocked_terms: Sequence[str] = (),
                       recent_issues: Optional[Sequence[Dict[str, Any]]] = None,
-                      no_new_articles: bool = False) -> Dict[str, Any]:
+                      no_new_articles: bool = False,
+                      seen_joke_questions: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     """수집 기사 + 역사 샘플로 일간 이슈 JSON 초안을 만든다(answer_key 포함).
 
     공개 이슈 생성 경로에서도 금칙어·학교명 패턴을 검사해 걸린 기사는 싣지 않는다.
@@ -1279,6 +1355,9 @@ def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources
         if find_blocked_content([item.get("title"), item.get("summary"), item.get("source_name")], blocked_terms):
             continue  # 금칙어·학교명이 든 기사는 공개 이슈에서 거부(제외)
         category = item.get("category") if item.get("category") in FEED_CATEGORIES else "society"
+        if category == "game" and find_blocked_content(
+                [item.get("title"), item.get("summary"), item.get("source_name")], GAME_BLOCKED_TERMS):
+            continue  # 성인·폭력 게임 기사는 아이들 게임 코너에서 제외
         by_category.setdefault(category, []).append(item)
 
     history_sample = find_history_sample(date_str, history_samples)
@@ -1314,7 +1393,7 @@ def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources
     else:
         quiz, answer_key = build_draft_quiz(date_str, history_sample)
     sunday_review = quiz.get("generator") == SUNDAY_REVIEW_EDITION
-    daily_joke = pick_daily_joke(date_str)
+    daily_joke = pick_daily_joke(date_str, seen_joke_questions)
 
     date_obj = datetime.strptime(date_str, "%Y-%m-%d")
     weekday = KOREAN_WEEKDAYS[date_obj.weekday()]
@@ -1415,6 +1494,9 @@ def validate_issue(issue: Any, *, blocked_terms: Sequence[str] = (),
                 problems.append("game_news item without headline")
             elif not is_valid_public_url(item.get("source_url")):
                 problems.append("game_news item requires valid public source_url")
+            elif find_blocked_content([item.get("headline"), item.get("summary"), item.get("source_name")],
+                                      GAME_BLOCKED_TERMS):
+                problems.append("game_news item has inappropriate content")
 
     quiz = issue.get("quiz")
     questions = quiz.get("questions") if isinstance(quiz, dict) else None
@@ -2261,7 +2343,11 @@ class JuniorNewsModule(BaseModule):
             fresh_items = filter_unseen_items(
                 collected, state.get("seen_article_urls") or [], state.get("seen_article_titles") or [])
             no_new_articles = not fresh_items
-            items = fresh_items[: cfg["max_items_per_feed"]]
+            # 일반 기사 상한(max_items_per_feed)과 별개로 게임 코너 기사도 매일 같은 상한만큼 따로 싣는다.
+            limit = cfg["max_items_per_feed"]
+            non_game_fresh = [it for it in fresh_items if it.get("category") != "game"]
+            game_fresh = [it for it in fresh_items if it.get("category") == "game"]
+            items = non_game_fresh[:limit] + game_fresh[:limit]
             contributing = {item["feed_id"] for item in items}
             issue_sources = [src for src in sources if src.get("id") in contributing] if items else []
 
@@ -2270,7 +2356,8 @@ class JuniorNewsModule(BaseModule):
                                       history_samples=cfg.get("history_samples"),
                                       blocked_terms=cfg["blocked_terms"],
                                       recent_issues=state.get("recent_issues"),
-                                      no_new_articles=no_new_articles)
+                                      no_new_articles=no_new_articles,
+                                      seen_joke_questions=state.get("seen_joke_questions"))
             problems = validate_issue(issue, blocked_terms=cfg["blocked_terms"])
             if problems:
                 raise IssueValidationError("; ".join(problems[:3]))
@@ -2297,6 +2384,7 @@ class JuniorNewsModule(BaseModule):
         # 발행 성공 후에만 오늘 채택한 기사를 seen 에 기록(실패 시 미기록 → 다음 실행에서 재시도)
         if items:
             record_seen_articles(state, issue)
+        record_seen_joke(state, issue)  # 발행 성공한 호의 아재개그 질문 기록 → 다음 호 중복 방지
         state["last_issue_date"] = today
         state["attempt_date"] = today
         state["attempts"] = attempts_today
@@ -2447,7 +2535,7 @@ class JuniorNewsModule(BaseModule):
         else:
             summary, daily_joke, source_url = "", None, None
         if daily_joke is None:
-            daily_joke = pick_daily_joke(today)
+            daily_joke = pick_daily_joke(today, state.get("seen_joke_questions"))
         text = format_dispatch_message(today, published=published, url=url, summary=summary,
                                        daily_joke=daily_joke,
                                        source_urls=[source_url] if source_url else (),
