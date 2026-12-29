@@ -121,28 +121,28 @@ def remaining_seconds(started_at: float, now: float,
     return max(0.0, float(timeout_seconds) - max(0.0, float(now) - float(started_at)))
 
 
-    @staticmethod
-    def build_dedupe_key(request: BuildRequest) -> str:
-        sha = str(request.commit_sha or "").strip().lower() or str(request.branch or "").strip()
-        return f"{request.repo}::{sha}::mode-{request.mode}"
+def build_dedupe_key(request: BuildRequest) -> str:
+    sha = str(request.commit_sha or "").strip().lower() or str(request.branch or "").strip()
+    return f"{request.repo}::{sha}::mode-{request.mode}"
 
-    @staticmethod
-    def should_skip_build(last_built_at: Any, now: float, *, cooldown_seconds: int = 1800, force: bool = False) -> bool:
-        if force:
-            return False
-        if not isinstance(last_built_at, (int, float)) or isinstance(last_built_at, bool):
-            return False
-        delta = float(now) - float(last_built_at)
-        return 0 <= delta < max(0, int(cooldown_seconds))
 
-    @staticmethod
-    def can_retry(retries: Any, *, max_retries: int = 2, force: bool = False) -> bool:
-        if force:
-            return True
-        if not isinstance(retries, int) or isinstance(retries, bool) or retries < 0:
-            return False
-        limit = max(0, min(int(max_retries), 2))
-        return retries < limit
+def should_skip_build(last_built_at: Any, now: float, *, cooldown_seconds: int = 1800, force: bool = False) -> bool:
+    if force:
+        return False
+    if not isinstance(last_built_at, (int, float)) or isinstance(last_built_at, bool):
+        return False
+    delta = float(now) - float(last_built_at)
+    return 0 <= delta < max(0, int(cooldown_seconds))
+
+
+def can_retry(retries: Any, *, max_retries: int = 2, force: bool = False) -> bool:
+    if force:
+        return True
+    if not isinstance(retries, int) or isinstance(retries, bool) or retries < 0:
+        return False
+    limit = max(0, min(int(max_retries), 2))
+    return retries < limit
+
 
 class BuildPipeline:
     """APK 빌드 파이프라인 껍데기 — 모든 외부 동작은 후속 PR 에서 구현한다."""
