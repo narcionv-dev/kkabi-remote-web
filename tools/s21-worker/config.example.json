@@ -133,9 +133,11 @@
         {"id": "kids_hankook", "name": "소년한국일보", "category": "society", "url": "https://www.kidshankook.kr/rss/allArticle.xml"},
         {"id": "newsforkids", "name": "NewsForKids", "category": "society", "url": "https://newsforkids.net/feed/"},
         {"id": "esa", "name": "ESA 우주과학", "category": "science", "url": "https://www.esa.int/rssfeed/Our_Activities/Space_Science"},
-        {"id": "sciencedaily", "name": "ScienceDaily", "category": "science", "url": "https://www.sciencedaily.com/rss/top/science.xml"}
+        {"id": "sciencedaily", "name": "ScienceDaily", "category": "science", "url": "https://www.sciencedaily.com/rss/top/science.xml"},
+        {"id": "nintendolife", "name": "Nintendo Life", "category": "game", "url": "https://www.nintendolife.com/feeds/news"},
+        {"id": "nintendoeverything", "name": "Nintendo Everything", "category": "game", "url": "https://nintendoeverything.com/feed/"}
       ],
-      "allow_hosts": ["www.nasa.gov", "science.nasa.gov", "www.snexplores.org", "cdn.kids.donga.com", "kids.donga.com", "www.kidshankook.kr", "newsforkids.net", "www.esa.int", "www.sciencedaily.com", "www.korea.kr", "www.weather.go.kr", "www.kasa.go.kr"],
+      "allow_hosts": ["www.nasa.gov", "science.nasa.gov", "www.snexplores.org", "cdn.kids.donga.com", "kids.donga.com", "www.kidshankook.kr", "newsforkids.net", "www.esa.int", "www.sciencedaily.com", "www.nintendolife.com", "nintendoeverything.com", "www.korea.kr", "www.weather.go.kr", "www.kasa.go.kr"],
       "timeout_seconds": 15,
       "max_feed_bytes": 524288,
       "max_items_per_feed": 5,

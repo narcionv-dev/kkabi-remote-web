@@ -20,7 +20,8 @@ from modules.junior_news import (
     find_blocked_content, find_history_sample, format_dispatch_message, format_dispatch_status,
     format_live_issue, get_answer_key, get_stored_answer_key, grade_answer,
     is_promotional_title, is_sunday, is_valid_public_url, issue_public_url, load_module_config,
-    normalize_article_title, parse_rss, pick_daily_joke, record_seen_articles, render_svg_card,
+    normalize_article_title, normalize_joke_question, parse_rss, pick_daily_joke, record_seen_articles,
+    record_seen_joke, render_svg_card,
     resolve_dispatch_chat_id, schedule_decision, select_live_items, split_public_issue,
     store_answer_key, sunday_review_window, validate_issue,
 )
@@ -477,6 +478,48 @@ class JuniorNewsTests(unittest.TestCase):
             pick_daily_joke("2026-13-01")
         with self.assertRaises(JuniorNewsError):
             pick_daily_joke("20261226")
+
+    def test_pick_daily_joke_skips_seen_questions_and_wraps_after_pool_exhausted(self):
+        start = (datetime.strptime(DATE, "%Y-%m-%d").timetuple().tm_yday - 1) % len(DAILY_JOKES)
+        base = DAILY_JOKES[start]
+        # 날짜 순환 자리가 이미 본 질문이면 다음 안 본 개그를 고른다
+        nxt = pick_daily_joke(DATE, seen_questions=[base["question"]])
+        self.assertNotEqual(nxt["question"], base["question"])
+        self.assertEqual(nxt["question"], DAILY_JOKES[(start + 1) % len(DAILY_JOKES)]["question"])
+        # 띄어쓰기·구두점이 달라도 정규화 비교로 건너뛴다
+        spaced = base["question"].replace(" ", "  ") + "?!"
+        self.assertNotEqual(pick_daily_joke(DATE, seen_questions=[spaced])["question"], base["question"])
+        # 천도복숭아 개그 질문이 이미 나갔어도 유일하게 안 본 개그를 고른다
+        peach = next(j for j in DAILY_JOKES if "천도복숭아" in j["answer"])
+        peach_idx = DAILY_JOKES.index(peach)
+        target = next((start + k) % len(DAILY_JOKES) for k in range(1, len(DAILY_JOKES))
+                      if (start + k) % len(DAILY_JOKES) != peach_idx)
+        all_but_one = [normalize_joke_question(j["question"])
+                       for i, j in enumerate(DAILY_JOKES) if i != target]
+        self.assertIn(normalize_joke_question(peach["question"]), all_but_one)
+        self.assertEqual(pick_daily_joke(DATE, seen_questions=all_but_one)["question"],
+                         DAILY_JOKES[target]["question"])
+        # 풀을 전부 쓴 상태에서도 예외 없이 날짜 순환 자리로 새 주기를 시작한다
+        all_seen = [normalize_joke_question(j["question"]) for j in DAILY_JOKES]
+        self.assertEqual(pick_daily_joke(DATE, seen_questions=all_seen), DAILY_JOKES[start])
+
+    def test_seen_joke_questions_never_repeat_within_pool_then_reset(self):
+        state = {}
+        seen_q = []
+        day = datetime(2026, 12, 26)
+        for _ in range(len(DAILY_JOKES)):
+            issue = build_draft_issue(day.strftime("%Y-%m-%d"), [], sources=[],
+                                      seen_joke_questions=state.get("seen_joke_questions"))
+            q = issue["daily_joke"]["question"]
+            self.assertNotIn(q, seen_q)
+            seen_q.append(q)
+            record_seen_joke(state, issue)
+            day += timedelta(days=1)
+        self.assertEqual(len(set(seen_q)), len(DAILY_JOKES))
+        self.assertEqual(state["seen_joke_questions"], [normalize_joke_question(seen_q[-1])])  # 새 주기로 리셋
+        # 같은 호를 다시 기록해도 중복으로 쌓지 않는다
+        record_seen_joke(state, {"daily_joke": {"question": seen_q[-1], "answer": "x"}})
+        self.assertEqual(len(state["seen_joke_questions"]), 1)
 
     def test_issue_carries_daily_joke_to_public_split_svg_and_pr_body(self):
         issue = build_draft_issue(DATE, [], sources=[], generated_at=kst_ts())
@@ -1473,6 +1516,64 @@ class JuniorNewsTests(unittest.TestCase):
         self.assertEqual(len(state["seen_article_titles"]), len(all_items))
         self.assertEqual(state["last_issue_date"], TODAY)
 
+    def test_game_feed_populates_game_news_dedupes_and_filters_adult_games(self):
+        game_feed_url = "https://www.nintendolife.com/feeds/news"
+        game_feed = {"id": "nintendolife", "name": "Nintendo Life", "category": "game",
+                     "url": game_feed_url}
+        allow = ["www.nasa.gov", "www.nintendolife.com"]
+        good = {"title": "Professor Layton new update", "link": "https://www.nintendolife.com/news/layton",
+                "summary": "Puzzle fun for kids"}
+        adult = {"title": "GTA 6 new trailer", "link": "https://www.nintendolife.com/news/gta6",
+                 "summary": "Grand Theft Auto returns"}
+        world = FeedWorld({game_feed_url: rss_xml([good, adult])})
+        items, sources, errors = collect_feeds(
+            [game_feed], allow_hosts=allow, transport=fakes.FakeTransport(world.handler),
+            resolver=fakes.public_resolver)
+        self.assertEqual(errors, [])
+        self.assertEqual([i["category"] for i in items], ["game", "game"])
+        issue = build_draft_issue(DATE, items, sources=sources)
+        self.assertEqual([it["headline"] for it in issue["game_news"]["items"]], [good["title"]])
+        self.assertEqual(issue["game_news"]["items"][0]["source_url"], good["link"])
+        self.assertEqual(validate_issue(issue), [])
+        # 발행 성공 시 게임 기사 URL·제목도 seen 에 남아 다음 날 재탕하지 않는다
+        state = {}
+        record_seen_articles(state, issue)
+        self.assertIn(good["link"], state["seen_article_urls"])
+        self.assertIn(normalize_article_title(good["title"]), state["seen_article_titles"])
+        fresh = filter_unseen_items(
+            [{"feed_id": "nintendolife", "category": "game", "title": good["title"],
+              "link": good["link"], "summary": ""}],
+            state["seen_article_urls"], state["seen_article_titles"])
+        self.assertEqual(fresh, [])
+
+    def test_runner_publishes_game_news_alongside_main_articles_and_records_joke(self):
+        game_feed_url = "https://www.nintendolife.com/feeds/news"
+        game_feed = {"id": "nintendolife", "name": "Nintendo Life", "category": "game",
+                     "url": game_feed_url}
+        nasa5 = [{"title": f"우주 기사 {i}", "link": f"https://www.nasa.gov/space/{i}/", "summary": "우주"}
+                 for i in range(5)]
+        game_items = [{"title": "Professor Layton 새 업데이트",
+                       "link": "https://www.nintendolife.com/news/layton", "summary": "퍼즐 게임"}]
+        world = FeedWorld({FEED_URL: rss_xml(nasa5), game_feed_url: rss_xml(game_items)})
+        now = [kst_ts(hour=7, minute=5)]
+        adapter = FakeAdapter()
+        module = JuniorNewsModule({}, transport=fakes.FakeTransport(world.handler),
+                                  now_fn=lambda: now[0], log=lambda m: None,
+                                  resolver=fakes.public_resolver, pr_adapter=adapter)
+        cfg = {"enabled": True, "feeds": [FEEDS[0], game_feed],
+               "allow_hosts": ["www.nasa.gov", "www.nintendolife.com"], "dry_run": False}
+        alerts, state = module.check(cfg, {})
+        self.assertEqual(len(alerts), 1)
+        issue = self._issue_from_adapter(adapter)
+        # 일반 기사 5건이 상한을 채워도 게임 코너 기사가 함께 실린다
+        sections = {s["id"]: s["articles"] for s in issue["sections"]}
+        self.assertEqual(len(sections["science"]), 5)
+        self.assertEqual([it["headline"] for it in issue["game_news"]["items"]],
+                         ["Professor Layton 새 업데이트"])
+        # 발행 성공 → 오늘 개그 질문이 정규화되어 seen_joke_questions 에 기록된다
+        self.assertEqual(state["seen_joke_questions"],
+                         [normalize_joke_question(issue["daily_joke"]["question"])])
+
     def test_default_feeds_are_probed_and_cover_nasa_item_hosts(self):
         ids = [f["id"] for f in DEFAULT_FEEDS]
         self.assertEqual(ids[0], "nasa")  # 1순위 NASA
@@ -1488,6 +1589,19 @@ class JuniorNewsTests(unittest.TestCase):
                                     "summary": "요약"}]),
                            allow_hosts=DEFAULT_ALLOW_HOSTS)
         self.assertEqual([p["link"] for p in parsed], ["https://science.nasa.gov/mission/x/"])
+        # 게임 피드 2곳이 기본 설정에 있고 RSS·item 호스트가 허용 목록에 있다
+        game_feeds = [f for f in DEFAULT_FEEDS if f["category"] == "game"]
+        self.assertEqual([f["id"] for f in game_feeds], ["nintendolife", "nintendoeverything"])
+        self.assertEqual([f["url"] for f in game_feeds],
+                         ["https://www.nintendolife.com/feeds/news", "https://nintendoeverything.com/feed/"])
+        for feed in game_feeds:
+            self.assertIn(feed["url"].split("/")[2], DEFAULT_ALLOW_HOSTS)
+        # config.example.json 미러도 기본값과 같다
+        example = json.loads((Path(__file__).resolve().parent / "config.example.json")
+                             .read_text(encoding="utf-8"))
+        jcfg = example["modules"]["junior_news"]
+        self.assertEqual(jcfg["feeds"], DEFAULT_FEEDS)
+        self.assertEqual(jcfg["allow_hosts"], DEFAULT_ALLOW_HOSTS)
         # filter_unseen_items 는 제목이 같으면 링크가 달라도 새 기사로 세지 않는다
         self.assertEqual(filter_unseen_items(
             [{"title": "NASA 기사!", "link": "https://www.nasa.gov/new/"}],
@@ -1573,8 +1687,8 @@ class JuniorNewsTests(unittest.TestCase):
         # 정답지·정답·해설 절대 미포함
         for leaked in ("answer_key", "정답", "해설"):
             self.assertNotIn(leaked, text)
-        # 검증된 7개 기본 피드를 모두 실시간 조회한다
-        self.assertEqual(len(DEFAULT_FEEDS), 7)
+        # 검증된 9개 기본 피드(게임 2곳 포함)를 모두 실시간 조회한다
+        self.assertEqual(len(DEFAULT_FEEDS), 9)
         for feed in DEFAULT_FEEDS:
             self.assertIn(feed["url"], world.calls)
 
