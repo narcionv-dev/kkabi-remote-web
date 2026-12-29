@@ -9,7 +9,8 @@
 /junior (주니어 오늘 신문 수동 실시간 발송 — 피드 즉시 수집, modules/junior_news.py),
 /junior_answer [YYYY-MM-DD] (주니어 신문 비공개 정답표 — 관리자 TELEGRAM_CHAT_ID 전용, state.answer_keys),
 /task <repo_alias> <지시문> | status (미니 코더 — 기본 비활성), /menu (또는 /m — 인라인 버튼 메뉴),
-/flag [list | <key> on|off] (allowlist 안전 플래그 조회·변경 + 1탭 토글 인라인 버튼 — modules/flag_store.py),
+/flag [list | <key> on|off | mini_coder.max_tasks_per_day 5|20]
+  (allowlist 안전 플래그 조회·변경 + 1탭 토글 인라인 버튼(4종 · 한도 5↔20) — modules/flag_store.py),
 /update [check|apply] (git ff-only 자체 업데이트 — 기본 비활성, modules/self_update.py)
 - `.txt` 문서 첨부 (허용된 TELEGRAM_CHAT_ID 전용, 32KB 이하): 파일 안의 명령을 읽어
   일반 텍스트 명령과 같은 ALLOWED_BOT_COMMANDS 파서/디스패처로 넘긴다.
@@ -65,8 +66,9 @@ MENU_ROWS = (
     (("🚩 플래그", "cmd:flag"),),
 )
 MENU_TEXT = "🎛️ 메뉴 — 버튼을 눌러 바로 실행하세요.\n(🟢 켜짐 · ⚪ 꺼짐/미설치)"
-# /flag 1탭 토글 버튼 — callback_data `flag:<FLAG_KEYS 인덱스>:<on|off>` (64B 이하 · allowlist 검증).
+# /flag 1탭 토글 버튼 — callback_data `flag:<FLAG_KEYS 인덱스>:<on|off>` · `flag:lim:<5|20>` (64B 이하 · allowlist 검증).
 FLAG_CALLBACK_STATES = ("on", "off")
+FLAG_LIMIT_LABEL = "코더 일일한도"
 FLAG_BUTTON_LABELS = {
     "junior_news.html_enabled": "주니어 신문 HTML",
     "junior_news.dry_run": "주니어 신문 dry-run",
@@ -92,8 +94,24 @@ def build_menu_keyboard(module_states: Optional[Dict[str, Any]] = None) -> Dict[
     return {"inline_keyboard": rows}
 
 
+def build_limit_button(current: Any) -> Dict[str, str]:
+    """일일 한도 5↔20 1탭 토글 버튼 — 현재값에 맞는 반대 허용 값으로 전환한다."""
+    low, high = min(flag_store.LIMIT_VALUES), max(flag_store.LIMIT_VALUES)
+    if isinstance(current, int) and not isinstance(current, bool):
+        shown = f"{current}회"
+    else:
+        current = flag_store.DEFAULT_LIMIT_VALUE
+        shown = f"기본 {current}회"
+    target = low if current == high else high
+    return {"text": f"🔢 {FLAG_LIMIT_LABEL} {shown} → {target}회",
+            "callback_data": f"flag:lim:{target}"}
+
+
 def build_flag_keyboard(flag_values: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """FLAG_KEYS 4종 1탭 토글 인라인 키보드 — 현재 상태에 맞는 반대 상태로 전환하는 버튼 1개씩."""
+    """FLAG_KEYS 4종 1탭 토글 인라인 키보드 — 현재 상태에 맞는 반대 상태로 전환하는 버튼 1개씩.
+
+    flag_values 에 `mini_coder.max_tasks_per_day` 키가 있으면 한도 5↔20 버튼을 마지막 줄에 덧붙인다.
+    """
     values = flag_values if isinstance(flag_values, dict) else {}
     rows: List[List[Dict[str, str]]] = []
     for index, key in enumerate(flag_store.FLAG_KEYS):
@@ -109,11 +127,13 @@ def build_flag_keyboard(flag_values: Optional[Dict[str, Any]] = None) -> Dict[st
             text = f"⚪ {label} 미설정"
             target = "on"
         rows.append([{"text": text, "callback_data": f"flag:{index}:{target}"}])
+    if flag_store.LIMIT_FLAG_KEY in values:
+        rows.append([build_limit_button(values.get(flag_store.LIMIT_FLAG_KEY))])
     return {"inline_keyboard": rows}
 
 
 def parse_flag_callback(data: Any) -> Optional[Tuple[str, str]]:
-    """callback_data `flag:<idx>:<on|off>` 를 allowlist 키·상태로 해석한다. 그 밖은 None."""
+    """callback_data `flag:<idx>:<on|off>` · `flag:lim:<5|20>` 를 allowlist 키·상태로 해석한다."""
     if not isinstance(data, str) or not data.startswith("flag:"):
         return None
     if len(data.encode("utf-8")) > MAX_CALLBACK_DATA_BYTES:
@@ -122,6 +142,10 @@ def parse_flag_callback(data: Any) -> Optional[Tuple[str, str]]:
     if len(parts) != 3:
         return None
     _prefix, index_text, state = parts
+    if index_text == "lim":
+        if state not in flag_store.LIMIT_TEXT_VALUES:
+            return None
+        return flag_store.LIMIT_FLAG_KEY, state
     ids = tuple(str(i) for i in range(len(flag_store.FLAG_KEYS)))
     if index_text not in ids or state not in FLAG_CALLBACK_STATES:
         return None

@@ -104,6 +104,22 @@ class AllowlistTests(unittest.TestCase):
         for word in ("yes", "no", "1", "0", "", None, "toggle"):
             self.assertIsNone(flag_store.parse_bool_word(word))
 
+    def test_limit_allowlist_only_5_or_20(self):
+        self.assertEqual(flag_store.LIMIT_FLAG_KEY, "mini_coder.max_tasks_per_day")
+        self.assertEqual(flag_store.LIMIT_ALLOWLIST,
+                         {"mini_coder.max_tasks_per_day": ("mini_coder", "max_tasks_per_day")})
+        self.assertEqual(flag_store.LIMIT_VALUES, (5, 20))
+        # 한도 키는 boolean allowlist 와 별도 — 4종 FLAG_KEYS 는 그대로
+        self.assertNotIn(flag_store.LIMIT_FLAG_KEY, FLAG_ALLOWLIST)
+        self.assertEqual(len(FLAG_KEYS), 4)
+        for good, expected in (("5", 5), ("20", 20), (5, 5), (20, 20), (" 20 ", 20)):
+            with self.subTest(good=good):
+                self.assertEqual(flag_store.parse_limit_word(good), expected)
+        for bad in ("7", "0", "100", "5.0", "020", "+5", "20x", "on", "off", "", None,
+                    True, False, 7, 0, 100, 5.5, 20.0, [20], {"v": 20}):
+            with self.subTest(bad=bad):
+                self.assertIsNone(flag_store.parse_limit_word(bad))
+
     def test_flag_command_registered_and_help_lists_it(self):
         self.assertIn("flag", telegram_bot.ALLOWED_BOT_COMMANDS)
         self.assertIn("flag", telegram_bot.ARG_BOT_COMMANDS)
@@ -230,6 +246,89 @@ class FlagStoreTests(unittest.TestCase):
         self.assertNotIn("modules", out2)
 
 
+class LimitFlagStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.config_path = self.base / "config.json"
+        doc = json.loads(json.dumps(BASE_CONFIG))
+        doc["mini_coder"]["max_tasks_per_day"] = 5
+        self.config_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2),
+                                    encoding="utf-8")
+        self.store = FlagStore(self.config_path)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def read_config(self):
+        return json.loads(self.config_path.read_text(encoding="utf-8"))
+
+    def test_set_limit_5_20_roundtrip_is_atomic_and_audited(self):
+        before = self.read_config()
+        result = self.store.set_limit("mini_coder.max_tasks_per_day", 20)
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["old"], 5)
+        self.assertEqual(result["new"], 20)
+        doc = self.read_config()
+        self.assertEqual(doc["mini_coder"]["max_tasks_per_day"], 20)
+        # 다른 키·구조 전부 보존
+        self.assertEqual(doc["mini_coder"]["allowed_repos"], before["mini_coder"]["allowed_repos"])
+        self.assertEqual(doc["modules"], before["modules"])
+        # 원자적 쓰기: 같은 폴더에 .tmp 잔여물 없음 · 0o600
+        self.assertEqual(sorted(p.name for p in self.base.iterdir()), ["config.json", "state"])
+        self.assertEqual(self.config_path.stat().st_mode & 0o777, 0o600)
+        audit_path = self.base / "state" / "flag_audit.jsonl"
+        self.assertEqual(audit_path.stat().st_mode & 0o777, 0o600)
+        audit = self.store.load_audit()
+        self.assertEqual(len(audit), 1)
+        self.assertEqual(audit[-1]["key"], "mini_coder.max_tasks_per_day")
+        self.assertIs(type(audit[-1]["old"]), int)
+        self.assertIs(type(audit[-1]["new"]), int)
+        self.assertEqual(audit[-1]["old"], 5)
+        self.assertEqual(audit[-1]["new"], 20)
+        # 20 → 5 되돌리기
+        result2 = self.store.set_limit("mini_coder.max_tasks_per_day", 5)
+        self.assertEqual(result2["old"], 20)
+        self.assertEqual(result2["new"], 5)
+        self.assertEqual(self.read_config()["mini_coder"]["max_tasks_per_day"], 5)
+        # 같은 값이면 쓰기·감사 없음
+        before_bytes = self.config_path.read_bytes()
+        result3 = self.store.set_limit("mini_coder.max_tasks_per_day", 5)
+        self.assertFalse(result3["changed"])
+        self.assertEqual(self.config_path.read_bytes(), before_bytes)
+        self.assertEqual(len(self.store.load_audit()), 2)
+
+    def test_set_limit_rejects_other_values_and_keys_without_write(self):
+        before = self.config_path.read_bytes()
+        for bad in (7, 0, 100, 10, -5, "20", "5", True, False, None, 20.0, [20]):
+            with self.subTest(value=bad):
+                with self.assertRaises(FlagError):
+                    self.store.set_limit("mini_coder.max_tasks_per_day", bad)
+        for bad_key in ("auto_merge", "mini_coder.enabled", "modules.mini_coder.max_tasks_per_day",
+                        "../x", None):
+            with self.subTest(key=bad_key):
+                with self.assertRaises(FlagError):
+                    self.store.set_limit(bad_key, 20)
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertFalse((self.base / "state").exists())
+
+    def test_limit_legacy_path_updated_only_when_present(self):
+        doc = {"mini_coder": {"max_tasks_per_day": 5},
+               "modules": {"mini_coder": {"max_tasks_per_day": 5}}}
+        self.config_path.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(flag_store.read_limit(doc), 5)
+        self.store.set_limit("mini_coder.max_tasks_per_day", 20)
+        out = self.read_config()
+        self.assertEqual(out["mini_coder"]["max_tasks_per_day"], 20)
+        self.assertEqual(out["modules"]["mini_coder"]["max_tasks_per_day"], 20)
+        # 예전 경로가 없으면 최상위(MiniCoder 읽기 경로)만 만든다
+        self.config_path.write_text(json.dumps({"mini_coder": {"enabled": True}}), encoding="utf-8")
+        self.store.set_limit("mini_coder.max_tasks_per_day", 20)
+        out2 = self.read_config()
+        self.assertEqual(out2["mini_coder"]["max_tasks_per_day"], 20)
+        self.assertNotIn("modules", out2)
+
+
 class FlagWorkerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -341,6 +440,57 @@ class FlagWorkerTests(unittest.TestCase):
         reply = self.dispatched(w2, "")
         self.assertIn("junior_news.html_enabled = on", reply)
         self.assertIn("mini_coder.self_improve.enabled = on", reply)
+
+    def test_limit_text_command_5_20_toggle_and_runtime(self):
+        w = self.build()
+        listing = self.dispatched(w, "")
+        self.assertIn("mini_coder.max_tasks_per_day = 미설정", listing)
+        self.assertIn("/flag mini_coder.max_tasks_per_day 5|20", listing)
+        reply = self.dispatched(w, "mini_coder.max_tasks_per_day 20")
+        self.assertIn("✅ mini_coder.max_tasks_per_day: 미설정 → 20회", reply)
+        self.assertIn("즉시 반영", reply)
+        self.assertEqual(self.read_config()["mini_coder"]["max_tasks_per_day"], 20)
+        self.assertEqual(w.config["mini_coder"]["max_tasks_per_day"], 20)
+        self.assertEqual(w.mini_coder.settings["max_tasks_per_day"], 20)
+        self.assertEqual(self.config_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([p.name for p in self.base.iterdir() if ".tmp" in p.name], [])
+        reply2 = self.dispatched(w, "mini_coder.max_tasks_per_day 5")
+        self.assertIn("✅ mini_coder.max_tasks_per_day: 20회 → 5회", reply2)
+        self.assertEqual(self.read_config()["mini_coder"]["max_tasks_per_day"], 5)
+        self.assertEqual(w.config["mini_coder"]["max_tasks_per_day"], 5)
+        self.assertEqual(w.mini_coder.settings["max_tasks_per_day"], 5)
+        audit = self.audit()
+        self.assertEqual(len(audit), 2)
+        self.assertEqual((audit[-1]["key"], audit[-1]["old"], audit[-1]["new"]),
+                         ("mini_coder.max_tasks_per_day", 20, 5))
+        # 같은 값이면 변경 없음
+        reply3 = self.dispatched(w, "mini_coder.max_tasks_per_day 5")
+        self.assertIn("이미 5회", reply3)
+        self.assertEqual(len(self.audit()), 2)
+        # 재시작 뒤에도 config 파일 값 유지
+        cfg2 = load_worker_config(self.config_path)
+        w2 = self.build(config=cfg2)
+        self.assertEqual(w2.mini_coder.settings["max_tasks_per_day"], 5)
+        self.assertIn("mini_coder.max_tasks_per_day = 5회", self.dispatched(w2, ""))
+
+    def test_limit_rejects_disallowed_values_and_unauthorized_chat(self):
+        w = self.build()
+        before = self.config_path.read_bytes()
+        for arg in ("mini_coder.max_tasks_per_day 7", "mini_coder.max_tasks_per_day 0",
+                    "mini_coder.max_tasks_per_day 100", "mini_coder.max_tasks_per_day on",
+                    "mini_coder.max_tasks_per_day 020", "mini_coder.max_tasks_per_day 20 extra"):
+            with self.subTest(arg=arg):
+                self.assertIn("사용법", self.dispatched(w, arg))
+        for msg in (chat_message("999999"), None, {}, {"chat": {}}, {"chat": {"id": 1}}):
+            with self.subTest(msg=msg):
+                self.assertEqual(self.dispatched(w, "mini_coder.max_tasks_per_day 20", msg), "")
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertEqual(self.audit(), [])
+        # TELEGRAM_CHAT_ID 가 없으면 한도 변경도 전부 거부
+        w2 = self.build(env={"TELEGRAM_BOT_TOKEN": TOKEN})
+        self.assertEqual(self.dispatched(w2, "mini_coder.max_tasks_per_day 20", chat_message()), "")
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertEqual(self.audit(), [])
 
     def test_forbidden_keys_rejected_and_file_untouched(self):
         w = self.build()

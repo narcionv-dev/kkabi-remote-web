@@ -993,9 +993,12 @@ class Worker:
     def _menu_payload(self) -> Tuple[str, Dict[str, Any]]:
         return telegram_bot.MENU_TEXT, telegram_bot.build_menu_keyboard(self._menu_states())
 
-    def _flag_values(self) -> Dict[str, Optional[bool]]:
-        """1탭 플래그 버튼 라벨용 안전 플래그 4종 현재값 (미설정은 None)."""
-        return {key: flag_store.read_flag(self.config, key) for key in flag_store.FLAG_KEYS}
+    def _flag_values(self) -> Dict[str, Any]:
+        """1탭 플래그 버튼 라벨용 안전 플래그 4종 + 일일 한도 현재값 (미설정은 None)."""
+        values: Dict[str, Any] = {key: flag_store.read_flag(self.config, key)
+                                  for key in flag_store.FLAG_KEYS}
+        values[flag_store.LIMIT_FLAG_KEY] = flag_store.read_limit(self.config)
+        return values
 
     def _flag_payload(self) -> Tuple[str, Dict[str, Any]]:
         return self._flag_list_text(), telegram_bot.build_flag_keyboard(self._flag_values())
@@ -1131,22 +1134,40 @@ class Worker:
         return self.bot.is_authorized_chat(str(chat.get("id")).strip())
 
     def _flag_usage_text(self) -> str:
-        return ("사용법: /flag (전체 보기) · /flag list · /flag <키> on|off\n"
-                "허용 키: " + " · ".join(flag_store.FLAG_KEYS))
+        return ("사용법: /flag (전체 보기) · /flag list · /flag <키> on|off · "
+                f"/flag {flag_store.LIMIT_FLAG_KEY} 5|20\n"
+                "허용 키: " + " · ".join(flag_store.FLAG_KEYS)
+                + f" · {flag_store.LIMIT_FLAG_KEY} (5|20)")
 
     def _flag_list_text(self) -> str:
-        lines = [f"🚩 안전 플래그 ({len(flag_store.FLAG_KEYS)}종 · allowlist)"]
+        lines = [f"🚩 안전 플래그 ({len(flag_store.FLAG_KEYS)}종 · allowlist + 일일한도)"]
         for key in flag_store.FLAG_KEYS:
             lines.append(f"- {key} = {flag_store.format_bool(flag_store.read_flag(self.config, key))}")
+        lines.append(f"- {flag_store.LIMIT_FLAG_KEY} = "
+                     f"{flag_store.format_limit(flag_store.read_limit(self.config))}")
         lines.append("변경: /flag <키> on|off")
+        lines.append(f"한도: /flag {flag_store.LIMIT_FLAG_KEY} 5|20")
         return "\n".join(lines)
 
-    def _apply_flag_to_runtime(self, key: str, value: bool) -> bool:
+    def _apply_flag_to_runtime(self, key: str, value: Any) -> bool:
         """config.json 저장값을 런타임 self.config · mini_coder 설정에도 즉시 반영한다."""
-        if key not in flag_store.FLAG_ALLOWLIST:
+        if key not in flag_store.FLAG_ALLOWLIST and key not in flag_store.LIMIT_ALLOWLIST:
             return False
         try:
             base = copy.deepcopy(self._base_config)
+            if key in flag_store.LIMIT_ALLOWLIST:
+                limit = flag_store.parse_limit_word(value)
+                if limit is None:
+                    return False
+                for path_tuple in flag_store.resolve_limit_update_paths(base, key):
+                    flag_store.set_path_value(base, path_tuple, limit)
+                self._base_config = base
+                self._apply_effective_config()
+                settings = getattr(self.mini_coder, "settings", None)
+                if not isinstance(settings, dict):
+                    return False
+                settings["max_tasks_per_day"] = limit
+                return True
             for path_tuple in flag_store.resolve_update_paths(base, key):
                 flag_store.set_path_value(base, path_tuple, value)
             self._base_config = base
@@ -1168,8 +1189,30 @@ class Worker:
             self.log(f"[WARN] /flag runtime apply failed: {type(exc).__name__}")
             return False
 
+    def _handle_limit_flag(self, key: str, word: str) -> str:
+        """일일 한도 플래그 — 허용된 5|20 정수만 저장·런타임 반영한다."""
+        value = flag_store.parse_limit_word(word)
+        if value is None:
+            return self._flag_usage_text()
+        try:
+            result = self.flag_store.set_limit(key, value)
+        except flag_store.FlagError as exc:
+            return f"❌ 플래그 저장 실패: {self.redactor.redact(str(exc))[:160]}"
+        except OSError as exc:
+            return f"❌ 플래그 저장 실패: {type(exc).__name__}"
+        applied = self._apply_flag_to_runtime(key, value)
+        state_text = flag_store.format_limit(value)
+        if not result["changed"]:
+            if applied and flag_store.read_limit(self.config, key) == value:
+                return f"ℹ️ {key} 는 이미 {state_text} 예요 (변경 없음)"
+            return f"ℹ️ {key} 는 이미 {state_text} 예요 · 재시작 후 반영 확인 필요"
+        old_text = flag_store.format_limit(result["old"])
+        suffix = "즉시 반영" if applied else "재시작 후 반영"
+        self.log(f"[INFO] /flag {key} {old_text}->{state_text} applied={applied}")
+        return f"✅ {key}: {old_text} → {state_text} (config.json 저장 · {suffix})"
+
     def handle_flag(self, arg: str, message: Optional[Dict[str, Any]] = None) -> str:
-        """텔레그램 /flag [list | <key> on|off] — allowlist boolean 플래그만 조회·변경."""
+        """텔레그램 /flag [list | <key> on|off | mini_coder.max_tasks_per_day 5|20]."""
         if not self._flag_chat_authorized(message):
             self.log("[WARN] unauthorized /flag ignored")
             return ""
@@ -1180,6 +1223,8 @@ class Worker:
         if len(parts) != 2:
             return self._flag_usage_text()
         key, word = parts[0], parts[1]
+        if key in flag_store.LIMIT_ALLOWLIST:
+            return self._handle_limit_flag(key, word)
         if key not in flag_store.FLAG_ALLOWLIST:
             safe_key = self.redactor.redact(key)[:60]
             return f"⛔ 허용되지 않은 플래그: {safe_key} — 허용 {len(flag_store.FLAG_KEYS)}종만 조회·변경할 수 있어요."
