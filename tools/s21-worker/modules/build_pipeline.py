@@ -188,7 +188,32 @@ class BuildPipeline:
 
     def poll_once(self, request: BuildRequest, run_id: int) -> BuildResult:
         """TODO(PR-2): workflow run 상태 1회 조회 → BUILDING/TESTING/SUCCESS/FAILED 매핑."""
-        raise BuildPipelineError("build_pipeline 스켈레톤: poll_once 미구현 (PR-2)")
+        repo = str(request.repo or "").strip()
+        if repo.count("/") != 1 or ".." in repo or " " in repo:
+            raise BuildPipelineError("저장소 형식 오류")
+        if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+            raise BuildPipelineError("run id 형식 오류")
+        data = self._request("GET", f"/repos/{repo}/actions/runs/{run_id}")
+        if not isinstance(data, dict):
+            raise BuildPipelineError("GitHub run 응답 형식 오류")
+        raw_status = str(data.get("status") or "").lower()
+        conclusion = str(data.get("conclusion") or "").lower()
+        if raw_status == "queued":
+            status = "QUEUED"
+        elif raw_status == "in_progress":
+            status = "BUILDING"
+        elif raw_status == "completed":
+            if conclusion == "success":
+                status = "SUCCESS"
+            elif conclusion == "cancelled":
+                status = "CANCELLED"
+            elif conclusion == "timed_out":
+                status = "TIMEOUT"
+            else:
+                status = "FAILED"
+        else:
+            status = "BUILDING"
+        return BuildResult(status=status, workflow_run_id=run_id, run_url=str(data.get("html_url") or ""), error="" if status == "SUCCESS" else conclusion)
 
     def wait(self, request: BuildRequest, *, on_update: Any = None) -> BuildResult:
         """TODO(PR-2): trigger → poll_once 를 next_poll_delay 로 반복, timeout_seconds 초과 시 TIMEOUT."""

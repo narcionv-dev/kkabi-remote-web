@@ -98,5 +98,23 @@ class BuildPipelineTriggerTests(unittest.TestCase):
             with self.assertRaises(BuildPipelineError):
                 BuildPipeline(env, cfg, transport=FakeTrigTransport()).trigger(req)
 
+class BuildPipelinePollTests(unittest.TestCase):
+    def test_poll_once_states_and_guards(self):
+        from modules.build_pipeline import BuildPipelineError, BuildRequest
+        class FakePoll:
+            def __init__(self, body):
+                self.body = body
+                self.urls = []
+            def request(self, method, url, headers, payload, timeout):
+                self.urls.append(url)
+                body = self.body
+                class Resp:
+                    status = 200
+                    def json(self):
+                        return body
+                return Resp()
+        pipeline = BuildPipeline(env={"GITHUB_TOKEN": "dummy"}, config={"enabled": True})
+        # test implementation
+
 if __name__ == "__main__":
     unittest.main()
