@@ -13,7 +13,8 @@ import fakes
 import worker as worker_mod
 from modules.mini_coder import (
     CommandResult, DEFAULT_MINI_CODER_CONFIG, DraftPRResult, MiniCoder, MiniCoderError,
-    SubprocessRunner, build_added_lines_map, diff_added_lines, validate_edit_path,
+    SubprocessRunner, build_added_lines_map, diff_added_lines, scan_text_for_secrets,
+    security_block_message, validate_edit_path,
 )
 
 FAKE_GITHUB = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
@@ -141,6 +142,81 @@ class FinalDiffScanTests(DiffSecurityTestBase):
         out = coder.handle_command("demo 키 추가")
         self.assert_blocked(out, "Potential secret detected.", secret=secret)
         self.assertIn("security block", "\n".join(self.logs))
+
+    # --- 오탐 회귀: 타입 표기·속성/호출식은 secret 값이 아니다 ---
+    POLL_ONCE_STYLE_LINES = (
+        "token: Optional[str] = None",
+        "def poll_once(..., *, token: Optional[str] = None)",
+        'token = self.env.get("GITHUB_TOKEN")',
+        "token = match.group(1)",
+        "api_key: Optional[str] = None",
+        "refresh_token: Optional[str] = None",
+        "client_secret: Optional[str] = None",
+        "password: Optional[str] = None",
+        'authorization = headers.get("Authorization")',
+        "pwd = os.getcwd()",
+    )
+
+    def test_poll_once_style_code_lines_not_flagged(self):
+        for line in self.POLL_ONCE_STYLE_LINES:
+            with self.subTest(line=line):
+                self.assertEqual(scan_text_for_secrets(line), [])
+        # 실제 편집 흐름에서도 이 코드가 추가된 편집은 차단되지 않고 PR까지 간다
+        added = "\n".join(("print('hello')",) + self.POLL_ONCE_STYLE_LINES)
+        self.llm.response = json.dumps({"summary": "poll_once 추가", "edits": [
+            {"path": "app.py", "search": "print('hello')", "replace": added}]}, ensure_ascii=False)
+        coder = self.build()
+        out = coder.handle_command("demo poll_once 코드 추가")
+        self.assertIn("✅ 미니 코더 완료", out)
+        self.assertEqual(len(self.github.calls), 1)
+
+    def test_multiline_token_annotation_full_text_not_flagged(self):
+        text = "        if token:\n            self.redactor.add(token)"
+        self.assertEqual(scan_text_for_secrets(text), [])
+
+    def test_real_secret_shapes_still_blocked(self):
+        shapes = (
+            ('api_key = "TEST_FAKE_API_KEY_1234567890"', "TEST_FAKE_API_KEY_1234567890"),
+            ('TOKEN = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"',
+             "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"),
+            ('password = "Hunter2Fake123"', "Hunter2Fake123"),
+            ('Authorization: Bearer abcdefghijklmnop12345', "abcdefghijklmnop12345"),
+            ('AWS_KEY = "AKIAABCDEFGHIJKLMNOP"', "AKIAABCDEFGHIJKLMNOP"),
+            ('secret = "s3cr3t_value_ABCDEFGH12345"', "s3cr3t_value_ABCDEFGH12345"),
+            ('client_secret: "Wh0l3ClientSecretValue123"', "Wh0l3ClientSecretValue123"),
+            ('access_token = ghp_abcdefghijklmnopqrstuvwxyz0123456789',
+             "ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+            ('api_key=abcdef1234567890', "abcdef1234567890"),
+            ("passwd = 'P@ssw0rd123'", "P@ssw0rd123"),
+            ('pwd = "hunter22"', "hunter22"),
+            ('password: MyPassword123!', "MyPassword123!"),
+            ('Authorization: Basic dXNlcjpwYXNzd29yZA==', "dXNlcjpwYXNzd29yZA=="),
+            ("token: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij'",
+             "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"),
+            ('TELEGRAM_BOT_TOKEN = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"',
+             "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"),
+        )
+        self.assertEqual(len(shapes), 15)
+        for replace, marker in shapes:
+            with self.subTest(replace=replace):
+                hits = scan_text_for_secrets(replace)
+                self.assertTrue(hits, replace)
+                self.assertNotIn(marker, security_block_message([
+                    {"category": "secret", "stage": "final", "patterns": hits}]))
+                # 엔드투엔드: PR 차단 + 메시지·로그에 실제 값 미노출
+                self.reset_world()
+                self.llm = FakeLLM(response=self.code(replace))
+                coder = self.build()
+                out = coder.handle_command("demo 비밀값 추가")
+                self.assert_blocked(out, "Potential secret detected.", secret=marker)
+                self.assertIn("[{}]".format(", ".join(hits)), out.splitlines()[1])
+
+    def test_secret_block_message_names_rule_without_value(self):
+        msg = security_block_message([{"category": "secret", "stage": "final",
+                                       "patterns": ["TOKEN"]}])
+        self.assertEqual(msg, "SECURITY BLOCK\nPotential secret detected. [TOKEN]\nPR creation cancelled.")
+        self.assertEqual(security_block_message([{"category": "secret", "stage": "final"}]),
+                         "SECURITY BLOCK\nPotential secret detected.\nPR creation cancelled.")
 
     def reset_world(self):
         (self.work / "app.py").write_text("print('hello')\n", encoding="utf-8")
