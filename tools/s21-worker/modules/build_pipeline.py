@@ -68,6 +68,16 @@ def _clamp_int(value: Any, default: int, low: int, high: int) -> int:
     return max(low, min(int(value), high))
 
 
+def _validate_repo(repo: Any) -> str:
+    """'owner/repo' 형식만 허용 — 빈 조각 · 경로 이동 · 개행/쿼리/조각 주입 차단."""
+    value = str(repo or "").strip()
+    parts = value.split("/")
+    if (len(parts) != 2 or not parts[0] or not parts[1] or ".." in value
+            or any(ch.isspace() or ch in "?#" for ch in value)):
+        raise BuildPipelineError("저장소 형식 오류")
+    return value
+
+
 def build_settings(config: Any) -> Dict[str, Any]:
     """config(또는 build_pipeline 섹션) → 검증된 설정. `enabled` 는 정확히 True 일 때만 켜진다."""
     section = config if isinstance(config, dict) else {}
@@ -165,12 +175,7 @@ class BuildPipeline:
     def trigger(self, request: BuildRequest) -> BuildResult:
         if not self.enabled:
             raise BuildPipelineError("build_pipeline 비활성")
-        repo = str(request.repo or "").strip()
-        if repo.count("/") != 1 or ".." in repo or " " in repo:
-            raise BuildPipelineError("저장소 형식 오류")
-        parts = repo.split("/")
-        if not parts[0] or not parts[1]:
-            raise BuildPipelineError("저장소 형식 오류")
+        repo = _validate_repo(request.repo)
         branch = str(request.branch or "").strip()
         if not branch or ".." in branch or " " in branch or branch.startswith("-") or branch.startswith("/"):
             raise BuildPipelineError("브랜치 형식 오류")
@@ -187,10 +192,8 @@ class BuildPipeline:
         return BuildResult(status="QUEUED", workflow_run_id=run_id, run_url=run_url)
 
     def poll_once(self, request: BuildRequest, run_id: int) -> BuildResult:
-        """TODO(PR-2): workflow run 상태 1회 조회 → BUILDING/TESTING/SUCCESS/FAILED 매핑."""
-        repo = str(request.repo or "").strip()
-        if repo.count("/") != 1 or ".." in repo or " " in repo:
-            raise BuildPipelineError("저장소 형식 오류")
+        """workflow run 상태 1회 조회 → QUEUED/BUILDING/SUCCESS/FAILED/CANCELLED/TIMEOUT 매핑."""
+        repo = _validate_repo(request.repo)
         if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
             raise BuildPipelineError("run id 형식 오류")
         data = self._request("GET", f"/repos/{repo}/actions/runs/{run_id}")
@@ -198,7 +201,7 @@ class BuildPipeline:
             raise BuildPipelineError("GitHub run 응답 형식 오류")
         raw_status = str(data.get("status") or "").lower()
         conclusion = str(data.get("conclusion") or "").lower()
-        if raw_status == "queued":
+        if raw_status in ("queued", "waiting", "pending", "requested"):
             status = "QUEUED"
         elif raw_status == "in_progress":
             status = "BUILDING"

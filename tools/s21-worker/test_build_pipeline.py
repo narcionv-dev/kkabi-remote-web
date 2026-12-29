@@ -98,23 +98,142 @@ class BuildPipelineTriggerTests(unittest.TestCase):
             with self.assertRaises(BuildPipelineError):
                 BuildPipeline(env, cfg, transport=FakeTrigTransport()).trigger(req)
 
+class FakePollTransport:
+    """poll_once 용 가짜 transport — 호출 기록 + 상태 코드/본문/예외 주입."""
+
+    def __init__(self, body=None, status=200, exc=None):
+        self.body = body
+        self.status_code = status
+        self.exc = exc
+        self.calls = []
+
+    def request(self, method, url, headers, payload, timeout):
+        self.calls.append((method, url, headers, payload, timeout))
+        if self.exc is not None:
+            raise self.exc
+        outer = self
+
+        class Resp:
+            status = outer.status_code
+
+            def json(self):
+                if isinstance(outer.body, Exception):
+                    raise outer.body
+                return outer.body
+
+        return Resp()
+
+
 class BuildPipelinePollTests(unittest.TestCase):
+    RUN_URL = "https://github.com/narcionv-dev/kkabi-remote-web/actions/runs/987"
+
+    def _pipeline(self, body=None, status=200, exc=None, config=None, token=True):
+        from modules.build_pipeline import BuildPipeline
+        transport = FakePollTransport(body=body, status=status, exc=exc)
+        env = {"GITHUB_TOKEN": GITHUB_SECRET} if token else {}
+        pipeline = BuildPipeline(env=env, config={"enabled": True} if config is None else config,
+                                 transport=transport)
+        return pipeline, transport
+
+    def _request(self, repo="narcionv-dev/kkabi-remote-web"):
+        from modules.build_pipeline import BuildRequest
+        return BuildRequest(repo=repo, branch="bot/x")
+
     def test_poll_once_states_and_guards(self):
-        from modules.build_pipeline import BuildPipelineError, BuildRequest
-        class FakePoll:
-            def __init__(self, body):
-                self.body = body
-                self.urls = []
-            def request(self, method, url, headers, payload, timeout):
-                self.urls.append(url)
-                body = self.body
-                class Resp:
-                    status = 200
-                    def json(self):
-                        return body
-                return Resp()
-        pipeline = BuildPipeline(env={"GITHUB_TOKEN": "dummy"}, config={"enabled": True})
-        # test implementation
+        from modules.build_pipeline import BuildPipelineError
+        cases = [
+            ({"status": "queued"}, "QUEUED", ""),
+            ({"status": "waiting"}, "QUEUED", ""),
+            ({"status": "pending"}, "QUEUED", ""),
+            ({"status": "requested"}, "QUEUED", ""),
+            ({"status": "in_progress"}, "BUILDING", ""),
+            ({"status": "completed", "conclusion": "success"}, "SUCCESS", ""),
+            ({"status": "Completed", "conclusion": "Success"}, "SUCCESS", ""),
+            ({"status": "completed", "conclusion": "failure"}, "FAILED", "failure"),
+            ({"status": "completed", "conclusion": "cancelled"}, "CANCELLED", "cancelled"),
+            ({"status": "completed", "conclusion": "timed_out"}, "TIMEOUT", "timed_out"),
+            ({"status": "completed", "conclusion": "skipped"}, "FAILED", "skipped"),
+            ({"status": "completed", "conclusion": ""}, "FAILED", ""),
+            ({"status": "something-new"}, "BUILDING", ""),
+            ({}, "BUILDING", ""),
+        ]
+        for body, expected_status, expected_error in cases:
+            pipeline, transport = self._pipeline(body=dict(body, html_url=self.RUN_URL))
+            result = pipeline.poll_once(self._request(), 987)
+            self.assertEqual(result.status, expected_status, body)
+            self.assertEqual(result.workflow_run_id, 987, body)
+            self.assertEqual(result.run_url, self.RUN_URL, body)
+            self.assertEqual(result.error, expected_error, body)
+            self.assertEqual(is_terminal(result.status),
+                             expected_status in ("SUCCESS", "FAILED", "CANCELLED", "TIMEOUT"), body)
+            self.assertEqual(len(transport.calls), 1, body)
+            method, url, headers, payload, timeout = transport.calls[0]
+            self.assertEqual(method, "GET")
+            self.assertEqual(url, "https://api.github.com/repos/narcionv-dev/kkabi-remote-web/actions/runs/987")
+            self.assertIsNone(payload)
+            self.assertEqual(timeout, 20)
+            self.assertEqual(headers["Authorization"], f"Bearer {GITHUB_SECRET}")
+
+        # enabled: false(또는 정확히 True 가 아닌 값) — fail-closed, 네트워크 호출 0건
+        for config in ({}, {"enabled": False}, {"enabled": 1}, {"enabled": "true"}):
+            pipeline, transport = self._pipeline(body={"status": "queued"}, config=config)
+            self.assertFalse(pipeline.enabled)
+            with self.assertRaises(BuildPipelineError):
+                pipeline.poll_once(self._request(), 987)
+            self.assertEqual(transport.calls, [], config)
+
+        # GITHUB_TOKEN 없음 · transport 없음 — 호출 전 거부
+        pipeline, transport = self._pipeline(body={"status": "queued"}, token=False)
+        with self.assertRaises(BuildPipelineError):
+            pipeline.poll_once(self._request(), 987)
+        self.assertEqual(transport.calls, [])
+        pipeline = BuildPipeline(env={"GITHUB_TOKEN": GITHUB_SECRET}, config={"enabled": True})
+        with self.assertRaises(BuildPipelineError):
+            pipeline.poll_once(self._request(), 987)
+
+        # 잘못된 run_id — bool/0/음수/문자열/실수/None 은 거부하고 네트워크 호출 없음
+        for bad in (True, False, 0, -1, -987, "987", "1", 9.7, None, [1]):
+            pipeline, transport = self._pipeline(body={"status": "queued"})
+            with self.assertRaises(BuildPipelineError, msg=repr(bad)):
+                pipeline.poll_once(self._request(), bad)
+            self.assertEqual(transport.calls, [], repr(bad))
+
+        # 잘못된 저장소 형식 — 빈 조각 · 다중 슬래시 · 경로 이동 · 공백/개행 · 쿼리/조각 주입
+        for bad in ("", "bad", "/repo", "owner/", "a/b/c", "a/../b", "a b/c", "owner/repo\nX-Injected: 1",
+                    "owner/repo?per_page=1", "owner/repo#frag", "owner\t/repo"):
+            pipeline, transport = self._pipeline(body={"status": "queued"})
+            with self.assertRaises(BuildPipelineError, msg=repr(bad)):
+                pipeline.poll_once(self._request(repo=bad), 987)
+            self.assertEqual(transport.calls, [], repr(bad))
+
+        # run 응답이 dict 가 아니면 거부
+        for body in ([], "string", 3):
+            pipeline, transport = self._pipeline(body=body)
+            with self.assertRaises(BuildPipelineError, msg=repr(body)):
+                pipeline.poll_once(self._request(), 987)
+            self.assertEqual(len(transport.calls), 1)
+
+        # 3xx 리다이렉트 · 4xx · 5xx — 전부 오류(성공 위장 금지) + 토큰 무노출
+        for status in (301, 302, 304, 307, 403, 404, 500):
+            pipeline, transport = self._pipeline(
+                body={"status": "completed", "conclusion": "success"}, status=status)
+            with self.assertRaises(BuildPipelineError) as ctx:
+                pipeline.poll_once(self._request(), 987)
+            self.assertIn(f"HTTP {status}", str(ctx.exception))
+            self.assertNotIn(GITHUB_SECRET, str(ctx.exception))
+            self.assertEqual(len(transport.calls), 1)
+
+        # 네트워크 예외 · 비JSON 응답 — 오류 메시지에 토큰 미노출
+        pipeline, _ = self._pipeline(exc=RuntimeError("boom " + GITHUB_SECRET))
+        with self.assertRaises(BuildPipelineError) as ctx:
+            pipeline.poll_once(self._request(), 987)
+        self.assertIn("네트워크 오류", str(ctx.exception))
+        self.assertNotIn(GITHUB_SECRET, str(ctx.exception))
+        pipeline, _ = self._pipeline(body=ValueError("not json " + GITHUB_SECRET))
+        with self.assertRaises(BuildPipelineError) as ctx:
+            pipeline.poll_once(self._request(), 987)
+        self.assertIn("JSON", str(ctx.exception))
+        self.assertNotIn(GITHUB_SECRET, str(ctx.exception))
 
 if __name__ == "__main__":
     unittest.main()
