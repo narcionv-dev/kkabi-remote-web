@@ -86,6 +86,12 @@ DEFAULT_ALLOWED_URL_HOSTS: Tuple[str, ...] = (
     "narcion-spec.github.io", "narcionv-dev.github.io",
 )
 # §4-1 민감정보 패턴 — 이름만 보고하고 실제 값은 절대 출력하지 않는다.
+# 값 자리(literal)만 본다 — 타입 표기(`Optional[str]`)·속성/호출식(`self.env.get(...)`)은 오탐.
+_SECRET_VALUE = (r"(?:['\"][A-Za-z0-9._\-+/=]{8,}['\"]?"
+                 r"|[A-Za-z0-9_\-+/]{8,}(?:\.[A-Za-z0-9_\-+/]{8,})+"
+                 r"|[A-Za-z0-9_\-+/]{8,})(?![\w(\[])")
+_SECRET_PASSWORD_VALUE = (r"(?:['\"][^\s'\"]{4,}['\"]?"
+                          r"|[A-Za-z0-9_\-+/=!@#$%^&*]{4,})(?![\w(\[.])")
 SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("AWS_ACCESS_KEY", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
@@ -95,11 +101,11 @@ SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("TELEGRAM_BOT_TOKEN", re.compile(r"(?i)\bTELEGRAM_BOT_TOKEN\b\s*[:=]\s*['\"]?\d{5,}:[A-Za-z0-9_-]{10,}")),
     ("TELEGRAM_BOT_TOKEN", re.compile(r"(?<![A-Za-z0-9_])bot\d{5,}:[A-Za-z0-9_-]{10,}")),
-    ("API_KEY", re.compile(r"(?i)\b(?:api[_-]?key|apikey|GITHUB_TOKEN|TELEGRAM_BOT_TOKEN)\b\s*[:=]\s*['\"]?[A-Za-z0-9._\-+/=]{8,}")),
-    ("SECRET", re.compile(r"(?i)\b(?:secret|client[_-]?secret|PRIVATE_KEY)\b\s*[:=]\s*['\"]?[A-Za-z0-9._\-+/=]{8,}")),
-    ("TOKEN", re.compile(r"(?i)\b(?:token|access[_-]?token|refresh[_-]?token)\b\s*[:=]\s*['\"]?[A-Za-z0-9._\-+/=]{8,}")),
-    ("PASSWORD", re.compile(r"(?i)\b(?:password|passwd|pwd)\b\s*[:=]\s*['\"]?[^\s'\"]{4,}")),
-    ("AUTHORIZATION", re.compile(r"(?i)\bauthorization\b\s*[:=]\s*['\"]?(?:bearer|basic|token)?\s*[A-Za-z0-9._\-+/=]{8,}")),
+    ("API_KEY", re.compile(r"(?i)\b(?:api[_-]?key|apikey|GITHUB_TOKEN|TELEGRAM_BOT_TOKEN)\b\s*[:=]\s*" + _SECRET_VALUE)),
+    ("SECRET", re.compile(r"(?i)\b(?:secret|client[_-]?secret|PRIVATE_KEY)\b\s*[:=]\s*" + _SECRET_VALUE)),
+    ("TOKEN", re.compile(r"(?i)\b(?:token|access[_-]?token|refresh[_-]?token)\b\s*[:=]\s*" + _SECRET_VALUE)),
+    ("PASSWORD", re.compile(r"(?i)\b(?:password|passwd|pwd)\b\s*[:=]\s*" + _SECRET_PASSWORD_VALUE)),
+    ("AUTHORIZATION", re.compile(r"(?i)\bauthorization\b\s*[:=]\s*(?:bearer|basic|token)?\s*" + _SECRET_VALUE)),
     ("BEARER", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]{10,}")),
 )
 # §4-2 위험 코드 패턴 — 신규 추가 라인에서 엄격 차단
@@ -1229,7 +1235,8 @@ def security_block_message(findings: Sequence[Dict[str, Any]]) -> str:
     first = findings[0]
     category = first.get("category")
     if category == "secret":
-        detail = "Potential secret detected."
+        names = first.get("patterns") or []
+        detail = "Potential secret detected." + (f" [{_short(', '.join(names), 60)}]" if names else "")
     elif category == "external_url":
         hosts = first.get("hosts") or []
         detail = "Unknown external URL detected" + (f": {_short(', '.join(hosts), 80)}" if hosts else ".")
