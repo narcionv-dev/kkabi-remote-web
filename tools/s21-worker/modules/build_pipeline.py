@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""modules/build_pipeline.py — GitHub Actions APK 빌드 파이프라인 (PR-1 스켈레톤).
+
+설계 원문(S21-WORKER APK AUTOMATION) §3 · §5 · §33 · §40 대응. 기본 비활성(enabled=false) · fail-closed.
+- 상태: QUEUED → RUNNING → TESTING → BUILDING → SUCCESS | FAILED | CANCELLED | TIMEOUT
+- PR-1 에서는 상태 상수 · 설정 검증 · 백오프/종료 판정 · 결과 dataclass · 미구현 껍데기 메서드만 둔다.
+  GitHub API 호출(trigger/poll) · artifact 검증 · telegram 문구는 후속 PR 에서 채운다.
+- 기존 mini_coder 의 transport · make_redactor 구조를 그대로 따른다.
+- 이 모듈은 아직 worker.py 에서 import 되지 않는다(기존 동작 변경 0 · 네트워크 요청 0).
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, Optional, Sequence
+
+try:  # 패키지로 import 될 때와 최상위 모듈로 import 될 때 모두 지원
+    from .formatting import make_redactor
+except ImportError:  # pragma: no cover
+    from modules.formatting import make_redactor
+
+VERSION = "0.1.0-skeleton"
+BUILD_STATUSES = ("QUEUED", "RUNNING", "TESTING", "BUILDING", "SUCCESS", "FAILED", "CANCELLED", "TIMEOUT")
+TERMINAL_BUILD_STATUSES = frozenset({"SUCCESS", "FAILED", "CANCELLED", "TIMEOUT"})
+DEFAULT_POLL_SCHEDULE = (10, 20, 30, 60)   # §40: 10 → 20 → 30 → 60초, 이후 60초 유지
+DEFAULT_TIMEOUT_SECONDS = 30 * 60          # §33: 기본 30분 → TIMEOUT
+DEFAULT_ARTIFACT_RETENTION_DAYS = 7        # §6: 5~7일
+BUILD_MODES = ("fast", "normal", "full")
+DEFAULT_BUILD_CONFIG: Dict[str, Any] = {
+    "enabled": False,                      # 옵트인 — 기본 false(기존 동작 유지)
+    "workflow_file": "android-build.yml",
+    "mode": "normal",
+    "poll_schedule_seconds": list(DEFAULT_POLL_SCHEDULE),
+    "timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
+    "artifact_retention_days": DEFAULT_ARTIFACT_RETENTION_DAYS,
+}
+
+
+class BuildPipelineError(Exception):
+    """빌드 파이프라인 거부·미구현 오류 — 비밀값을 메시지에 담지 않는다."""
+
+
+@dataclass
+class BuildRequest:
+    repo: str
+    branch: str
+    pr_number: Optional[int] = None
+    commit_sha: str = ""
+    mode: str = "normal"
+
+
+@dataclass
+class BuildResult:
+    status: str = "QUEUED"
+    workflow_run_id: Optional[int] = None
+    run_url: str = ""
+    apk_name: str = ""
+    apk_size: int = 0
+    sha256: str = ""
+    artifact_url: str = ""
+    error: str = ""
+
+
+def _clamp_int(value: Any, default: int, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return max(low, min(int(value), high))
+
+
+def build_settings(config: Any) -> Dict[str, Any]:
+    """config(또는 build_pipeline 섹션) → 검증된 설정. `enabled` 는 정확히 True 일 때만 켜진다."""
+    section = config if isinstance(config, dict) else {}
+    if isinstance(section.get("build_pipeline"), dict):
+        section = section["build_pipeline"]
+    settings = dict(DEFAULT_BUILD_CONFIG)
+    settings["enabled"] = section.get("enabled") is True
+    wf = section.get("workflow_file")
+    if isinstance(wf, str) and wf.strip().endswith(".yml") and "/" not in wf and ".." not in wf:
+        settings["workflow_file"] = wf.strip()
+    mode = str(section.get("mode") or "").strip().lower()
+    settings["mode"] = mode if mode in BUILD_MODES else "normal"
+    schedule: Sequence[Any] = section.get("poll_schedule_seconds") or ()
+    if isinstance(schedule, (list, tuple)) and schedule:
+        cleaned = [max(1, min(int(s), 600)) for s in schedule if isinstance(s, (int, float))
+                   and not isinstance(s, bool) and s > 0]
+        if cleaned:
+            settings["poll_schedule_seconds"] = cleaned
+    settings["timeout_seconds"] = _clamp_int(section.get("timeout_seconds"),
+                                               DEFAULT_TIMEOUT_SECONDS, 60, 120 * 60)
+    settings["artifact_retention_days"] = _clamp_int(section.get("artifact_retention_days"),
+                                                      DEFAULT_ARTIFACT_RETENTION_DAYS, 1, 30)
+    return settings
+
+
+def is_terminal(status: Any) -> bool:
+    return status in TERMINAL_BUILD_STATUSES
+
+
+def next_poll_delay(attempt: Any, schedule: Sequence[int] = DEFAULT_POLL_SCHEDULE) -> float:
+    """attempt(0부터) → 지연 초. 스케줄을 넘으면 마지막 값 유지(무한 대기 아님)."""
+    steps = list(schedule) or list(DEFAULT_POLL_SCHEDULE)
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
+        attempt = 0
+    return float(steps[min(attempt, len(steps) - 1)])
+
+
+def remaining_seconds(started_at: float, now: float,
+                      timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS) -> float:
+    """남은 대기 시간(초). 0 이하면 TIMEOUT 판정."""
+    return max(0.0, float(timeout_seconds) - max(0.0, float(now) - float(started_at)))
+
+
+class BuildPipeline:
+    """APK 빌드 파이프라인 껍데기 — 모든 외부 동작은 후속 PR 에서 구현한다."""
+
+    def __init__(self, env: Optional[Dict[str, Any]] = None, config: Any = None, *,
+                 transport: Any = None, now_fn: Optional[Callable[[], float]] = None,
+                 sleep_fn: Optional[Callable[[float], None]] = None,
+                 log: Optional[Callable[[str], None]] = None, api_base: str = "https://api.github.com") -> None:
+        self.env: Dict[str, Any] = dict(env or {})
+        self.settings = build_settings(config)
+        self.transport = transport
+        self.now_fn = now_fn or time.time
+        self.sleep_fn = sleep_fn or time.sleep
+        self.log = log or (lambda msg: None)
+        self.api_base = str(api_base or "https://api.github.com").rstrip("/")
+        self.redactor = make_redactor(self.env)
+        token = str(self.env.get("GITHUB_TOKEN") or "").strip()
+        if token:
+            self.redactor.add(token)
+
+    @property
+    def enabled(self) -> bool:
+        return self.settings["enabled"] is True
+
+    def trigger(self, request: BuildRequest) -> BuildResult:
+        """TODO(PR-2): workflow_dispatch 실행 후 run id·run URL 확인."""
+        raise BuildPipelineError("build_pipeline 스켈레톤: trigger 미구현 (PR-2)")
+
+    def poll_once(self, request: BuildRequest, run_id: int) -> BuildResult:
+        """TODO(PR-2): workflow run 상태 1회 조회 → BUILDING/TESTING/SUCCESS/FAILED 매핑."""
+        raise BuildPipelineError("build_pipeline 스켈레톤: poll_once 미구현 (PR-2)")
+
+    def wait(self, request: BuildRequest, *, on_update: Any = None) -> BuildResult:
+        """TODO(PR-2): trigger → poll_once 를 next_poll_delay 로 반복, timeout_seconds 초과 시 TIMEOUT."""
+        raise BuildPipelineError("build_pipeline 스켈레톤: wait 미구현 (PR-2)")
+
+    def validate_artifact(self, result: BuildResult) -> BuildResult:
+        """TODO(PR-3): APK 존재 · 크기>0 · .apk 확장자 · 예상 경로 · SHA-256 검증."""
+        raise BuildPipelineError("build_pipeline 스켈레톤: validate_artifact 미구현 (PR-3)")
+
+    def format_result(self, result: BuildResult) -> str:
+        """TODO(PR-4): 텔레그램 결과 요약 문구(SecretRedactor 마스킹)."""
+        raise BuildPipelineError("build_pipeline 스켈레톤: format_result 미구현 (PR-4)")
