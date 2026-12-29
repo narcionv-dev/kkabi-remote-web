@@ -10,7 +10,7 @@ from pathlib import Path
 from modules.formatting import make_redactor
 from modules.task_state import (
     ALLOWED_TRANSITIONS, TERMINAL_STATUSES, TaskStateError, TaskStateStore,
-    TASK_STATUSES, default_state, validate_transition,
+    TASK_STATUSES, default_state, resume_action, validate_transition,
 )
 
 GITHUB_SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
@@ -108,6 +108,19 @@ class TaskStateTests(unittest.TestCase):
         self.assertIn("***", task["description"])
         self.assertIn("***", task["history"][1]["note"])
         self.assertIn("***", task["error"])
+
+
+class TaskStateResumeTests(unittest.TestCase):
+    def test_resume_action_mapping(self):
+        self.assertEqual(resume_action(None), "none")
+        self.assertEqual(resume_action({"status": "SUCCESS"}), "none")
+        self.assertEqual(resume_action({"status": "BUILDING", "run_id": 55}), "poll")
+        self.assertEqual(resume_action({"status": "BUILDING", "run_id": None}), "trigger")
+        self.assertEqual(resume_action({"status": "TESTING", "run_id": True}), "trigger")
+        self.assertEqual(resume_action({"status": "PR_CREATED"}), "trigger")
+        self.assertEqual(resume_action({"status": "PLANNED"}), "code")
+        self.assertEqual(resume_action({"status": "FAILED"}), "code")
+        self.assertEqual(resume_action({"status": "WHAT"}), "none")
 
 
 if __name__ == "__main__":
