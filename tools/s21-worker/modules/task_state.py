@@ -68,6 +68,25 @@ def default_state() -> Dict[str, Any]:
     return {"version": 1, "tasks": {}}
 
 
+def resume_action(task: Any) -> str:
+    """재시작 후 이어갈 동작을 돌려준다(§39 crash recovery)."""
+    if not isinstance(task, dict):
+        return "none"
+    status = task.get("status")
+    if status in TERMINAL_STATUSES:
+        return "none"
+    if status in ("BUILDING", "TESTING"):
+        run_id = task.get("run_id")
+        if isinstance(run_id, int) and not isinstance(run_id, bool) and run_id > 0:
+            return "poll"
+        return "trigger"
+    if status == "PR_CREATED":
+        return "trigger"
+    if status in ("PLANNED", "CODING", "PATCHED", "VALIDATED", "FAILED", "RETRYING"):
+        return "code"
+    return "none"
+
+
 def validate_transition(current: Any, new: Any) -> str:
     """허용된 상태 전이인지 검증하고 new 를 돌려준다(실패 시 TaskStateError)."""
     if current not in TASK_STATUSES:
