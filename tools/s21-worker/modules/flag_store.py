@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """modules/flag_store.py — 텔레그램 `/flag` 안전 플래그 저장소.
 
-- **명시적 allowlist 의 boolean 플래그 5종만** 조회·변경할 수 있다.
+- **명시적 allowlist 의 boolean 플래그 6종만** 조회·변경할 수 있다.
   - `junior_news.html_enabled`        → `modules.junior_news.html_enabled`
   - `junior_news.dry_run`             → `modules.junior_news.dry_run`
   - `giveaway_watch.enabled`          → `modules.giveaway_watch.enabled`
   - `mini_coder.self_improve.enabled` → `modules.mini_coder.self_improve.enabled`
   - `issue_queue.enabled`             → `issue_queue.enabled` (s21-task Issue 큐 ON/OFF)
+  - `mini_coder.allow_ai_office`      → `mini_coder.allow_ai_office` (기본 false ·
+    ON 이면 런타임 `mini_coder.allowed_repos["ai-office"] = "narcionv-dev/ai-office"` 1개만 보강)
 - 숫자 플래그 `mini_coder.max_tasks_per_day` (1탭 5↔20 토글)만 별도 allowlist 로 변경할 수 있다.
   값은 아래 허용 상수 `LIMIT_VALUES = (5, 20)` 만 가능 — 그 밖의 숫자 입력은 전부 거부한다.
 - `auto_merge` · `allowed_repos` · `allow_hosts` · `telegram` · API 키·토큰·경로·명령어·비밀값·
@@ -28,6 +30,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 # s21-task Issue 큐 ON/OFF — config.json 최상위 `issue_queue.enabled` (기본 false · opt-in).
 ISSUE_QUEUE_FLAG_KEY = "issue_queue.enabled"
+# 미니 코더 ai-office 저장소 허용 ON/OFF — config.json `mini_coder.allow_ai_office` (기본 false).
+# 토글은 아래 고정 alias 1개만 런타임 `allowed_repos` 에 보강/제거한다(원문 config.json 의 allowed_repos 는 불변).
+AI_OFFICE_FLAG_KEY = "mini_coder.allow_ai_office"
+AI_OFFICE_ALIAS = "ai-office"
+AI_OFFICE_REPO = "narcionv-dev/ai-office"
 # 허용 플래그 → config.json 안의 고정 경로. 여기 없는 키는 전부 거부한다.
 # ※ real config.json 에서는 `mini_coder` 섹션이 최상위(`mini_coder`)에 있고 MiniCoder 도 거기를 읽는다.
 #   `modules.mini_coder` 아래에 두는 예전/별칭 배치는 둘째 경로로 함께 지원한다.
@@ -37,6 +44,8 @@ FLAG_ALLOWLIST: Dict[str, Tuple[str, ...]] = {
     "giveaway_watch.enabled": ("modules", "giveaway_watch", "enabled"),
     "mini_coder.self_improve.enabled": ("mini_coder", "self_improve", "enabled"),
     ISSUE_QUEUE_FLAG_KEY: ("issue_queue", "enabled"),
+    # mini_coder 저장소 허용 토글 — boolean 1개만 저장하고 allowed_repos 보강은 런타임에서 파생.
+    AI_OFFICE_FLAG_KEY: ("mini_coder", "allow_ai_office"),
 }
 # 예전 배치 경로 — config 에 이미 존재할 때만 같이 읽고 같이 갱신한다(없는 경로는 새로 만들지 않음).
 FLAG_LEGACY_PATHS: Dict[str, Tuple[str, ...]] = {
@@ -193,6 +202,57 @@ def read_limit(config: Any, key: str = LIMIT_FLAG_KEY) -> Optional[int]:
         if isinstance(value, int) and not isinstance(value, bool):
             return value
     return None
+
+
+def _repo_target(entry: Any) -> str:
+    """allowed_repos 항목(str 또는 dict)이 가리키는 repo 문자열 — 형식이 아니면 ""."""
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, dict) and isinstance(entry.get("repo"), str):
+        return entry["repo"].strip()
+    return ""
+
+
+def apply_ai_office_repo(config: Any, enabled: bool, *, persisted: Any = None) -> str:
+    """`mini_coder.allow_ai_office` 토글을 config 사본의 `mini_coder.allowed_repos` 에 반영.
+
+    - ON: `ai-office` alias 가 없으면 문자열 `"narcionv-dev/ai-office"` 를 추가한다.
+      이미 값이 있으면(사용자 지정 repo·dict 항목) 덮어쓰지 않고 그대로 존중한다.
+    - OFF: 이 토글이 넣을 수 있는 값(문자열 `"narcionv-dev/ai-office"`)과 정확히 같고,
+      원문 config.json(`persisted`)의 allowed_repos 에 `ai-office` 키가 없을 때만 제거한다.
+      사용자가 직접 둔 alias·다른 값은 건드리지 않는다.
+    반환: "added" | "present" | "kept" | "removed" | "absent" (감사·로그용 상태 문자열).
+    """
+    if not isinstance(config, dict):
+        return "absent"
+    section = config.get("mini_coder")
+    repos = section.get("allowed_repos") if isinstance(section, dict) else None
+    if not isinstance(repos, dict):
+        repos = None
+    if enabled is True:
+        if repos is None:
+            if not isinstance(section, dict):
+                section = {}
+                config["mini_coder"] = section
+            repos = {}
+            section["allowed_repos"] = repos
+        if AI_OFFICE_ALIAS in repos:
+            return "present" if _repo_target(repos[AI_OFFICE_ALIAS]) == AI_OFFICE_REPO else "kept"
+        repos[AI_OFFICE_ALIAS] = AI_OFFICE_REPO
+        return "added"
+    if repos is None or AI_OFFICE_ALIAS not in repos:
+        return "absent"
+    persisted_repos = None
+    if isinstance(persisted, dict):
+        p_section = persisted.get("mini_coder")
+        if isinstance(p_section, dict):
+            persisted_repos = p_section.get("allowed_repos")
+    if isinstance(persisted_repos, dict) and AI_OFFICE_ALIAS in persisted_repos:
+        return "kept"
+    if repos.get(AI_OFFICE_ALIAS) != AI_OFFICE_REPO:
+        return "kept"
+    repos.pop(AI_OFFICE_ALIAS, None)
+    return "removed"
 
 
 def atomic_write_text(path: Path, text: str) -> None:
