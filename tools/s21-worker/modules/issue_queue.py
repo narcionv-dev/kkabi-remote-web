@@ -145,6 +145,22 @@ def _valid_label(value: Any, default: str) -> str:
     return default
 
 
+def _safe_state_file(value: Any) -> str:
+    """state_file 은 상대 경로만 허용한다 — 절대경로·드라이브·`..` 탈출·NUL·빈 값은 거부(기본 경로 사용)."""
+    if not isinstance(value, str) or "\x00" in value:
+        return ""
+    candidate = value.strip()[:300]
+    if not candidate:
+        return ""
+    if os.path.isabs(candidate) or candidate.startswith(("/", "\\")):
+        return ""
+    if len(candidate) >= 2 and candidate[0].isalpha() and candidate[1] == ":":
+        return ""
+    if ".." in candidate.replace("\\", "/").split("/"):
+        return ""
+    return candidate
+
+
 def build_settings(config: Any) -> Dict[str, Any]:
     """config → 검증된 설정. `enabled` 는 정확히 True 일 때만 켜진다. 32KB 상한은 설정으로도 못 올린다."""
     section = _config_section(config)
@@ -178,9 +194,7 @@ def build_settings(config: Any) -> Dict[str, Any]:
     settings["max_body_bytes"] = _clamp_int(section.get("max_body_bytes"),
                                             MAX_BODY_BYTES, 1, MAX_BODY_BYTES)
     settings["per_page"] = _clamp_int(section.get("per_page"), 20, 1, 100)
-    state_file = section.get("state_file")
-    if isinstance(state_file, str) and "\x00" not in state_file:
-        settings["state_file"] = state_file.strip()[:300]
+    settings["state_file"] = _safe_state_file(section.get("state_file"))
     return settings
 
 
