@@ -65,6 +65,7 @@ from modules.kakao_place import KakaoPlaceModule
 from modules.mark_diff import MarkDiffModule
 from modules.mark_watch import MarkWatchModule
 from modules.mini_coder import ALIAS_PATTERN, MiniCoder
+from modules.mini_coder import build_settings as build_mini_coder_settings
 from modules.notion_watcher import NotionWatcherModule
 from modules.rate_watch import RateWatchModule
 from modules.self_update import SelfUpdate
@@ -141,6 +142,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "mini_coder": {
         "enabled": False,
         "allowed_repos": {},
+        # /flag ai-office 1탭 토글 — 기본 false(보수적). ON 이면 런타임 allowed_repos 에 ai-office 1개만 보강.
+        "allow_ai_office": False,
         "allowed_path_prefixes": [],
         "max_files": 5,
         "max_patch_bytes": 16384,
@@ -1168,9 +1171,16 @@ class Worker:
     def _menu_payload(self) -> Tuple[str, Dict[str, Any]]:
         return telegram_bot.MENU_TEXT, telegram_bot.build_menu_keyboard(self._menu_states())
 
+    def _read_flag_value(self, key: str) -> Optional[bool]:
+        """유효 config 기준 boolean 플래그 값 — ai-office 토글은 미설정도 기본 false 로 본다."""
+        value = flag_store.read_flag(self.config, key)
+        if value is None and key == flag_store.AI_OFFICE_FLAG_KEY:
+            return False
+        return value
+
     def _flag_values(self) -> Dict[str, Any]:
-        """1탭 플래그 버튼 라벨용 안전 플래그 5종 + 일일 한도 현재값 (미설정은 None)."""
-        values: Dict[str, Any] = {key: flag_store.read_flag(self.config, key)
+        """1탭 플래그 버튼 라벨용 안전 플래그 6종 + 일일 한도 현재값 (미설정은 None)."""
+        values: Dict[str, Any] = {key: self._read_flag_value(key)
                                   for key in flag_store.FLAG_KEYS}
         values[flag_store.LIMIT_FLAG_KEY] = flag_store.read_limit(self.config)
         return values
@@ -1317,7 +1327,7 @@ class Worker:
     def _flag_list_text(self) -> str:
         lines = [f"🚩 안전 플래그 ({len(flag_store.FLAG_KEYS)}종 · allowlist + 일일한도)"]
         for key in flag_store.FLAG_KEYS:
-            lines.append(f"- {key} = {flag_store.format_bool(flag_store.read_flag(self.config, key))}")
+            lines.append(f"- {key} = {flag_store.format_bool(self._read_flag_value(key))}")
         lines.append(f"- {flag_store.LIMIT_FLAG_KEY} = "
                      f"{flag_store.format_limit(flag_store.read_limit(self.config))}")
         lines.append("변경: /flag <키> on|off")
@@ -1361,10 +1371,39 @@ class Worker:
                 if not isinstance(si, dict):
                     return False
                 si["enabled"] = bool(value)
+            if key == flag_store.AI_OFFICE_FLAG_KEY:
+                return self._apply_ai_office_repo_runtime(value is True)
             return True
         except Exception as exc:
             self.log(f"[WARN] /flag runtime apply failed: {type(exc).__name__}")
             return False
+
+    def _apply_ai_office_repo_runtime(self, enabled: bool) -> bool:
+        """`mini_coder.allow_ai_office` → 런타임 config · MiniCoder.settings 의 allowed_repos 반영.
+
+        config.json 원문의 allowed_repos 는 건드리지 않는다(저장은 boolean 1개만).
+        - ON: `ai-office` alias 가 없을 때만 `narcionv-dev/ai-office` 보강(기존 alias·값 불변).
+        - OFF: 이 토글이 넣을 수 있는 값일 때만 제거(사용자가 config.json 에 둔 값은 유지).
+        """
+        try:
+            persisted = self.flag_store.load_config_document()
+        except flag_store.FlagError:
+            persisted = {}
+        state = flag_store.apply_ai_office_repo(self.config, enabled, persisted=persisted)
+        base_state = state
+        if self.config is not self._base_config:
+            base_state = flag_store.apply_ai_office_repo(
+                self._base_config, enabled, persisted=persisted)
+        settings = getattr(self.mini_coder, "settings", None)
+        if isinstance(settings, dict):
+            try:
+                rebuilt = build_mini_coder_settings(self.config)
+            except Exception as exc:
+                self.log(f"[WARN] /flag ai-office settings failed: {type(exc).__name__}")
+                return False
+            settings["allowed_repos"] = dict(rebuilt.get("allowed_repos") or {})
+        self.log(f"[INFO] /flag ai-office repo enabled={enabled} state={state} base={base_state}")
+        return True
 
     def _apply_issue_queue_runtime(self, enabled: bool) -> bool:
         """Issue 큐 ON/OFF 를 즉시 반영 — OFF 는 폴링 중단, ON 은 fail-closed 초기화."""
@@ -1619,21 +1658,29 @@ class Worker:
                 if name in self.modules and isinstance(value, bool)}
 
     def _restore_persisted_flag_overrides(self) -> None:
-        """flag_store(config.json) 에 저장된 `issue_queue.enabled` 를 시작 시 되살린다.
+        """flag_store(config.json) 에 저장된 `issue_queue.enabled` · `mini_coder.allow_ai_office` 를 시작 시 되살린다.
 
         호출자가 넘긴 config 사본이 오래됐어도 재시작 후 /flag 로 고른 ON/OFF 를 유지한다.
         config.json 이 없거나 깨졌거나 값이 boolean 이 아니면 아무 것도 바꾸지 않는다.
+        ai-office 토글 OFF 복원 시에는 config.json 의 allowed_repos 를 건드리지 않는다(사용자 값 존중).
         """
         try:
             doc = self.flag_store.load_config_document()
         except flag_store.FlagError:
             return
         value = flag_store.read_flag(doc, flag_store.ISSUE_QUEUE_FLAG_KEY)
-        if not isinstance(value, bool):
+        ai_value = flag_store.read_flag(doc, flag_store.AI_OFFICE_FLAG_KEY)
+        if not isinstance(value, bool) and not isinstance(ai_value, bool):
             return
         base = copy.deepcopy(self._base_config)
-        for path_tuple in flag_store.resolve_update_paths(base, flag_store.ISSUE_QUEUE_FLAG_KEY):
-            flag_store.set_path_value(base, path_tuple, value)
+        if isinstance(value, bool):
+            for path_tuple in flag_store.resolve_update_paths(base, flag_store.ISSUE_QUEUE_FLAG_KEY):
+                flag_store.set_path_value(base, path_tuple, value)
+        if isinstance(ai_value, bool):
+            for path_tuple in flag_store.resolve_update_paths(base, flag_store.AI_OFFICE_FLAG_KEY):
+                flag_store.set_path_value(base, path_tuple, ai_value)
+            if ai_value is True:
+                flag_store.apply_ai_office_repo(base, True, persisted=doc)
         self._base_config = base
 
     def _apply_effective_config(self) -> None:
