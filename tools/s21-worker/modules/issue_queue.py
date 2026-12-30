@@ -18,7 +18,8 @@
 4. **`ETag` / `If-None-Match` 조건부 폴링**: 저장된 ETag 로 조건부 GET, `304 Not Modified` 면
    추가 요청·처리 없이 no-op. ETag 는 설정된 상태 파일에 원자적으로 저장한다.
 
-이 모듈은 아직 `worker.py` 에서 import 되지 않는다(기본 비활성 · 네트워크 요청 0).
+`worker.py` 는 `issue_queue.enabled=true` 일 때만 이 모듈을 초기화·폴링한다
+(기본 비활성 · 네트워크 요청 0).
 """
 
 from __future__ import annotations
@@ -70,8 +71,11 @@ LOGIN_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,38}$")
 LABEL_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,50}$")
 STATE_VERSION = 1
 
+DEFAULT_POLL_INTERVAL_SECONDS = 60
 DEFAULT_QUEUE_CONFIG: Dict[str, Any] = {
     "enabled": False,
+    "repo": "",
+    "poll_interval_seconds": DEFAULT_POLL_INTERVAL_SECONDS,
     "task_label": TASK_LABEL,
     "running_label": RUNNING_LABEL,
     "done_label": DONE_LABEL,
@@ -147,6 +151,15 @@ def build_settings(config: Any) -> Dict[str, Any]:
     settings = dict(DEFAULT_QUEUE_CONFIG)
     settings["allowed_actors"] = list(DEFAULT_ALLOWED_ACTORS)
     settings["enabled"] = section.get("enabled") is True
+    raw_repo = section.get("repo")
+    settings["repo"] = ""
+    if isinstance(raw_repo, str) and raw_repo.strip():
+        try:
+            settings["repo"] = validate_repo(raw_repo)
+        except IssueQueueError:
+            settings["repo"] = ""
+    settings["poll_interval_seconds"] = _clamp_int(
+        section.get("poll_interval_seconds"), DEFAULT_POLL_INTERVAL_SECONDS, 10, 3600)
     settings["task_label"] = _valid_label(section.get("task_label"), TASK_LABEL)
     settings["running_label"] = _valid_label(section.get("running_label"), RUNNING_LABEL)
     settings["done_label"] = _valid_label(section.get("done_label"), DONE_LABEL)
@@ -218,17 +231,21 @@ def _norm_login(value: Any) -> str:
     return str(value or "").strip().lower()
 
 
-def _label_names(issue: Dict[str, Any]) -> List[str]:
-    out: List[str] = []
-    raw = issue.get("labels")
+def _label_list(raw: Any) -> List[str]:
+    """라벨 목록 응답([{"name": ...}] 또는 ["..."]) → 이름 목록."""
     if not isinstance(raw, list):
-        return out
+        return []
+    out: List[str] = []
     for item in raw:
         if isinstance(item, dict) and isinstance(item.get("name"), str):
             out.append(item["name"].strip())
         elif isinstance(item, str):
             out.append(item.strip())
     return [name for name in out if name]
+
+
+def _label_names(issue: Dict[str, Any]) -> List[str]:
+    return _label_list(issue.get("labels"))
 
 
 def _header(resp: Any, name: str) -> str:
@@ -413,19 +430,41 @@ class IssueQueue:
             last_actor = _norm_login(login)
         return last_actor
 
+    def _add_label(self, repo: str, number: int, label: str) -> bool:
+        """이슈에 라벨을 부착하고 응답에 그 라벨이 확인될 때만 True."""
+        _status, data, _resp = self._request(
+            "POST", f"/repos/{repo}/issues/{number}/labels", {"labels": [label]})
+        labels = _label_list(data)
+        return label.lower() in {name.lower() for name in labels}
+
     def _claim(self, repo: str, number: int) -> bool:
         """`s21-running` 라벨 부착으로 선점한다. 응답에 라벨이 확인될 때만 True."""
-        running = self.settings["running_label"]
-        _status, data, _resp = self._request(
-            "POST", f"/repos/{repo}/issues/{number}/labels", {"labels": [running]})
-        labels: List[str] = []
-        if isinstance(data, list):
-            for item in data:
-                if isinstance(item, dict) and isinstance(item.get("name"), str):
-                    labels.append(item["name"].strip())
-                elif isinstance(item, str):
-                    labels.append(item.strip())
-        return running.lower() in {name.lower() for name in labels}
+        return self._add_label(repo, number, self.settings["running_label"])
+
+    def finish_task(self, task: Any, *, success: bool) -> bool:
+        """선점한 작업에 결과 라벨(`s21-done`/`s21-failed`)을 부착한다.
+
+        비활성 · 잘못된 작업 · API 오류 · 응답 미확인은 모두 False(fail-closed).
+        """
+        if not self.enabled or not self.token:
+            return False
+        try:
+            repo = validate_repo(getattr(task, "repo", None))
+        except IssueQueueError:
+            return False
+        number = getattr(task, "issue_number", None)
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            return False
+        label = self.settings["done_label"] if success else self.settings["failed_label"]
+        try:
+            confirmed = self._add_label(repo, number, label)
+        except IssueQueueError as exc:
+            reason = self.redactor.redact(str(exc))[:200]
+            self.log(f"[WARN] issue_queue: label update failed: {reason}")
+            return False
+        if not confirmed:
+            self.log(f"[WARN] issue_queue: label unconfirmed: {repo}#{number}")
+        return confirmed
 
     # ------------------------------------------------------------------ 폴링
 

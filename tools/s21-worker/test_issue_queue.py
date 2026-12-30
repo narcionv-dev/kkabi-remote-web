@@ -7,6 +7,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from urllib import parse as urlparse
 
 import fakes
@@ -441,6 +442,57 @@ class IssueQueueTests(unittest.TestCase):
         self.assertEqual(result.task.issue_number, 1)
         self.assertEqual([p["number"] for p in self.gh.claim_posts], [1])
         self.assertFalse(any("/issues/2/" in c["path"] for c in self.gh.calls))
+
+    # ------------------------------------------------------------------ worker 배선용 설정 · 결과 라벨
+
+    def test_settings_repo_and_poll_interval_validation(self):
+        defaults = build_settings({})
+        self.assertEqual(defaults["repo"], "")
+        self.assertEqual(defaults["poll_interval_seconds"], 60)
+        self.assertEqual(build_settings({"repo": "narcionv-dev/s21-task-queue"})["repo"],
+                         "narcionv-dev/s21-task-queue")
+        for bad in ("../x", "a/b/c", "a b/c", "", "owner/repo?x=1", 123, None):
+            self.assertEqual(build_settings({"repo": bad})["repo"], "", str(bad))
+        self.assertEqual(build_settings({"poll_interval_seconds": 1})["poll_interval_seconds"], 10)
+        self.assertEqual(build_settings({"poll_interval_seconds": 99999})["poll_interval_seconds"], 3600)
+        self.assertEqual(build_settings({"poll_interval_seconds": "30"})["poll_interval_seconds"], 60)
+        self.assertEqual(build_settings({"poll_interval_seconds": True})["poll_interval_seconds"], 60)
+
+    def test_finish_task_adds_done_or_failed_label(self):
+        q = self.build()
+        result = q.poll_once(REPO)
+        self.assertEqual(result.status, "claimed")
+        task = result.task
+        self.assertTrue(q.finish_task(task, success=True))
+        self.assertEqual(self.gh.claim_posts[-1]["number"], 42)
+        self.assertEqual(self.gh.claim_posts[-1]["body"], {"labels": ["s21-done"]})
+        self.assertEqual(self.gh.claim_posts[-1]["headers"]["Authorization"], f"Bearer {TOKEN}")
+        self.assertTrue(q.finish_task(task, success=False))
+        self.assertEqual(self.gh.claim_posts[-1]["body"], {"labels": ["s21-failed"]})
+        self.assertNotIn(TOKEN, "\n".join(self.logs))
+
+    def test_finish_task_fail_closed_on_disabled_bad_task_or_api_error(self):
+        q = self.build()
+        result = q.poll_once(REPO)
+        self.assertEqual(result.status, "claimed")
+        task = result.task
+        posts_before = len(self.gh.claim_posts)
+        disabled = self.build({"enabled": False})
+        self.assertFalse(disabled.finish_task(task, success=True))
+        self.assertEqual(len(self.gh.claim_posts), posts_before)
+        for bad_task in (None, SimpleNamespace(repo="../x", issue_number=1),
+                         SimpleNamespace(repo=REPO, issue_number=0),
+                         SimpleNamespace(repo=REPO, issue_number=True),
+                         SimpleNamespace(repo=REPO, issue_number="42")):
+            self.assertFalse(q.finish_task(bad_task, success=True), repr(bad_task))
+        self.assertEqual(len(self.gh.claim_posts), posts_before)
+        self.gh.claim_fail = 500
+        self.assertFalse(q.finish_task(task, success=False))
+        self.assertNotIn(TOKEN, "\n".join(self.logs))
+        self.gh.claim_fail = None
+        self.gh.claim_returns = [{"name": "other"}]
+        self.assertFalse(q.finish_task(task, success=True))
+        self.assertFalse(self.build(env={}).finish_task(task, success=True))
 
 
 if __name__ == "__main__":
