@@ -23,7 +23,7 @@ import worker as worker_mod
 from modules import flag_store
 from modules.flag_store import FLAG_ALLOWLIST, ISSUE_QUEUE_FLAG_KEY, FlagError, FlagStore
 from telegram_bot import build_flag_keyboard, parse_flag_callback
-from worker import Worker
+from worker import Worker, load_worker_config
 
 TG_TOKEN = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
 GITHUB_TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
@@ -280,6 +280,39 @@ class IssueQueueFlagWorkerTests(unittest.TestCase):
         w3 = self.make_worker([], config=stale_on)
         self.assertIs(w3.config["issue_queue"]["enabled"], False)
         self.assertIsNone(w3.issue_queue)
+
+    def test_toggle_on_without_issue_queue_section_uses_default_repo_after_restart(self):
+        # S21 실제 시나리오: config.json 에 issue_queue 섹션 자체가 없음 → load_worker_config 가
+        # DEFAULT_CONFIG 의 기본 repo 로 deep-merge 하고, /flag ON 은 enabled 만 추가로 저장한다.
+        doc = copy.deepcopy(BASE_CONFIG)
+        doc.pop("issue_queue")
+        self.config_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.world = FlagWorld([[callback_update(1, "flag:4:on", cb_id="iq-on")]])
+        transport = fakes.FakeTransport(self.world.handler)
+        cfg = load_worker_config(self.config_path)
+        self.assertEqual(cfg["issue_queue"]["repo"], QUEUE_REPO)
+        w = Worker(cfg, self.env, self.base, modules={}, config_path=self.config_path,
+                   transport=transport, now_fn=lambda: self.now, sleep_fn=lambda s: None,
+                   log=self.logs.append)
+        self.assertEqual(w.poll_telegram(timeout=0), 1)
+        self.assertIs(self.read_config()["issue_queue"]["enabled"], True)
+        self.assertNotIn("repo", self.read_config()["issue_queue"])
+        self.assertIsNotNone(w.issue_queue)
+        self.assertIs(w.issue_queue.enabled, True)
+        self.assertEqual(w.issue_queue.settings["repo"], QUEUE_REPO)
+        summary = w.run_once(poll_telegram=False)
+        self.assertEqual(summary["issue_queue"]["status"], "no_task")
+        paths = [c["path"] for c in self.world.github_calls]
+        self.assertIn(f"/repos/{QUEUE_REPO}/issues", paths)
+        self.assertIn(f"/repos/{QUEUE_REPO}", paths)
+        # 재시작: config.json(enabled=true, repo 없음)을 새로 deep-merge 해도 같은 기본 repo 로 폴링된다.
+        self.world.batches = []
+        w2 = Worker(load_worker_config(self.config_path), self.env, self.base, modules={},
+                    config_path=self.config_path, transport=transport, now_fn=lambda: self.now + 120,
+                    sleep_fn=lambda s: None, log=self.logs.append)
+        self.assertIsNotNone(w2.issue_queue)
+        self.assertIs(w2.issue_queue.enabled, True)
+        self.assertEqual(w2.issue_queue.settings["repo"], QUEUE_REPO)
 
     def test_toggle_on_with_empty_or_invalid_repo_fails_closed_without_network(self):
         for repo in ("", "../evil", "bad/repo/extra"):
