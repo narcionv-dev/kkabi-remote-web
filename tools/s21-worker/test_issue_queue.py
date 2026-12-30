@@ -493,6 +493,9 @@ class IssueQueueTests(unittest.TestCase):
         self.gh.claim_returns = [{"name": "other"}]
         self.assertFalse(q.finish_task(task, success=True))
         self.assertFalse(self.build(env={}).finish_task(task, success=True))
+        self.gh.claim_fail = 302
+        self.assertFalse(q.finish_task(task, success=True))
+        self.assertNotIn(TOKEN, "\n".join(self.logs))
 
 
 if __name__ == "__main__":
