@@ -48,11 +48,13 @@ from security import SecretRedactor, SecurityError, collect_env_secrets, follow_
 try:
     from .base import Alert, BaseModule, ModuleConfigError, ModuleMetadata
     from .junior_news_html import (PublicHtmlError, apply_issue_to_repo_dir, check_public_html,
-                                   extract_issue_date, extract_issue_number, render_issue_html)
+                                   extract_issue_date, extract_issue_number, render_issue_html,
+                                   strip_private_info)
 except ImportError:  # pragma: no cover
     from modules.base import Alert, BaseModule, ModuleConfigError, ModuleMetadata
     from junior_news_html import (PublicHtmlError, apply_issue_to_repo_dir, check_public_html,
-                                  extract_issue_date, extract_issue_number, render_issue_html)
+                                  extract_issue_date, extract_issue_number, render_issue_html,
+                                  strip_private_info)
 
 VERSION = "0.1.0-draft"
 KST = timezone(timedelta(hours=9))
@@ -445,13 +447,14 @@ _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def clean_text(value: Any, *, max_length: int = MAX_TEXT) -> str:
-    """HTML 태그 제거·엔티티 복원·공백 정리·길이 제한. 결과는 '평문'이다."""
+    """HTML 태그 제거·엔티티 복원·개인정보 제거·공백 정리·길이 제한. 결과는 '평문'이다."""
     if not isinstance(value, str):
         return ""
     text = _TAG_RE.sub(" ", value)
     text = html.unescape(text)
     text = _TAG_RE.sub(" ", text)  # 엔티티로 숨은 태그(&lt;script&gt;)까지 제거
     text = _CTRL_RE.sub(" ", text)
+    text = strip_private_info(text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:max_length]
 
@@ -1375,15 +1378,18 @@ def build_draft_issue(date_str: str, items: Sequence[Dict[str, Any]], *, sources
                 "source_name": str(history_sample.get("source") or "내장 역사 샘플"),
             })
         for item in by_category.get(sid, []):
-            summary = item.get("summary") or item["title"]
-            articles.append({"headline": item["title"], "summary": summary, "body": summary,
+            headline = clean_text(item.get("title"), max_length=160)
+            summary = clean_text(item.get("summary") or headline, max_length=MAX_TEXT)
+            articles.append({"headline": headline, "summary": summary, "body": summary,
                              "source_urls": [item["link"]],
-                             "source_name": item.get("source_name", "")})
+                             "source_name": clean_text(item.get("source_name", ""), max_length=120)})
         sections.append({"id": sid, "name": name, "articles": articles})
 
     game_items = [
-        {"headline": item["title"], "summary": item.get("summary") or item["title"],
-         "source_url": item["link"], "source_name": item.get("source_name", "")}
+        {"headline": clean_text(item.get("title"), max_length=160),
+         "summary": clean_text(item.get("summary") or item.get("title"), max_length=MAX_TEXT),
+         "source_url": item["link"],
+         "source_name": clean_text(item.get("source_name", ""), max_length=120)}
         for item in by_category.get("game", [])
     ]
 

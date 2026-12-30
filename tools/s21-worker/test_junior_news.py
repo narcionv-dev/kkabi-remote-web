@@ -375,6 +375,37 @@ class JuniorNewsTests(unittest.TestCase):
                            allow_hosts=ALLOW)
         self.assertEqual([p["link"] for p in parsed], ["https://www.nasa.gov/moon-photo/"])
 
+    def test_parse_rss_strips_email_phone_rrn_private_info(self):
+        # 2026-12-31 발행 실패 원인: NASA 피드 요약의 문의 이메일(kamili.j.shaw@nasa.gov)
+        items = [{
+            "title": "NASA 기사 — 홍길동 기자 hong@news.example.com",
+            "link": "https://www.nasa.gov/private-info/",
+            "summary": ("For more information, contact Kamili J. Shaw, Langley Research Center, "
+                        "kamili.j.shaw@nasa.gov. 문의 tips@nintendolife.com "
+                        "전화 010-1234-5678 주민번호 900101-1234567"),
+        }]
+        parsed = parse_rss(rss_xml(items), allow_hosts=ALLOW)
+        self.assertEqual(len(parsed), 1)
+        self.assertNotIn("hong@news.example.com", parsed[0]["title"])
+        self.assertIn("홍길동 기자", parsed[0]["title"])
+        self.assertIn("Langley Research Center", parsed[0]["summary"])
+        for secret in ("kamili.j.shaw@nasa.gov", "tips@nintendolife.com", "010-1234-5678", "900101-1234567"):
+            self.assertNotIn(secret, parsed[0]["summary"])
+
+    def test_build_draft_issue_cleans_private_info_from_raw_items(self):
+        items = [{
+            "feed_id": "nasa", "category": "science", "source_name": "NASA (press@nasa.gov)",
+            "title": "우주 소식 (kim@news.example.com)",
+            "link": "https://www.nasa.gov/space/",
+            "summary": "연락처 010-1234-5678, 메일 kim@news.example.com, 주민 900101-1234567",
+        }]
+        issue = build_draft_issue(DATE, items, sources=[
+            {"id": "nasa", "name": "NASA", "category": "science", "url": FEED_URL}])
+        dumped = json.dumps(split_public_issue(issue), ensure_ascii=False)
+        for secret in ("kim@news.example.com", "press@nasa.gov", "010-1234-5678", "900101-1234567"):
+            self.assertNotIn(secret, dumped)
+        self.assertIn("우주 소식", dumped)
+
     # ------------------------------------------------------------- 이슈 스키마·정답지
 
     def test_issue_schema_and_answer_key_split(self):
