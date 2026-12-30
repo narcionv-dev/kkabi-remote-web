@@ -3,7 +3,7 @@
 
 - 허용 provider: `gemini` · `openai` · `openai-compatible` (소문자 정규화)
 - 서비스 키(모델 인자 없음): `kakao` → `KAKAO_REST_API_KEY` · `kakao_memo` → `KAKAO_MEMO_ACCESS_TOKEN`
-  · `kakao_memo_refresh` → `KAKAO_MEMO_REFRESH_TOKEN` (`/setkey <provider> <키>`)
+  · `kakao_memo_refresh` → `KAKAO_MEMO_REFRESH_TOKEN` · `openrouter` → `OPENROUTER_API_KEY` (`/setkey <provider> <키>`)
 - 기본 모델: `gemini` → `gemini-2.5-flash`, `openai` → `gpt-4o-mini`
   (`openai-compatible` 은 지정 모델 > 기존 `LLM_MODEL` > `gpt-4o-mini`)
 - `.env` 는 같은 디렉터리의 임시 파일(`os.O_CREAT | os.O_EXCL | os.O_WRONLY`, mode `0o600`)에
@@ -37,10 +37,16 @@ KAKAO_MEMO_LABEL = "Kakao Memo"
 KAKAO_MEMO_REFRESH_PROVIDER = "kakao_memo_refresh"
 KAKAO_MEMO_REFRESH_ENV_KEY = "KAKAO_MEMO_REFRESH_TOKEN"
 KAKAO_MEMO_REFRESH_LABEL = "Kakao Memo Refresh"
+# OpenRouter :free 무료 폴백 키 — LLM 주 프로바이더(LLM_PROVIDER/LLM_MODEL/LLM_API_KEY)는 건드리지 않고
+# OPENROUTER_API_KEY 한 줄만 갱신한다.
+OPENROUTER_PROVIDER = "openrouter"
+OPENROUTER_ENV_KEY = "OPENROUTER_API_KEY"
+OPENROUTER_LABEL = "OpenRouter"
 SERVICE_ENV_KEYS = {
     KAKAO_PROVIDER: KAKAO_ENV_KEY,
     KAKAO_MEMO_PROVIDER: KAKAO_MEMO_ENV_KEY,
     KAKAO_MEMO_REFRESH_PROVIDER: KAKAO_MEMO_REFRESH_ENV_KEY,
+    OPENROUTER_PROVIDER: OPENROUTER_ENV_KEY,
 }
 KNOWN_SERVICE_ENV_KEYS = frozenset(SERVICE_ENV_KEYS.values())
 # 서비스 키 설정 완료 응답에 붙일 (라벨, 사용처 안내)
@@ -48,8 +54,9 @@ SERVICE_REPLY = {
     KAKAO_PROVIDER: (KAKAO_LABEL, "/place 사용 가능"),
     KAKAO_MEMO_PROVIDER: (KAKAO_MEMO_LABEL, "/memo 사용 가능"),
     KAKAO_MEMO_REFRESH_PROVIDER: (KAKAO_MEMO_REFRESH_LABEL, "/memo 자동 갱신 활성"),
+    OPENROUTER_PROVIDER: (OPENROUTER_LABEL, "무료 AI 폴백(:free) 사용 가능"),
 }
-SERVICE_PROVIDERS_TEXT = "gemini, openai, openai-compatible, kakao, kakao_memo, kakao_memo_refresh"
+SERVICE_PROVIDERS_TEXT = "gemini, openai, openai-compatible, kakao, kakao_memo, kakao_memo_refresh, openrouter"
 MAX_KEY_LENGTH = 512
 MAX_MODEL_LENGTH = 128
 ENV_PERMISSION_MODE = 0o600
@@ -67,7 +74,8 @@ USAGE_TEXT = (
     "/setkey off — LLM 키 비활성화 · /setkey status — 설정 상태 "
     "(provider: gemini, openai, openai-compatible · kakao: /setkey kakao <REST_API_KEY> · "
     "kakao_memo: /setkey kakao_memo <ACCESS_TOKEN> · "
-    "kakao_memo_refresh: /setkey kakao_memo_refresh <REFRESH_TOKEN>)"
+    "kakao_memo_refresh: /setkey kakao_memo_refresh <REFRESH_TOKEN> · "
+    "openrouter: /setkey openrouter <API_KEY>)"
 )
 
 
@@ -125,6 +133,7 @@ def setkey_status_text(env: Optional[Dict[str, Any]] = None) -> str:
         (KAKAO_MEMO_ENV_KEY, KAKAO_MEMO_LABEL, "/setkey kakao_memo <ACCESS_TOKEN>"),
         (KAKAO_MEMO_REFRESH_ENV_KEY, KAKAO_MEMO_REFRESH_LABEL,
          "/setkey kakao_memo_refresh <REFRESH_TOKEN>"),
+        (OPENROUTER_ENV_KEY, OPENROUTER_LABEL, "/setkey openrouter <API_KEY>"),
     ):
         service_key = str(source.get(env_key) or "").strip()
         if service_key:
