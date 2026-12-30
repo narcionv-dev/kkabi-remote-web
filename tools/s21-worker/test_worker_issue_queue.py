@@ -141,11 +141,12 @@ class WorkerIssueQueueWiringTests(unittest.TestCase):
 
     def test_disabled_by_default_does_not_initialize_or_poll(self):
         self.assertIs(DEFAULT_CONFIG["issue_queue"]["enabled"], False)
+        self.assertEqual(DEFAULT_CONFIG["issue_queue"]["repo"], QUEUE_REPO)
         path = self.base / "config.json"
         path.write_text("{}", encoding="utf-8")
         merged = load_worker_config(path)
         self.assertIs(merged["issue_queue"]["enabled"], False)
-        self.assertEqual(merged["issue_queue"]["repo"], "")
+        self.assertEqual(merged["issue_queue"]["repo"], QUEUE_REPO)
 
         example = json.loads((Path(__file__).with_name("config.example.json"))
                              .read_text(encoding="utf-8"))
@@ -197,11 +198,41 @@ class WorkerIssueQueueWiringTests(unittest.TestCase):
         self.assertTrue(any("issue_queue init failed: RuntimeError" in line
                             for line in self.logs))
 
-    def test_enabled_without_repo_skips_polling(self):
-        w = self.build(dict(self.base_config, issue_queue={"enabled": True}))
+    def test_enabled_with_explicit_empty_repo_skips_polling(self):
+        w = self.build(dict(self.base_config, issue_queue={"enabled": True, "repo": ""}))
         summary = w.run_once(poll_telegram=False)
         self.assertEqual(summary["issue_queue"]["status"], "no_repo")
         self.assertEqual(self.github.calls, [])
+
+    # ------------------------------------------------------------------ 기본 repo (config.json 에 repo 키 없음)
+
+    def test_config_json_enabled_without_repo_uses_default_queue_repo(self):
+        # S21 실제 시나리오: config.json 에 issue_queue 섹션이 없고 /flag ON 이 enabled 만 저장한 상태.
+        path = self.base / "config.json"
+        path.write_text(json.dumps({"issue_queue": {"enabled": True}}), encoding="utf-8")
+        merged = load_worker_config(path)
+        self.assertEqual(merged["issue_queue"]["repo"], QUEUE_REPO)
+        w = self.build(merged)
+        self.assertIsInstance(w.issue_queue, IssueQueue)
+        self.assertEqual(w.issue_queue.settings["repo"], QUEUE_REPO)
+        summary = w.run_once(poll_telegram=False)
+        self.assertEqual(summary["issue_queue"]["status"], "no_task")
+        paths = [c["path"] for c in self.github.calls]
+        self.assertIn(f"/repos/{QUEUE_REPO}/issues", paths)
+        self.assertIn(f"/repos/{QUEUE_REPO}", paths)
+
+    def test_config_json_explicit_invalid_repo_stays_fail_closed(self):
+        path = self.base / "config.json"
+        for bad in ("", "../evil", "bad/repo/extra"):
+            with self.subTest(repo=bad):
+                path.write_text(json.dumps({"issue_queue": {"enabled": True, "repo": bad}}),
+                                encoding="utf-8")
+                merged = load_worker_config(path)
+                self.assertEqual(merged["issue_queue"]["repo"], bad)
+                w = self.build(merged)
+                summary = w.run_once(poll_telegram=False)
+                self.assertEqual(summary["issue_queue"]["status"], "no_repo")
+                self.assertEqual(self.github.calls, [])
 
     # ------------------------------------------------------------------ 선점 → mini_coder → 완료 라벨
 

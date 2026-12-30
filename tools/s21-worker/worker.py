@@ -160,9 +160,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "mode": "normal",
     },
     # s21-task GitHub Issue 작업 큐 — 기본 비활성(opt-in). 꺼져 있으면 시작·틱·네트워크 변화 0.
+    # repo 기본값은 s21-task 큐 저장소 — config.json 에 repo 키가 없어도 /flag ON 만으로 폴링된다.
+    # config.json 에서 "repo": "" 또는 잘못된 형식을 명시하면 deep-merge 가 그 값을 덮어 fail-closed 유지.
     "issue_queue": {
         "enabled": False,
-        "repo": "",
+        "repo": "narcionv-dev/s21-task-queue",
         "poll_interval_seconds": 60,
     },
     "alerts": {
