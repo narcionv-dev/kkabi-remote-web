@@ -1,6 +1,6 @@
 """텔레그램 /flag 1탭 인라인 버튼 + 메뉴 `🚩 플래그` 버튼 테스트.
 
-- /flag 응답에 allowlist 4종 1탭 토글 버튼(현재 상태 on/off/미설정 반영)
+- /flag 응답에 allowlist 5종 1탭 토글 버튼(현재 상태 on/off/미설정 반영)
 - callback_data `flag:<idx>:<on|off>` ≤ 64바이트 · allowlist 인덱스/상태 검증
 - 콜백 클릭 → 기존 handle_flag(f"{key} {state}", message) 로 위임 → flag_store 원자적 저장·감사 로그
 - off→on · 미설정→on · on→off 토글 후 새 상태 메시지 + 갱신된 버튼
@@ -93,24 +93,27 @@ class FlagWorld:
 
 
 class FlagKeyboardTests(unittest.TestCase):
-    def test_four_buttons_show_state_and_short_callback_data(self):
+    def test_five_buttons_show_state_and_short_callback_data(self):
         values = {
             "junior_news.html_enabled": False,
             "junior_news.dry_run": True,
             "giveaway_watch.enabled": None,
             "mini_coder.self_improve.enabled": False,
+            "issue_queue.enabled": False,
         }
         keyboard = build_flag_keyboard(values)
         rows = keyboard["inline_keyboard"]
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows), 5)
         self.assertTrue(all(len(row) == 1 for row in rows))
         buttons = [row[0] for row in rows]
         self.assertEqual([b["callback_data"] for b in buttons],
-                         ["flag:0:on", "flag:1:off", "flag:2:on", "flag:3:on"])
+                         ["flag:0:on", "flag:1:off", "flag:2:on", "flag:3:on", "flag:4:on"])
         self.assertTrue(buttons[0]["text"].startswith("⚪ ") and buttons[0]["text"].endswith(" OFF"))
         self.assertTrue(buttons[1]["text"].startswith("🟢 ") and buttons[1]["text"].endswith(" ON"))
         self.assertTrue(buttons[2]["text"].startswith("⚪ ") and buttons[2]["text"].endswith(" 미설정"))
         self.assertTrue(buttons[3]["text"].startswith("⚪ ") and buttons[3]["text"].endswith(" OFF"))
+        self.assertIn("Issue 큐", buttons[4]["text"])
+        self.assertTrue(buttons[4]["text"].startswith("⚪ ") and buttons[4]["text"].endswith(" OFF"))
         for button in buttons:
             self.assertLessEqual(len(button["callback_data"].encode("utf-8")), 64)
             key, state = parse_flag_callback(button["callback_data"])
@@ -121,17 +124,17 @@ class FlagKeyboardTests(unittest.TestCase):
         keyboard = build_flag_keyboard({})
         buttons = [row[0] for row in keyboard["inline_keyboard"]]
         self.assertEqual([b["callback_data"] for b in buttons],
-                         [f"flag:{i}:on" for i in range(4)])
+                         [f"flag:{i}:on" for i in range(5)])
         self.assertTrue(all("미설정" in b["text"] for b in buttons))
         keyboard_none = build_flag_keyboard(None)
-        self.assertEqual(len(keyboard_none["inline_keyboard"]), 4)
+        self.assertEqual(len(keyboard_none["inline_keyboard"]), 5)
 
     def test_parse_flag_callback_allowlist(self):
         for index, key in enumerate(FLAG_KEYS):
             for state in ("on", "off"):
                 with self.subTest(index=index, state=state):
                     self.assertEqual(parse_flag_callback(f"flag:{index}:{state}"), (key, state))
-        bad_values = (None, "", "flag", "flag:", "flag:4:on", "flag:-1:on", "flag:00:on",
+        bad_values = (None, "", "flag", "flag:", "flag:5:on", "flag:-1:on", "flag:00:on",
                       "flag:0:toggle", "flag:0:ON", "flag:0:true",
                       "flag:junior_news.dry_run:on", "flag:0:on:extra",
                       "toggle:web_qa", "cmd:flag", "flag: 0:on",
@@ -140,13 +143,13 @@ class FlagKeyboardTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertIsNone(parse_flag_callback(bad))
 
-    def test_flag_store_allowlist_stays_four(self):
-        self.assertEqual(len(FLAG_KEYS), 4)
+    def test_flag_store_allowlist_stays_five(self):
+        self.assertEqual(len(FLAG_KEYS), 5)
         self.assertEqual(set(telegram_bot.FLAG_BUTTON_LABELS), set(FLAG_KEYS))
 
     def test_limit_button_toggles_between_5_and_20(self):
         low_keyboard = build_flag_keyboard({flag_store.LIMIT_FLAG_KEY: 5})
-        self.assertEqual(len(low_keyboard["inline_keyboard"]), 5)
+        self.assertEqual(len(low_keyboard["inline_keyboard"]), 6)
         row = low_keyboard["inline_keyboard"][-1]
         self.assertEqual(len(row), 1)
         self.assertEqual(row[0]["callback_data"], "flag:lim:20")
@@ -159,8 +162,8 @@ class FlagKeyboardTests(unittest.TestCase):
         row = unset_keyboard["inline_keyboard"][-1]
         self.assertEqual(row[0]["callback_data"], "flag:lim:5")
         self.assertIn("기본 20회 → 5회", row[0]["text"])
-        # 4종 boolean 키만 있는 값 dict 에서는 기존처럼 4줄만 (한도 버튼 없음)
-        self.assertEqual(len(build_flag_keyboard({})["inline_keyboard"]), 4)
+        # boolean 키 5종만 있는 값 dict 에서는 한도 버튼 없이 5줄만
+        self.assertEqual(len(build_flag_keyboard({})["inline_keyboard"]), 5)
 
     def test_parse_flag_callback_limit_allowlist(self):
         for word, expected in (("5", 5), ("20", 20)):
@@ -212,7 +215,7 @@ class FlagButtonWorkerTests(unittest.TestCase):
         return {b["callback_data"]: b["text"]
                 for row in body["reply_markup"]["inline_keyboard"] for b in row}
 
-    def test_flag_command_sends_five_buttons_matching_current_state(self):
+    def test_flag_command_sends_six_buttons_matching_current_state(self):
         w = self.make_worker([[tg_update(1, "/flag")]])
         self.assertEqual(w.poll_telegram(timeout=0), 1)
         sends = self.world.sends()
@@ -220,7 +223,7 @@ class FlagButtonWorkerTests(unittest.TestCase):
         self.assertIn("junior_news.dry_run = on", sends[0]["text"])
         self.assertIn("mini_coder.max_tasks_per_day = 미설정", sends[0]["text"])
         rows = sends[0]["reply_markup"]["inline_keyboard"]
-        self.assertEqual(len(rows), 5)
+        self.assertEqual(len(rows), 6)
         buttons = self.button_map(sends[0])
         # False → ⚪ OFF · 다음 클릭은 on
         self.assertTrue(buttons["flag:0:on"].startswith("⚪ ") and "OFF" in buttons["flag:0:on"])
@@ -230,6 +233,9 @@ class FlagButtonWorkerTests(unittest.TestCase):
         self.assertTrue(buttons["flag:2:on"].startswith("⚪ "))
         # True → 🟢 ON
         self.assertTrue(buttons["flag:3:off"].startswith("🟢 "))
+        # Issue 큐 미설정 → 버튼 표시 + 다음 클릭은 on
+        self.assertIn("flag:4:on", buttons)
+        self.assertIn("미설정", buttons["flag:4:on"])
         # 한도 미설정(기본 20회) → 다음 클릭은 5회
         self.assertIn("flag:lim:5", buttons)
         self.assertIn("기본 20회 → 5회", buttons["flag:lim:5"])
@@ -313,7 +319,7 @@ class FlagButtonWorkerTests(unittest.TestCase):
         self.assertTrue(buttons["flag:1:on"].startswith("⚪ "))
 
     def test_forbidden_callback_data_rejected_without_change(self):
-        bad_data = ("flag:9:on", "flag:4:off", "flag:0:maybe", "flag:0:ON",
+        bad_data = ("flag:9:on", "flag:5:off", "flag:0:maybe", "flag:0:ON",
                     "flag:junior_news.dry_run:on", "flag:0:on:extra", "flag:",
                     "flag:00:on", "flag:0:on" + " " * 60)
         batches = [[callback_update(i + 1, data, cb_id=f"bad-{i}")
@@ -350,7 +356,7 @@ class FlagButtonWorkerTests(unittest.TestCase):
         self.assertIn("🚩 안전 플래그", flag_body["text"])
         self.assertIn("junior_news.dry_run = on", flag_body["text"])
         flag_buttons = self.button_map(flag_body)
-        self.assertEqual(len(flag_buttons), 5)
+        self.assertEqual(len(flag_buttons), 6)
         self.assertIn("flag:1:off", flag_buttons)
         self.assertIn("flag:lim:5", flag_buttons)
         answers = [a["callback_query_id"] for a in self.world.bodies("answerCallbackQuery")]
@@ -439,7 +445,7 @@ class FlagButtonWorkerTests(unittest.TestCase):
         self.assertEqual(handled, 1)
         body = self.world.sends()[0]
         self.assertEqual(body["text"], "🚩 안전 플래그 (텍스트)")
-        self.assertEqual(len(body["reply_markup"]["inline_keyboard"]), 4)
+        self.assertEqual(len(body["reply_markup"]["inline_keyboard"]), 5)
         self.assertTrue(any("telegram flag build failed" in line for line in self.logs))
 
 

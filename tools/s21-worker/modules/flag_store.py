@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """modules/flag_store.py — 텔레그램 `/flag` 안전 플래그 저장소.
 
-- **명시적 allowlist 의 boolean 플래그 4종만** 조회·변경할 수 있다.
+- **명시적 allowlist 의 boolean 플래그 5종만** 조회·변경할 수 있다.
   - `junior_news.html_enabled`        → `modules.junior_news.html_enabled`
   - `junior_news.dry_run`             → `modules.junior_news.dry_run`
   - `giveaway_watch.enabled`          → `modules.giveaway_watch.enabled`
   - `mini_coder.self_improve.enabled` → `modules.mini_coder.self_improve.enabled`
+  - `issue_queue.enabled`             → `issue_queue.enabled` (s21-task Issue 큐 ON/OFF)
 - 숫자 플래그 `mini_coder.max_tasks_per_day` (1탭 5↔20 토글)만 별도 allowlist 로 변경할 수 있다.
   값은 아래 허용 상수 `LIMIT_VALUES = (5, 20)` 만 가능 — 그 밖의 숫자 입력은 전부 거부한다.
 - `auto_merge` · `allowed_repos` · `allow_hosts` · `telegram` · API 키·토큰·경로·명령어·비밀값·
@@ -25,6 +26,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+# s21-task Issue 큐 ON/OFF — config.json 최상위 `issue_queue.enabled` (기본 false · opt-in).
+ISSUE_QUEUE_FLAG_KEY = "issue_queue.enabled"
 # 허용 플래그 → config.json 안의 고정 경로. 여기 없는 키는 전부 거부한다.
 # ※ real config.json 에서는 `mini_coder` 섹션이 최상위(`mini_coder`)에 있고 MiniCoder 도 거기를 읽는다.
 #   `modules.mini_coder` 아래에 두는 예전/별칭 배치는 둘째 경로로 함께 지원한다.
@@ -33,6 +36,7 @@ FLAG_ALLOWLIST: Dict[str, Tuple[str, ...]] = {
     "junior_news.dry_run": ("modules", "junior_news", "dry_run"),
     "giveaway_watch.enabled": ("modules", "giveaway_watch", "enabled"),
     "mini_coder.self_improve.enabled": ("mini_coder", "self_improve", "enabled"),
+    ISSUE_QUEUE_FLAG_KEY: ("issue_queue", "enabled"),
 }
 # 예전 배치 경로 — config 에 이미 존재할 때만 같이 읽고 같이 갱신한다(없는 경로는 새로 만들지 않음).
 FLAG_LEGACY_PATHS: Dict[str, Tuple[str, ...]] = {

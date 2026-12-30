@@ -290,6 +290,8 @@ class Worker:
 
         # 원격 스위치(공개 remote-config.json) — config 에 없으면 기본 비활성(네트워크 요청 0회).
         self._base_config = config
+        # /flag 가 config.json 에 저장한 Issue 큐 ON/OFF 를 재시작 뒤에도 이어받는다.
+        self._restore_persisted_flag_overrides()
         self._remote_overrides: Dict[str, Any] = {}
         self._restore_remote_overrides()
 
@@ -1165,7 +1167,7 @@ class Worker:
         return telegram_bot.MENU_TEXT, telegram_bot.build_menu_keyboard(self._menu_states())
 
     def _flag_values(self) -> Dict[str, Any]:
-        """1탭 플래그 버튼 라벨용 안전 플래그 4종 + 일일 한도 현재값 (미설정은 None)."""
+        """1탭 플래그 버튼 라벨용 안전 플래그 5종 + 일일 한도 현재값 (미설정은 None)."""
         values: Dict[str, Any] = {key: flag_store.read_flag(self.config, key)
                                   for key in flag_store.FLAG_KEYS}
         values[flag_store.LIMIT_FLAG_KEY] = flag_store.read_limit(self.config)
@@ -1349,6 +1351,8 @@ class Worker:
                     toggles.pop("giveaway_watch", None)
                     self.save()
             self._apply_effective_config()
+            if key == flag_store.ISSUE_QUEUE_FLAG_KEY:
+                return self._apply_issue_queue_runtime(value is True)
             if key == "mini_coder.self_improve.enabled":
                 settings = getattr(self.mini_coder, "settings", None)
                 si = settings.get("self_improve") if isinstance(settings, dict) else None
@@ -1359,6 +1363,15 @@ class Worker:
         except Exception as exc:
             self.log(f"[WARN] /flag runtime apply failed: {type(exc).__name__}")
             return False
+
+    def _apply_issue_queue_runtime(self, enabled: bool) -> bool:
+        """Issue 큐 ON/OFF 를 즉시 반영 — OFF 는 폴링 중단, ON 은 fail-closed 초기화."""
+        if enabled is not True:
+            self.issue_queue = None
+            return True
+        self.issue_queue = None
+        self._init_issue_queue()
+        return self.issue_queue is not None and self.issue_queue.enabled is True
 
     def _handle_limit_flag(self, key: str, word: str) -> str:
         """일일 한도 플래그 — 허용된 5|20 정수만 저장·런타임 반영한다."""
@@ -1602,6 +1615,24 @@ class Worker:
             return {}
         return {name: value for name, value in toggles.items()
                 if name in self.modules and isinstance(value, bool)}
+
+    def _restore_persisted_flag_overrides(self) -> None:
+        """flag_store(config.json) 에 저장된 `issue_queue.enabled` 를 시작 시 되살린다.
+
+        호출자가 넘긴 config 사본이 오래됐어도 재시작 후 /flag 로 고른 ON/OFF 를 유지한다.
+        config.json 이 없거나 깨졌거나 값이 boolean 이 아니면 아무 것도 바꾸지 않는다.
+        """
+        try:
+            doc = self.flag_store.load_config_document()
+        except flag_store.FlagError:
+            return
+        value = flag_store.read_flag(doc, flag_store.ISSUE_QUEUE_FLAG_KEY)
+        if not isinstance(value, bool):
+            return
+        base = copy.deepcopy(self._base_config)
+        for path_tuple in flag_store.resolve_update_paths(base, flag_store.ISSUE_QUEUE_FLAG_KEY):
+            flag_store.set_path_value(base, path_tuple, value)
+        self._base_config = base
 
     def _apply_effective_config(self) -> None:
         """로컬 config.json(_base_config) + /toggle 상태 + 검증된 원격 overrides → self.config."""
