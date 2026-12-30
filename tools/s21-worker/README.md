@@ -64,7 +64,7 @@ python3 worker.py                   # 상시 실행
 | `remote_config.py` | 원격 스위치 — 공개 HTTPS `remote-config.json` 에서 **허용 키 화이트리스트만** 검증·적용 (기본 비활성, `allow_hosts` + SSRF 가드, 금지 키는 문서 전체 거부). v2.1.1: `remote-config.sig` RSA(PKCS#1 v1.5/SHA-256, 표준 라이브러리) 서명 검증 hook — 미설정 시 기존 검증만으로 fallback |
 | `command_runner.py` | 공유 제어판 허용 명령 실행기 (화이트리스트 + idempotent 처리 기록) |
 | `telegram_bot.py` | 선택적 텔레그램 long-polling 2-way 명령 (`/status` `/digest` `/ddalkak` `/check` `/pause` `/resume` `/ask` `/handoff` `/toggle` `/setkey` `/task`). `poll_timeout_seconds` 를 getUpdates 에 전달(0~50초 클램프) |
-| `llm_client.py` | 선택 AI 브리지 — OpenAI 호환 / Gemini REST (키 없으면 비활성). v2.1.1: `complete_with_task(task, …)` — `ask`(6000자/300토큰)·`coding`(12000자/1500토큰) budget + 반복 질문 TTL 캐시(기본 900초·200건, 민감 프롬프트 비캐시). Groq 무료 폴백(옵트인): 429·5xx·timeout/네트워크·invalid JSON 에서만 1회 전환(`llm.fallback.groq.enabled=true` + `GROQ_API_KEY`) |
+| `llm_client.py` | 선택 AI 브리지 — OpenAI 호환 / Gemini REST (키 없으면 비활성). v2.1.1: `complete_with_task(task, …)` — `ask`(6000자/300토큰)·`coding`(12000자/1500토큰) budget + 반복 질문 TTL 캐시(기본 900초·200건, 민감 프롬프트 비캐시). Groq 무료 폴백(옵트인): 429·5xx·timeout/네트워크·invalid JSON·빈 응답 에서만 즉시 전환(`llm.fallback.groq.enabled=true` + `GROQ_API_KEY`). OpenRouter `:free` 3단 폴백(키 옵트인): `OPENROUTER_API_KEY` 가 있을 때만 Groq 다음 순서로 1회 시도, `:free` 가 아닌 모델은 fail-closed 거부 |
 | `ai_handoff.py` | 선택 `[S21일꾼]` 핸드오프 포스터 — Notion 댓글 / GitHub 이슈·PR 댓글 (기본 비활성). `worker.py` 의 `post_handoff` 경로(텔레그램 `/handoff`, commands.json `handoff`)로만 호출 |
 | `storage.py` | `.env` 파싱, 원자적 JSON 상태 저장(`tmp` → `fsync` → `os.replace`) |
 | `setkey.py` | 텔레그램 `/setkey` 용 `.env` 원자적 갱신(임시 파일 `O_EXCL`·`0o600` → `chmod` → `fsync` → `os.replace`, 백업 `.env.bak` 도 `0o600`, `LLM_PROVIDER`·`LLM_MODEL`·`LLM_API_KEY` 만 수정, 나머지 줄 원문 보존). v2.1.1: `mask_key`(`****ABCD`)·`/setkey status`·시작 시 `.env` 권한 검사/자동 0600 |
@@ -223,9 +223,13 @@ LLM_MAX_TOKENS=512       # 최대 2048 상한
 GROQ_API_KEY=            # 비우면 폴백 비활성 (유료 크레딧 미사용 · 무료 티어 모델)
 GROQ_MODEL=llama-3.3-70b-versatile
 GROQ_BASE_URL=           # 비우면 https://api.groq.com/openai/v1
+# OpenRouter :free 3단 폴백 (키 옵트인 · 기본 비활성): OPENROUTER_API_KEY 가 있을 때만 켜짐
+OPENROUTER_API_KEY=      # 비우면 안전 스킵 (유료 크레딧 미사용 · :free 모델만 허용)
+OPENROUTER_MODEL=z-ai/glm-5.3:free   # 반드시 ':free' 로 끝나야 함 — 아니면 fail-closed 거부
+OPENROUTER_BASE_URL=     # 비우면 https://openrouter.ai/api/v1
 ```
 
-Groq 폴백은 주 프로바이더가 HTTP 429 · 5xx · timeout/네트워크 오류 · 응답 invalid JSON 으로 실패할 때만 1회 시도합니다(401/400 등 4xx 와 보안 가드 거부에는 폴백하지 않음). `mini_coder` 는 `parse_llm_plan` JSON 형식 오류 시에만 같은 폴백을 1회 재시도합니다. 키는 환경변수에서만 읽고 로그·에러 메시지는 `SecretRedactor` 로 마스킹합니다.
+무료 폴백 체인은 **Gemini/OpenAI(주) → Groq → OpenRouter `:free`** 입니다. 주 프로바이더가 HTTP 429 · 5xx · timeout/네트워크 오류 · 응답 invalid JSON · 빈 응답으로 실패하면 Groq(사용 가능할 때) → OpenRouter `:free`(키가 있을 때) 순서로 각 1회만 시도합니다(fail-fast, 재시도 없음; 401/400 등 주 프로바이더 4xx 와 보안 가드 거부에는 폴백하지 않음). 폴백 프로바이더의 404(모델 폐기)·429·5xx·timeout 은 즉시 다음 프로바이더로 넘어가고, 모든 폴백이 실패할 때만 오류로 끝납니다. `mini_coder` 는 `parse_llm_plan` JSON 형식 오류 시에만 같은 폴백 체인을 1회 재시도합니다. 키는 환경변수에서만 읽고 `SecretRedactor` 로 가리며, 전환마다 `[llm] fallback provider=… reason=… elapsed_ms=…` 감사 로그 1줄만 남깁니다(키·응답 본문 제외).
 
 활성화되면 허용된 텔레그램 채팅에서 `/ask 질문` 을 보내거나, `commands.json` 에
 `{"id": "ai-1", "command": "ask_llm", "args": {"prompt": "질문"}}` 를 넣으면 됩니다.

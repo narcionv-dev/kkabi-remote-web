@@ -226,7 +226,7 @@ class MiniCoderError(Exception):
 
 
 class PlanFormatError(MiniCoderError):
-    """LLM 응답이 JSON 계획 형식이 아닐 때만 — Groq 폴백 1회 재시도 대상.
+    """LLM 응답이 JSON 계획 형식이 아닐 때만 — 무료 폴백(Groq → OpenRouter :free) 1회 재시도 대상.
 
     경로·허용 필드 등 보안 가드 거부는 MiniCoderError 로 남아 폴백하지 않는다.
     """
@@ -1346,9 +1346,9 @@ class MiniCoder:
         self._ensure_state()
 
     def _add_llm_keys(self, llm_client: Any) -> None:
-        """주 LLM 키 + Groq 폴백 키를 redactor 에 추가한다(값은 어디에도 출력하지 않는다)."""
+        """주 LLM 키 + Groq·OpenRouter(:free) 폴백 키를 redactor 에 추가한다(값은 어디에도 출력하지 않는다)."""
         cfg = getattr(llm_client, "config", None)
-        for attr in ("api_key", "groq_api_key"):
+        for attr in ("api_key", "groq_api_key", "openrouter_api_key"):
             key = getattr(cfg, attr, None)
             if key:
                 self.redactor.add(key)
@@ -1844,14 +1844,14 @@ class MiniCoder:
         return self.llm_client.complete(prompt, system=SYSTEM_PROMPT)
 
     def _fallback_available(self) -> bool:
-        """Groq 폴백 사용 가능 여부 — 목(mock) LLM 클라이언트는 기본 False."""
+        """무료 폴백(Groq / OpenRouter :free) 사용 가능 여부 — 목(mock) LLM 클라이언트는 기본 False."""
         try:
             return bool(getattr(self.llm_client, "fallback_available", False))
         except Exception:
             return False
 
     def _llm_generate_fallback(self, prompt: str) -> str:
-        """invalid JSON 응답 시 폴백(Groq) 1회 직접 호출."""
+        """invalid JSON 응답 시 폴백 체인(Groq → OpenRouter :free) 1회 직접 호출."""
         complete_fallback = getattr(self.llm_client, "complete_with_task_fallback", None)
         if callable(complete_fallback):
             return complete_fallback("coding", prompt, system=SYSTEM_PROMPT)
