@@ -20,6 +20,7 @@ from modules.junior_news import (
 from modules.junior_news_html import (
     PublicHtmlError, apply_issue_to_repo_dir, archive_issue_html, check_public_html,
     extract_issue_date, extract_issue_number, is_valid_public_url, render_issue_html,
+    strip_private_info,
 )
 from datetime import datetime
 
@@ -356,6 +357,65 @@ class RenderIssueHtmlTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# 개인정보 패턴 입력 살균(이메일·전화번호·주민번호)
+# ---------------------------------------------------------------------------
+
+class PrivateInfoSanitizeTests(unittest.TestCase):
+    def test_strip_private_info_variants(self):
+        cases = {
+            # 실제 NASA 피드에서 실패했던 문의 이메일 문장
+            "For more information, contact Kamili J. Shaw, Langley Research Center, "
+            "kamili.j.shaw@nasa.gov. Download PDF here":
+                "For more information, contact Kamili J. Shaw, Langley Research Center. Download PDF here",
+            "Teijin Aramid contact: Stuart Smith (Stuart.Smith@teijinaramid.com)":
+                "Teijin Aramid contact: Stuart Smith",
+            "By Jane Doe (jane@news.example.com)": "By Jane Doe",
+            "tips@nintendolife.com": "",
+            "홍길동 기자 hong@news.com": "홍길동 기자",
+            "홍길동 기자 (hong@news.com)": "홍길동 기자",
+            "Email: reporter@news.example.com": "",
+            "문의: reporter@news.example.com": "",
+            "[reporter@news.example.com]": "",
+            "<reporter@news.example.com>": "",
+            "연락처: 010-1234-5678": "",
+            "Tel. 02-123-4567": "",
+            "주민번호 900101-1234567": "",
+            "평범한 기사 2026-12-31 날씨": "평범한 기사 2026-12-31 날씨",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(strip_private_info(raw), expected, raw)
+
+    def test_render_strips_email_phone_rrn_and_passes_check(self):
+        _issue, public = make_public(DATE, issue_no=365)
+        public["sections"][0]["articles"] = [{
+            "headline": "화성 탐사선 소식 — 홍길동 기자 hong@news.example.com",
+            "summary": ("For more information, contact Kamili J. Shaw, Langley Research Center, "
+                        "kamili.j.shaw@nasa.gov. 문의: tips@nintendolife.com "
+                        "전화 010-1234-5678 주민번호 900101-1234567."),
+            "body": "By Jane Doe (jane@news.example.com) 우주 이야기를 전해요.",
+            "source_urls": ["https://www.nasa.gov/mars/"],
+            "source_name": "NASA (press@nasa.gov)",
+        }]
+        html = render_issue_html(public, issue_number=365)
+        for secret in ("hong@news.example.com", "kamili.j.shaw@nasa.gov", "tips@nintendolife.com",
+                       "010-1234-5678", "900101-1234567", "jane@news.example.com", "press@nasa.gov"):
+            self.assertNotIn(secret, html)
+        self.assertIn("화성 탐사선 소식", html)
+        self.assertIn("홍길동 기자", html)
+        self.assertIn("Langley Research Center", html)
+        self.assertIn("By Jane Doe", html)
+        self.assertIn("우주 이야기를 전해요", html)
+        self.assertEqual(check_public_html(html), [])
+
+    def test_check_public_html_still_fails_closed_for_private_patterns(self):
+        self.assertEqual(check_public_html("<p>연락은 a@b.com</p>"), ["private info: email"])
+        self.assertEqual(check_public_html("<p>전화 010-1234-5678</p>"), ["private info: phone"])
+        self.assertEqual(check_public_html("<p>번호 900101-1234567</p>"), ["private info: resident number"])
+        # 검사 자체는 한 글자도 완화하지 않았다(직접 넣은 패턴은 그대로 차단).
+        self.assertIn("private info: email", check_public_html("<p>" + "a@b.com" + "</p>"))
+
+
+# ---------------------------------------------------------------------------
 # apply_issue_to_repo_dir
 # ---------------------------------------------------------------------------
 
@@ -466,6 +526,29 @@ class ApplyIssueToRepoDirTests(unittest.TestCase):
         _issue, public = make_public(SUNDAY)
         with self.assertRaises(PublicHtmlError):
             apply_issue_to_repo_dir("/workspace/does-not-exist-xyz", public, issue_number=361)
+
+    def test_issue_with_email_phone_byline_is_written_not_rejected(self):
+        # 이전에는 이런 요약 하나 때문에 PublicHtmlError: private info: email 로 신문 전체가 실패했다.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _issue, public = make_public(DATE, issue_no=365)
+            public["sections"][0]["articles"] = [{
+                "headline": "Langley 연구소 불꽃 시험 발표 — 홍길동 기자 hong@news.example.com",
+                "summary": "For more information, contact Kamili J. Shaw, kamili.j.shaw@nasa.gov. "
+                           "문의 tips@nintendolife.com / 010-1234-5678 / 900101-1234567",
+                "body": "By Jane Doe (jane@news.example.com) 테스트 결과를 공개했다.",
+                "source_urls": ["https://www.nasa.gov/langley/"],
+                "source_name": "NASA",
+            }]
+            result = apply_issue_to_repo_dir(repo, public, issue_number=365)
+            self.assertTrue(result["changed"])
+            html = (repo / "index.html").read_text(encoding="utf-8")
+            for secret in ("kamili.j.shaw@nasa.gov", "tips@nintendolife.com", "hong@news.example.com",
+                           "jane@news.example.com", "010-1234-5678", "900101-1234567"):
+                self.assertNotIn(secret, html)
+            self.assertIn("Langley 연구소 불꽃 시험 발표", html)
+            self.assertIn("테스트 결과를 공개했다", html)
+            self.assertEqual(check_public_html(html), [])
 
 
 # ---------------------------------------------------------------------------
@@ -781,6 +864,35 @@ class ConfigAndModuleTests(unittest.TestCase):
         # 원래 payload 파일 목록 계약은 그대로(JSON·SVG)
         self.assertEqual(sorted(sent["files"]), sorted([
             f"issues/{DATE}.json", "issues/index.json", f"assets/{DATE}/card.svg"]))
+
+    def test_module_publishes_when_feed_has_email_phone_rrn(self):
+        # 2026-12-31 07:06 KST 실패 재현: 피드 요약의 이메일 때문에 submit 단계에서 신문 전체가 실패하면 안 된다.
+        def handler(method, url, headers, body, timeout):
+            if url == FEED_URL:
+                return FakeTransportResponse(200, rss_xml([
+                    {"title": "NASA 새 소식 — 홍길동 기자 hong@news.example.com",
+                     "link": "https://www.nasa.gov/new/",
+                     "summary": ("For more information, contact Kamili J. Shaw, Langley Research Center, "
+                                 "kamili.j.shaw@nasa.gov. 문의 tips@nintendolife.com 010-1234-5678 900101-1234567")}]))
+            return FakeTransportResponse(503, b"")
+
+        adapter = FakeAdapter()
+        module = JuniorNewsModule({}, transport=FakeTransport(handler),
+                                  now_fn=lambda: kst_ts(hour=7, minute=5), log=lambda m: None,
+                                  resolver=lambda host, port: ["93.184.216.34"], pr_adapter=adapter)
+        alerts, state = module.check({"enabled": True, "feeds": FEED, "allow_hosts": ["www.nasa.gov"],
+                                      "html_enabled": True, "dry_run": False}, {})
+        self.assertEqual(len(adapter.calls), 1)
+        self.assertEqual(state.get("last_error"), None)
+        self.assertEqual(state.get("last_issue_date"), DATE)
+        sent = adapter.calls[0]
+        dumped = json.dumps(sent["public_issue"], ensure_ascii=False) + json.dumps(sent["files"], ensure_ascii=False)
+        for secret in ("hong@news.example.com", "kamili.j.shaw@nasa.gov", "tips@nintendolife.com",
+                       "010-1234-5678", "900101-1234567"):
+            self.assertNotIn(secret, dumped)
+        html = render_issue_html(sent["public_issue"], issue_number=state["last_issue"]["issue_no"])
+        self.assertEqual(check_public_html(html), [])
+        self.assertIn("홍길동 기자", html)
 
     def test_module_html_enabled_without_repo_or_adapter_fails_at_submit(self):
         def handler(method, url, headers, body, timeout):

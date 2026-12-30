@@ -43,6 +43,22 @@ _PHONE_RE = re.compile(r"(?<!\d)0\d{1,2}[-.\s]?\d{3,4}[-.\s]?\d{4}(?!\d)")
 _RRN_RE = re.compile(r"(?<!\d)\d{6}-\d{7}(?!\d)")
 _ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
 
+# 입력 살균(공개 출력 전) — check_public_html 의 fail-closed 검사(_EMAIL_RE·_PHONE_RE·_RRN_RE)는
+# 그대로 두고, 렌더링·정규화 단계에서 개인정보 패턴과 그 주변 라벨/괄호/구두점 잔여물을 미리 제거한다.
+_LABELED_EMAIL_RE = re.compile(
+    r"(?i)(?<![A-Za-z])(?:e-?mail|mail|contact|contacts?|tips?|press|문의|연락처|이메일|메일|제보)"
+    r"\s*[.:：]?\s*[\(\[]?\s*" + _EMAIL_RE.pattern + r"\s*[\)\]]?")
+_LABELED_PHONE_RE = re.compile(
+    r"(?i)(?<![A-Za-z])(?:tel|phone|mobile|cell|전화|전화번호|휴대폰|연락처)"
+    r"\s*[.:：]?\s*[\(\[]?\s*" + _PHONE_RE.pattern + r"\s*[\)\]]?")
+_LABELED_RRN_RE = re.compile(
+    r"(?i)(?<![A-Za-z])(?:주민번호|주민등록번호|rrn)"
+    r"\s*[.:：]?\s*[\(\[]?\s*" + _RRN_RE.pattern + r"\s*[\)\]]?")
+_WRAPPED_EMAIL_RE = re.compile(r"[\(\[\{<]\s*" + _EMAIL_RE.pattern + r"\s*[\)\]\}>]")
+_WRAPPED_PHONE_RE = re.compile(r"[\(\[\{<]\s*" + _PHONE_RE.pattern + r"\s*[\)\]\}>]")
+_WRAPPED_RRN_RE = re.compile(r"[\(\[\{<]\s*" + _RRN_RE.pattern + r"\s*[\)\]\}>]")
+_EMPTY_BRACKETS_RE = re.compile(r"\(\s*\)|\[\s*\]|\{\s*\}|<\s*>")
+
 SECTION_META: Dict[str, Tuple[str, str, str]] = {
     # id: (배지 영문, 배지 한글 색, 설명)
     "society": ("soc", "#0b4ea2", "사회와 경제, 두 눈으로 세상을 읽어요."),
@@ -127,8 +143,41 @@ def _date_label(date_str: str) -> str:
     return f"{dt.year}년 {dt.month}월 {dt.day}일 {_weekday_kr(date_str)}요일"
 
 
+def strip_private_info(text: str) -> str:
+    """공개 출력 전 입력 살균 — 이메일·전화번호·주민등록번호와 주변 잔여물을 제거한다.
+
+    `check_public_html` 의 차단 검사는 그대로 두고, RSS 제목·요약·본문·바이라인을
+    정규화·렌더링하기 전에 패턴 자체를 지운다. 라벨(`Email:`·`문의:`·`Tel:` 등)과
+    감싸던 괄호(`( )`·`[ ]`·`< >`)가 남으면 함께 지우고, 빈 괄호·중복 구두점을 정리한다.
+    """
+    if not isinstance(text, str) or not text:
+        return text if isinstance(text, str) else ""
+    out = _LABELED_EMAIL_RE.sub(" ", text)
+    out = _LABELED_PHONE_RE.sub(" ", out)
+    out = _LABELED_RRN_RE.sub(" ", out)
+    out = _WRAPPED_EMAIL_RE.sub(" ", out)
+    out = _WRAPPED_PHONE_RE.sub(" ", out)
+    out = _WRAPPED_RRN_RE.sub(" ", out)
+    out = _EMAIL_RE.sub(" ", out)
+    out = _RRN_RE.sub(" ", out)
+    out = _PHONE_RE.sub(" ", out)
+    for _ in range(3):
+        prev = out
+        out = _EMPTY_BRACKETS_RE.sub(" ", out)
+        out = re.sub(r"([\(\[])\s*[,;:]\s*", r"\1", out)
+        out = re.sub(r"\s*[,;:]\s*([\)\]])", r"\1", out)
+        out = re.sub(r"[ \t]+([,.;:!?])", r"\1", out)
+        out = re.sub(r",\s*([.!?])", r"\1", out)
+        out = re.sub(r"([,;:])(?:\s*[,;:])+", r"\1", out)
+        if out == prev:
+            break
+    out = re.sub(r"^[\s,;:·•|–—-]+", "", out)
+    out = re.sub(r"[\s,;:·•|–—-]+$", "", out)
+    return out
+
+
 def _text(value: Any, *, max_length: int = MAX_PUBLIC_TEXT) -> str:
-    """표시용 평문 정리(제어문자 제거·공백 정리·길이 제한). HTML 이스케이프는 하지 않는다."""
+    """표시용 평문 정리(제어문자·개인정보 제거·공백 정리·길이 제한). HTML 이스케이프는 하지 않는다."""
     if value is None or isinstance(value, (dict, list, tuple, set, bool)):
         return ""
     try:
@@ -136,6 +185,7 @@ def _text(value: Any, *, max_length: int = MAX_PUBLIC_TEXT) -> str:
     except Exception:  # noqa: BLE001 — 표시 불가 값은 빈 문자열
         return ""
     text = _CTRL_RE.sub(" ", text)
+    text = strip_private_info(text)
     text = re.sub(r"\s+", " ", text).strip()
     if max_length and len(text) > max_length:
         text = text[: max(0, max_length - 1)].rstrip() + "…"
