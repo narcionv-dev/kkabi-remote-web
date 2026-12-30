@@ -569,5 +569,100 @@ class AutoFixLoopTests(SelfImproveTestBase):
         self.assertFalse(self.lessons_path().exists())
 
 
+class FailureCodeAutoFixTests(SelfImproveTestBase):
+    """자율 수정 루프 각 실패 분기의 고정 실패 코드 태그 검증."""
+
+    def test_timeout_emits_verify_timeout(self):
+        def handler(_n, _args, _cwd):
+            return CommandResult(-1, "", "timeout", timed_out=True)
+        self.runner.unittest_handler = handler
+        llm = SeqLLM([
+            plan_json([edit("app.py", "hello", "bye")], summary="초기"),
+            plan_json([edit("app.py", "bye", "hi")], summary="수정 1"),
+        ])
+        coder = self.build(llm)
+        out = coder.handle_command("demo app.py greet 함수 수정")
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2, out)
+        self.assertIn("검증 테스트 실패", lines[0])
+        self.assertTrue(lines[0].endswith("[VERIFY_TIMEOUT]"), lines[0])
+        self.assertIn("python_unittest exit -1", lines[1])
+        self.assertIn("자율 수정 1회 시도", lines[1])
+        self.assertNotIn("[TEST_FAIL]", out)
+        self.assertEqual(self.github.calls, [])
+
+    def test_retry_llm_error_emits_llm_error(self):
+        self.runner.unittest_handler = self.app_test_handler()
+        llm = SeqLLM([
+            plan_json([edit("app.py", "hello", "bye")], summary="잘못된 수정"),
+            RuntimeError("boom"),
+        ])
+        coder = self.build(llm)
+        out = coder.handle_command("demo app.py greet 함수 수정")
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2, out)
+        self.assertIn("검증 테스트 실패", lines[0])
+        self.assertTrue(lines[0].endswith("[LLM_ERROR]"), lines[0])
+        self.assertIn("LLM 호출 실패", lines[1])
+        self.assertNotIn("exit -1", out)
+        self.assertIn("자율 수정 1회 시도", lines[1])
+        self.assertEqual(self.github.calls, [])
+
+    def test_retry_plan_rejected_emits_plan_rejected(self):
+        self.runner.unittest_handler = self.app_test_handler()
+        llm = SeqLLM([
+            plan_json([edit("app.py", "hello", "bye")], summary="잘못된 수정"),
+            "not json at all",
+            "still not json",
+        ])
+        coder = self.build(llm)
+        out = coder.handle_command("demo app.py greet 함수 수정")
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2, out)
+        self.assertIn("검증 테스트 실패", lines[0])
+        self.assertTrue(lines[0].endswith("[PLAN_REJECTED]"), lines[0])
+        self.assertIn("계획 거부", lines[1])
+        self.assertNotIn("exit -1", out)
+        self.assertEqual(self.github.calls, [])
+
+    def test_retry_edit_rejected_emits_edit_rejected(self):
+        self.runner.unittest_handler = self.app_test_handler()
+        llm = SeqLLM([
+            plan_json([edit("app.py", "hello", "bye")], summary="잘못된 수정"),
+            plan_json([edit("app.py", "not-in-file", "hi")], summary="수정 1"),
+            plan_json([edit("app.py", "not-in-file", "hi")], summary="수정 2"),
+        ])
+        coder = self.build(llm)
+        out = coder.handle_command("demo app.py greet 함수 수정")
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2, out)
+        self.assertIn("검증 테스트 실패", lines[0])
+        self.assertTrue(lines[0].endswith("[EDIT_REJECTED]"), lines[0])
+        self.assertIn("편집 거부", lines[1])
+        self.assertNotIn("exit -1", out)
+        self.assertEqual(self.github.calls, [])
+
+    def test_test_failure_emits_test_fail(self):
+        def handler(n, _args, _cwd):
+            return CommandResult(1, "", (
+                f"FAIL: test_case_{n} (test_app.AppTest)\n"
+                f'  File "test_app.py", line {5 + n}, in test_case_{n}\n'
+                f"AssertionError: case {n} failed\n"
+            ))
+        self.runner.unittest_handler = handler
+        llm = SeqLLM([
+            plan_json([edit("app.py", "hello", "a")], summary="초기"),
+            plan_json([edit("app.py", "a", "b")], summary="수정 1"),
+            plan_json([edit("app.py", "b", "c")], summary="수정 2"),
+        ])
+        coder = self.build(llm)
+        out = coder.handle_command("demo app.py greet 함수 수정")
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2, out)
+        self.assertTrue(lines[0].endswith("[TEST_FAIL]"), lines[0])
+        self.assertIn("python_unittest exit 1", lines[1])
+        self.assertIn("자율 수정 2회 시도", lines[1])
+
+
 if __name__ == "__main__":
     unittest.main()

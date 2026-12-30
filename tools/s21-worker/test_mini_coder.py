@@ -708,5 +708,81 @@ class MiniCoderTestBase(unittest.TestCase):
         self.assertIn("/task", bot._help_text())
 
 
+    # ---- 실패 코드 태그 ----
+    """실패 코드 태그 — 첫 줄 prefix·기존 문구는 유지하고 끝에 [CODE] 를 붙인다."""
+
+    def test_llm_error_tag(self):
+        llm = FakeLLM(error=RuntimeError("boom"))
+        coder = self.build(llm=llm)
+        out = coder.handle_command("demo 수정")
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2, out)
+        self.assertIn("❌ 미니 코더 실패", lines[0])
+        self.assertIn("LLM 호출 실패", lines[0])
+        self.assertTrue(lines[0].endswith("[LLM_ERROR]"), lines[0])
+
+    def test_plan_rejected_tag(self):
+        coder = self.build(llm=FakeLLM(response="not json at all"))
+        out = coder.handle_command("demo 수정")
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2, out)
+        self.assertIn("계획 거부", lines[0])
+        self.assertTrue(lines[0].endswith("[PLAN_REJECTED]"), lines[0])
+
+    def test_plan_rejected_tag_on_blocked_path(self):
+        coder = self.build(llm=FakeLLM(response=self.plan_json([self.edit(path=".env")])))
+        out = coder.handle_command("demo 수정")
+        self.assertIn("계획 거부 [PLAN_REJECTED]", out.splitlines()[0])
+
+    def test_edit_rejected_tag(self):
+        llm = FakeLLM(response=self.plan_json(
+            [self.edit(search="not-in-file", replace="hi")]))
+        coder = self.build(llm=llm)
+        out = coder.handle_command("demo 수정")
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2, out)
+        self.assertIn("편집 거부", lines[0])
+        self.assertTrue(lines[0].endswith("[EDIT_REJECTED]"), lines[0])
+        self.assertEqual(self.github.calls, [])
+
+    def test_test_fail_tag(self):
+        self.llm.response = self.plan_json()
+        self.runner.fail = lambda argv: "unittest" in argv
+        coder = self.build()
+        out = coder.handle_command("demo 인사말 수정")
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2, out)
+        self.assertIn("검증 테스트 실패", lines[0])
+        self.assertTrue(lines[0].endswith("[TEST_FAIL]"), lines[0])
+        self.assertIn("python_unittest exit 1", lines[1])
+
+    def test_verify_timeout_tag(self):
+        class TimeoutRunner(FakeRunner):
+            def run(self, argv, cwd, timeout):
+                args = [str(a) for a in argv]
+                self.calls.append({"argv": args, "cwd": str(cwd), "timeout": timeout})
+                if "unittest" in args:
+                    return CommandResult(-1, "", "timeout", timed_out=True)
+                return CommandResult(0, "ok", "")
+
+        self.llm.response = self.plan_json()
+        coder = self.build(runner=TimeoutRunner())
+        out = coder.handle_command("demo 인사말 수정")
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2, out)
+        self.assertIn("검증 테스트 실패", lines[0])
+        self.assertTrue(lines[0].endswith("[VERIFY_TIMEOUT]"), lines[0])
+        self.assertIn("python_unittest exit -1", lines[1])
+        self.assertEqual(self.github.calls, [])
+
+    def test_tag_helper_classifies_returncodes(self):
+        self.assertEqual(MiniCoder._verify_failure_code({"returncode": 1}), "TEST_FAIL")
+        self.assertEqual(MiniCoder._verify_failure_code({"returncode": -1}), "VERIFY_TIMEOUT")
+        self.assertEqual(MiniCoder._verify_failure_code({"returncode": -1, "timed_out": True}),
+                         "VERIFY_TIMEOUT")
+        self.assertEqual(MiniCoder._verify_failure_code({"returncode": -1, "failure_code": "LLM_ERROR"}),
+                         "LLM_ERROR")
+
+
 if __name__ == "__main__":
     unittest.main()

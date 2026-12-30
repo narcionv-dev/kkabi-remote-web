@@ -138,6 +138,17 @@ TEST_PROFILES: Tuple[str, ...] = ("python_unittest", "py_compile")
 # 1단계 MVP 자기개선 — 코드로 강제하는 상한 (설정으로 늘릴 수 없다)
 AUTO_FIX_MAX_ATTEMPTS = 2
 AUTO_FIX_TIMEOUT_SECONDS = 60
+
+# 실패 사유 고정 코드 태그 — 출력 첫 줄 끝에 `[CODE]` 로 붙는다 (기기 로그 없이 원인 구분용)
+FAILURE_CODE_LLM_ERROR = "LLM_ERROR"
+FAILURE_CODE_PLAN_REJECTED = "PLAN_REJECTED"
+FAILURE_CODE_EDIT_REJECTED = "EDIT_REJECTED"
+FAILURE_CODE_VERIFY_TIMEOUT = "VERIFY_TIMEOUT"
+FAILURE_CODE_TEST_FAIL = "TEST_FAIL"
+FAILURE_CODES: Tuple[str, ...] = (
+    FAILURE_CODE_LLM_ERROR, FAILURE_CODE_PLAN_REJECTED, FAILURE_CODE_EDIT_REJECTED,
+    FAILURE_CODE_VERIFY_TIMEOUT, FAILURE_CODE_TEST_FAIL,
+)
 MAX_RELATED_TEST_FILES = 12
 MAX_LESSON_RECORDS = lessons_mod.MAX_RECORDS  # 200
 MAX_LESSON_INJECT = lessons_mod.MAX_INJECT    # 3
@@ -1420,11 +1431,23 @@ class MiniCoder:
     def _two(line1: Any, line2: Any) -> str:
         return f"{one_line(line1)}\n{one_line(line2)}"
 
-    def _fail(self, alias: Any, stage: Any, reason: Any) -> str:
+    def _fail(self, alias: Any, stage: Any, reason: Any, code: Optional[str] = None) -> str:
+        tag = f" [{code}]" if code else ""
         return self._two(
-            f"❌ 미니 코더 실패 — {_short(alias, 40)}: {one_line(stage)}",
+            f"❌ 미니 코더 실패 — {_short(alias, 40)}: {one_line(stage)}{tag}",
             f"{_short(reason, 220)} · 커밋/푸시/PR 안 함",
         )
+
+    @staticmethod
+    def _verify_failure_code(verify: Dict[str, Any]) -> str:
+        """검증 실패 결과 → 고정 실패 코드 태그 (명시 코드 우선, 나머지는 타임아웃/테스트 실패 구분)."""
+        explicit = str(verify.get("failure_code") or "").strip()
+        if explicit:
+            return explicit
+        rc = verify.get("returncode")
+        if verify.get("timed_out") or (isinstance(rc, int) and not isinstance(rc, bool) and rc < 0):
+            return FAILURE_CODE_VERIFY_TIMEOUT
+        return FAILURE_CODE_TEST_FAIL
 
     # ------------------------------------------------------------------ 명령
 
@@ -1931,7 +1954,7 @@ class MiniCoder:
             exc_message = self.redact(str(exc))
             detail = f"{type(exc).__name__}: {exc_message}" if exc_message else type(exc).__name__
             self.log(f"[mini_coder] llm failed: {alias}: {type(exc).__name__}")
-            return self._fail(alias, "LLM 호출 실패", detail)
+            return self._fail(alias, "LLM 호출 실패", detail, FAILURE_CODE_LLM_ERROR)
 
         # 5) 계획 엄격 검증 (허용 외 필드·차단 경로·크기 초과 거부)
         #    JSON 형식 오류일 때만 Groq 폴백 1회 재시도(보안 가드 거부는 폴백하지 않음)
@@ -1942,7 +1965,7 @@ class MiniCoder:
                 allowed_prefixes=settings["allowed_path_prefixes"])
         except PlanFormatError as exc:
             if not self._fallback_available():
-                return self._fail(alias, "계획 거부", str(exc))
+                return self._fail(alias, "계획 거부", str(exc), FAILURE_CODE_PLAN_REJECTED)
             try:
                 fallback_raw = self._llm_generate_fallback(prompt)
                 plan = parse_llm_plan(
@@ -1952,20 +1975,20 @@ class MiniCoder:
                 raw = fallback_raw
             except MiniCoderError as retry_exc:
                 self.log(f"[mini_coder] fallback plan rejected: {alias}")
-                return self._fail(alias, "계획 거부", str(retry_exc))
+                return self._fail(alias, "계획 거부", str(retry_exc), FAILURE_CODE_PLAN_REJECTED)
             except Exception as retry_exc:
                 self.log(f"[mini_coder] fallback llm failed: {alias}: {type(retry_exc).__name__}")
                 detail = self.redact(str(retry_exc)) if str(retry_exc) else type(retry_exc).__name__
-                return self._fail(alias, "계획 거부", detail)
+                return self._fail(alias, "계획 거부", detail, FAILURE_CODE_PLAN_REJECTED)
         except MiniCoderError as exc:
-            return self._fail(alias, "계획 거부", str(exc))
+            return self._fail(alias, "계획 거부", str(exc), FAILURE_CODE_PLAN_REJECTED)
         summary = plan.summary or _short(instruction, 120)
 
         # 6) 편집 적용 (전 edits 검증 후 일괄 쓰기)
         try:
             originals, edited_paths = apply_plan(workspace, plan)
         except MiniCoderError as exc:
-            return self._fail(alias, "편집 거부", str(exc))
+            return self._fail(alias, "편집 거부", str(exc), FAILURE_CODE_EDIT_REJECTED)
 
         # 6.5) FINAL SECURITY SCAN — git diff 생성 → 민감정보·위험코드·신규 외부 URL·변경량 검사
         si = settings.get("self_improve") or {}
@@ -2084,7 +2107,8 @@ class MiniCoder:
                     except Exception as exc:
                         self.log(f"[mini_coder] retry llm failed: {alias}: {type(exc).__name__}")
                         verify = {"ok": False, "returncode": -1, "label": "LLM 호출 실패",
-                                  "output": self.redact(str(exc))}
+                                  "output": self.redact(str(exc)),
+                                  "failure_code": FAILURE_CODE_LLM_ERROR}
                         break
                     try:
                         retry_plan = parse_llm_plan(
@@ -2097,7 +2121,8 @@ class MiniCoder:
                             break
                         seen_sigs.append(sig)
                         verify = {"ok": False, "returncode": -1, "label": "계획 거부",
-                                  "output": str(exc)}
+                                  "output": str(exc),
+                                  "failure_code": FAILURE_CODE_PLAN_REJECTED}
                         continue
                     try:
                         retry_originals, retry_paths = apply_plan(workspace, retry_plan)
@@ -2107,7 +2132,8 @@ class MiniCoder:
                             break
                         seen_sigs.append(sig)
                         verify = {"ok": False, "returncode": -1, "label": "편집 거부",
-                                  "output": str(exc)}
+                                  "output": str(exc),
+                                  "failure_code": FAILURE_CODE_EDIT_REJECTED}
                         continue
                     for path, content in retry_originals.items():
                         if path not in originals:
@@ -2134,18 +2160,24 @@ class MiniCoder:
                     combined = str(verify.get("output") or "")
                     tail = _tail(self.redact(combined), 220)
                     exit_code = verify.get("returncode")
-                    reason = f"{profile} exit {exit_code}" + (f" · {tail}" if tail else "")
+                    code = self._verify_failure_code(verify)
+                    if code in (FAILURE_CODE_TEST_FAIL, FAILURE_CODE_VERIFY_TIMEOUT):
+                        reason = f"{profile} exit {exit_code}"
+                    else:
+                        reason = one_line(verify.get("label") or profile)
+                    if tail:
+                        reason += f" · {tail}"
                     if attempts_done > 0:
                         reason += f" (자율 수정 {attempts_done}회 시도)"
                     self.log(
-                        f"[mini_coder] verification failed: {alias}: {profile} exit {exit_code}")
+                        f"[mini_coder] verification failed: {alias}: {code}: {profile} exit {exit_code}")
                     self._record_lesson(
                         repo=repo, tags=_failure_tags(combined or reason),
                         symptom=(error_signature(combined, exit_code) or reason),
                         fix=(last_summary or "자율 수정 실패 — 수동 확인 필요"),
                         source="ci")
                     return self._two(
-                        f"❌ 미니 코더 실패 — {alias}: 검증 테스트 실패",
+                        f"❌ 미니 코더 실패 — {alias}: 검증 테스트 실패 [{code}]",
                         f"{reason} · 커밋/푸시/PR 안 함 (수정 원복)",
                     )
         else:
@@ -2157,16 +2189,19 @@ class MiniCoder:
                     restore_files(workspace, originals)
                     combined = f"{result.stdout or ''}\n{result.stderr or ''}"
                     tail = _tail(self.redact(combined), 220)
+                    code = self._verify_failure_code({
+                        "returncode": result.returncode,
+                        "timed_out": bool(getattr(result, "timed_out", False))})
                     reason = f"{profile} exit {result.returncode}" + (f" · {tail}" if tail else "")
                     self.log(
-                        f"[mini_coder] verification failed: {alias}: {profile} exit {result.returncode}")
+                        f"[mini_coder] verification failed: {alias}: {code}: {profile} exit {result.returncode}")
                     if si.get("enabled") and si.get("lessons"):
                         self._record_lesson(
                             repo=repo, tags=_failure_tags(combined or reason),
                             symptom=(error_signature(combined, result.returncode) or reason),
                             fix=(summary or "수동 확인 필요"), source="ci")
                     return self._two(
-                        f"❌ 미니 코더 실패 — {alias}: 검증 테스트 실패",
+                        f"❌ 미니 코더 실패 — {alias}: 검증 테스트 실패 [{code}]",
                         f"{reason} · 커밋/푸시/PR 안 함 (수정 원복)",
                     )
 
