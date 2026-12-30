@@ -158,6 +158,19 @@ class IssueQueueTests(unittest.TestCase):
         empty = build_settings({"enabled": True, "allowed_actors": []})
         self.assertEqual(empty["allowed_actors"], [])
 
+    def test_state_file_allows_only_relative_paths_without_traversal(self):
+        self.assertEqual(build_settings({"state_file": " state/queue.json "})["state_file"],
+                         "state/queue.json")
+        self.assertEqual(build_settings({"state_file": "state" + chr(92) + "queue.json"})["state_file"],
+                         "state" + chr(92) + "queue.json")
+        self.assertEqual(build_settings({"state_file": "x" * 400})["state_file"], "x" * 300)
+        for bad in ("/etc/passwd", "/tmp/queue.json", chr(92) + "etc" + chr(92) + "passwd",
+                    "C:" + chr(92) + "queue.json", "c:/queue.json", "../queue.json",
+                    "state/../../queue.json", ".." + chr(92) + "queue.json", "state/..",
+                    "state/queue\x00.json", "", "   ", None, 123, ["state/queue.json"]):
+            self.assertEqual(build_settings({"state_file": bad})["state_file"], "", repr(bad))
+        self.assertEqual(build_settings({})["state_file"], "")
+
     # ------------------------------------------------------------------ 조건 1: 비공개 저장소 한정
 
     def test_public_repo_rejected(self):
