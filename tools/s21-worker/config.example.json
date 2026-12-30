@@ -359,6 +359,11 @@
       "lessons_path": "state/lessons.jsonl"
     }
   },
+  "issue_queue": {
+    "enabled": false,
+    "repo": "narcionv-dev/s21-task-queue",
+    "poll_interval_seconds": 60
+  },
   "handoff": {
     "enabled": false,
     "notion_page_id": "",

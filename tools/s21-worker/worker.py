@@ -59,11 +59,12 @@ from modules.formatting import (
 )
 from modules.gitbap_digest import GitbapDigestModule
 from modules.github_watcher import GitHubWatcherModule
+from modules.issue_queue import IssueQueue, build_settings as build_issue_queue_settings
 from modules.kakao_memo import KakaoMemoModule
 from modules.kakao_place import KakaoPlaceModule
 from modules.mark_diff import MarkDiffModule
 from modules.mark_watch import MarkWatchModule
-from modules.mini_coder import MiniCoder
+from modules.mini_coder import ALIAS_PATTERN, MiniCoder
 from modules.notion_watcher import NotionWatcherModule
 from modules.rate_watch import RateWatchModule
 from modules.self_update import SelfUpdate
@@ -158,6 +159,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "workflow_file": "android-build.yml",
         "mode": "normal",
     },
+    # s21-task GitHub Issue 작업 큐 — 기본 비활성(opt-in). 꺼져 있으면 시작·틱·네트워크 변화 0.
+    "issue_queue": {
+        "enabled": False,
+        "repo": "",
+        "poll_interval_seconds": 60,
+    },
     "alerts": {
         "format_mode": "default",
         "dedupe_enabled": True,
@@ -191,6 +198,7 @@ def default_worker_state() -> Dict[str, Any]:
         "dedupe": {"keys": {}},
         "unchanged": {},
         "mini_coder": {"daily_count": {"date": None, "count": 0}, "last_task": None},
+        "issue_queue": {"last_poll_at": None, "last_status": None},
         "self_update": {"last_status": None, "last_action_at": None,
                         "restart_requested": False, "restart_pending": None},
         # v2.1.1 /status — 업타임·마지막 사이클·최근 24h 오류 기록
@@ -316,6 +324,9 @@ class Worker:
             self.env, self.config, transport=self.transport,
             now_fn=self.now_fn, log=self.log,
         )
+        # s21-task Issue 큐(opt-in) — issue_queue.enabled=true 일 때만 초기화·폴링.
+        self.issue_queue: Optional[IssueQueue] = None
+        self._init_issue_queue()
         self.task_state = TaskStateStore(
             self.base_dir / TASK_STATE_RELATIVE_PATH, redactor=self.redactor, now_fn=self.now_fn,
         )
@@ -581,6 +592,121 @@ class Worker:
         if callable(sync):
             sync(env=self.env, log=self.log, llm_client=self.llm_client)
         return self.mini_coder.handle_command(arg)
+
+    # ---------------------------------------------------------------- s21-task Issue 큐 (opt-in)
+
+    def _init_issue_queue(self) -> None:
+        """issue_queue.enabled=true 일 때만 IssueQueue 를 초기화한다 — 오류는 로그만 남기고 계속."""
+        try:
+            settings = build_issue_queue_settings(self.config)
+        except Exception as exc:
+            self.log(f"[WARN] issue_queue config: {type(exc).__name__}")
+            return
+        if settings.get("enabled") is not True:
+            return
+        try:
+            state_file = str(settings.get("state_file") or "").strip()
+            if state_file:
+                candidate = Path(state_file)
+                state_path = candidate if candidate.is_absolute() else self.base_dir / candidate
+            else:
+                state_path = self.base_dir / "state" / "issue_queue.json"
+            self.issue_queue = IssueQueue(
+                self.env, self.config, transport=self.transport, now_fn=self.now_fn,
+                log=self.log, state_path=state_path,
+            )
+        except Exception as exc:
+            self.issue_queue = None
+            self.log(f"[WARN] issue_queue init failed: {type(exc).__name__}")
+
+    def _issue_queue_due(self, now: float) -> bool:
+        """enabled 이고 poll_interval_seconds 가 지났을 때만 폴링한다(틱마다 요청 0)."""
+        queue = self.issue_queue
+        if queue is None or not queue.enabled:
+            return False
+        interval = queue.settings.get("poll_interval_seconds")
+        if isinstance(interval, bool) or not isinstance(interval, (int, float)):
+            interval = 60
+        iq_state = self.state.get("issue_queue")
+        last = iq_state.get("last_poll_at") if isinstance(iq_state, dict) else None
+        if isinstance(last, (int, float)) and not isinstance(last, bool):
+            if now - float(last) < float(interval):
+                return False
+        return True
+
+    def process_issue_queue(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """s21-task Issue 큐 1회 폴링 — 선점된 정제 작업만 mini_coder 경로로 실행하고 결과 라벨을 갱신한다."""
+        summary: Dict[str, Any] = {"status": "disabled"}
+        queue = self.issue_queue
+        if queue is None or not queue.enabled:
+            return summary
+        now_ts = self.now() if now is None else float(now)
+        iq_state = self.state.get("issue_queue")
+        if not isinstance(iq_state, dict):
+            iq_state = {"last_poll_at": None, "last_status": None}
+            self.state["issue_queue"] = iq_state
+        repo = str(queue.settings.get("repo") or "").strip()
+        if not repo:
+            summary["status"] = "no_repo"
+            self.log("[WARN] issue_queue: repo 미설정 — 폴링 건너뜀")
+            return summary
+        iq_state["last_poll_at"] = now_ts
+        try:
+            result = queue.poll_once(repo)
+        except Exception as exc:
+            reason = self.redactor.redact(str(exc))[:200]
+            self.log(f"[ERROR] issue_queue: {type(exc).__name__}: {reason}")
+            iq_state["last_status"] = "error"
+            self._record_error("issue_queue")
+            summary["status"] = "error"
+            self.save()
+            return summary
+        iq_state["last_status"] = result.status
+        summary["status"] = result.status
+        if result.status != "claimed" or result.task is None:
+            if result.status == "error" and result.reason:
+                self.log(f"[WARN] issue_queue: {self.redactor.redact(str(result.reason))[:200]}")
+            self.save()
+            return summary
+
+        task = result.task
+        alias = str(getattr(task, "alias", "") or "").strip()
+        instruction = str(getattr(task, "instruction", "") or "").strip()
+        issue_number = getattr(task, "issue_number", None)
+        summary["issue_number"] = issue_number
+        if not ALIAS_PATTERN.match(alias) or not instruction:
+            # 본문은 issue_queue 가 이미 검증·마스킹했지만 굳이 한 번 더 fail-closed 로 막는다.
+            self.log(f"[WARN] issue_queue: invalid task payload rejected (#{issue_number})")
+            self._finish_queue_task(queue, task, success=False, summary=summary)
+            self.save()
+            return summary
+
+        # 기존 /task 와 같은 mini_coder 경로 — 정제된 별칭·지시문 문자열만 데이터로 전달(셸 실행 없음).
+        try:
+            reply = self.handle_task(f"{alias} {instruction}")
+        except Exception as exc:
+            self.log(f"[ERROR] mini_coder: {type(exc).__name__}")
+            self._record_error("mini_coder")
+            reply = ""
+        lines = reply.splitlines() if reply else []
+        ok = bool(lines) and lines[0].startswith("✅ 미니 코더 완료")
+        self._finish_queue_task(queue, task, success=ok, summary=summary)
+        if reply:
+            self._emit_out(self.redactor.redact(reply))
+        self.log(f"[INFO] issue_queue: task #{issue_number} {'done' if ok else 'failed'}")
+        self.save()
+        return summary
+
+    def _finish_queue_task(self, queue: IssueQueue, task: Any, *, success: bool,
+                           summary: Dict[str, Any]) -> None:
+        """결과 라벨(s21-done/s21-failed) 부착 — 실패해도 로그만 남기고 루프를 유지한다."""
+        try:
+            labelled = bool(queue.finish_task(task, success=success))
+        except Exception as exc:
+            labelled = False
+            self.log(f"[WARN] issue_queue label: {type(exc).__name__}")
+        summary["ok"] = bool(success)
+        summary["labelled"] = labelled
 
     # ---------------------------------------------------------------- APK 자동화 배관 (opt-in)
 
@@ -1618,6 +1744,13 @@ class Worker:
                 except Exception as exc:
                     self.log(f"[ERROR] task_state: {type(exc).__name__}: {exc}")
                     self._record_error("task_state")
+            if self._issue_queue_due(now_ts):
+                try:
+                    summary["issue_queue"] = self.process_issue_queue(now_ts)
+                except Exception as exc:
+                    reason = self.redactor.redact(str(exc))[:200]
+                    self.log(f"[ERROR] issue_queue: {type(exc).__name__}: {reason}")
+                    self._record_error("issue_queue")
             for name in self.due_modules(now_ts):
                 result = self.run_module(name)
                 summary["modules"][name] = result
@@ -1807,6 +1940,8 @@ class Worker:
         lines.append(f"미니 코더: {'활성' if mini_on else '비활성'}")
         if self.build_pipeline.enabled:
             lines.append("APK 빌드 파이프라인: 활성")
+        if self.issue_queue is not None and self.issue_queue.enabled:
+            lines.append("Issue 큐(s21-task): 활성")
         return "\n".join(lines)
 
 
