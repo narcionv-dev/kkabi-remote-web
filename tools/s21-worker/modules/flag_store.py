@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """modules/flag_store.py — 텔레그램 `/flag` 안전 플래그 저장소.
 
-- **명시적 allowlist 의 boolean 플래그 6종만** 조회·변경할 수 있다.
+- **명시적 allowlist 의 boolean 플래그 7종만** 조회·변경할 수 있다.
   - `junior_news.html_enabled`        → `modules.junior_news.html_enabled`
   - `junior_news.dry_run`             → `modules.junior_news.dry_run`
   - `giveaway_watch.enabled`          → `modules.giveaway_watch.enabled`
@@ -9,6 +9,9 @@
   - `issue_queue.enabled`             → `issue_queue.enabled` (s21-task Issue 큐 ON/OFF)
   - `mini_coder.allow_ai_office`      → `mini_coder.allow_ai_office` (기본 false ·
     ON 이면 런타임 `mini_coder.allowed_repos["ai-office"] = "narcionv-dev/ai-office"` 1개만 보강)
+  - `mini_coder.allow_status_widget`  → `mini_coder.allow_status_widget` (기본 false ·
+    ON 이면 런타임 `mini_coder.allowed_repos["status-widget"] = "narcionv-dev/kkabi-status-widget-android"`
+    1개만 보강)
 - 숫자 플래그 `mini_coder.max_tasks_per_day` (1탭 5↔20 토글)만 별도 allowlist 로 변경할 수 있다.
   값은 아래 허용 상수 `LIMIT_VALUES = (5, 20)` 만 가능 — 그 밖의 숫자 입력은 전부 거부한다.
 - `auto_merge` · `allowed_repos` · `allow_hosts` · `telegram` · API 키·토큰·경로·명령어·비밀값·
@@ -35,6 +38,16 @@ ISSUE_QUEUE_FLAG_KEY = "issue_queue.enabled"
 AI_OFFICE_FLAG_KEY = "mini_coder.allow_ai_office"
 AI_OFFICE_ALIAS = "ai-office"
 AI_OFFICE_REPO = "narcionv-dev/ai-office"
+# 미니 코더 status-widget 저장소 허용 ON/OFF — config.json `mini_coder.allow_status_widget` (기본 false).
+# 토글은 아래 고정 alias 1개만 런타임 `allowed_repos` 에 보강/제거한다(원문 config.json 의 allowed_repos 는 불변).
+STATUS_WIDGET_FLAG_KEY = "mini_coder.allow_status_widget"
+STATUS_WIDGET_ALIAS = "status-widget"
+STATUS_WIDGET_REPO = "narcionv-dev/kkabi-status-widget-android"
+# 관리형 저장소 토글 키 → (allowed_repos alias, repo). 여기의 키는 미설정도 기본 false 로 본다.
+MANAGED_REPO_FLAGS: Dict[str, Tuple[str, str]] = {
+    AI_OFFICE_FLAG_KEY: (AI_OFFICE_ALIAS, AI_OFFICE_REPO),
+    STATUS_WIDGET_FLAG_KEY: (STATUS_WIDGET_ALIAS, STATUS_WIDGET_REPO),
+}
 # 허용 플래그 → config.json 안의 고정 경로. 여기 없는 키는 전부 거부한다.
 # ※ real config.json 에서는 `mini_coder` 섹션이 최상위(`mini_coder`)에 있고 MiniCoder 도 거기를 읽는다.
 #   `modules.mini_coder` 아래에 두는 예전/별칭 배치는 둘째 경로로 함께 지원한다.
@@ -46,6 +59,7 @@ FLAG_ALLOWLIST: Dict[str, Tuple[str, ...]] = {
     ISSUE_QUEUE_FLAG_KEY: ("issue_queue", "enabled"),
     # mini_coder 저장소 허용 토글 — boolean 1개만 저장하고 allowed_repos 보강은 런타임에서 파생.
     AI_OFFICE_FLAG_KEY: ("mini_coder", "allow_ai_office"),
+    STATUS_WIDGET_FLAG_KEY: ("mini_coder", "allow_status_widget"),
 }
 # 예전 배치 경로 — config 에 이미 존재할 때만 같이 읽고 같이 갱신한다(없는 경로는 새로 만들지 않음).
 FLAG_LEGACY_PATHS: Dict[str, Tuple[str, ...]] = {
@@ -213,17 +227,18 @@ def _repo_target(entry: Any) -> str:
     return ""
 
 
-def apply_ai_office_repo(config: Any, enabled: bool, *, persisted: Any = None) -> str:
-    """`mini_coder.allow_ai_office` 토글을 config 사본의 `mini_coder.allowed_repos` 에 반영.
+def apply_managed_repo(config: Any, alias: str, repo: str, enabled: bool, *,
+                       persisted: Any = None) -> str:
+    """관리형 저장소 토글을 config 사본의 `mini_coder.allowed_repos[alias]` 에 반영.
 
-    - ON: `ai-office` alias 가 없으면 문자열 `"narcionv-dev/ai-office"` 를 추가한다.
+    - ON: `alias` 가 없으면 문자열 `repo` 를 추가한다.
       이미 값이 있으면(사용자 지정 repo·dict 항목) 덮어쓰지 않고 그대로 존중한다.
-    - OFF: 이 토글이 넣을 수 있는 값(문자열 `"narcionv-dev/ai-office"`)과 정확히 같고,
-      원문 config.json(`persisted`)의 allowed_repos 에 `ai-office` 키가 없을 때만 제거한다.
+    - OFF: 이 토글이 넣을 수 있는 값(문자열 `repo`)과 정확히 같고,
+      원문 config.json(`persisted`)의 allowed_repos 에 `alias` 키가 없을 때만 제거한다.
       사용자가 직접 둔 alias·다른 값은 건드리지 않는다.
     반환: "added" | "present" | "kept" | "removed" | "absent" (감사·로그용 상태 문자열).
     """
-    if not isinstance(config, dict):
+    if not isinstance(config, dict) or not isinstance(alias, str) or not alias or not isinstance(repo, str):
         return "absent"
     section = config.get("mini_coder")
     repos = section.get("allowed_repos") if isinstance(section, dict) else None
@@ -236,23 +251,42 @@ def apply_ai_office_repo(config: Any, enabled: bool, *, persisted: Any = None) -
                 config["mini_coder"] = section
             repos = {}
             section["allowed_repos"] = repos
-        if AI_OFFICE_ALIAS in repos:
-            return "present" if _repo_target(repos[AI_OFFICE_ALIAS]) == AI_OFFICE_REPO else "kept"
-        repos[AI_OFFICE_ALIAS] = AI_OFFICE_REPO
+        if alias in repos:
+            return "present" if _repo_target(repos[alias]) == repo else "kept"
+        repos[alias] = repo
         return "added"
-    if repos is None or AI_OFFICE_ALIAS not in repos:
+    if repos is None or alias not in repos:
         return "absent"
     persisted_repos = None
     if isinstance(persisted, dict):
         p_section = persisted.get("mini_coder")
         if isinstance(p_section, dict):
             persisted_repos = p_section.get("allowed_repos")
-    if isinstance(persisted_repos, dict) and AI_OFFICE_ALIAS in persisted_repos:
+    if isinstance(persisted_repos, dict) and alias in persisted_repos:
         return "kept"
-    if repos.get(AI_OFFICE_ALIAS) != AI_OFFICE_REPO:
+    if repos.get(alias) != repo:
         return "kept"
-    repos.pop(AI_OFFICE_ALIAS, None)
+    repos.pop(alias, None)
     return "removed"
+
+
+def apply_flag_repo(config: Any, key: str, enabled: bool, *, persisted: Any = None) -> str:
+    """관리형 저장소 토글 키(`MANAGED_REPO_FLAGS`)를 반영 — 관리형 키가 아니면 아무 것도 하지 않는다."""
+    target = MANAGED_REPO_FLAGS.get(key)
+    if target is None:
+        return "absent"
+    return apply_managed_repo(config, target[0], target[1], enabled, persisted=persisted)
+
+
+def apply_ai_office_repo(config: Any, enabled: bool, *, persisted: Any = None) -> str:
+    """`mini_coder.allow_ai_office` 토글 반영 — `ai-office` alias 1개만 보강/제거."""
+    return apply_managed_repo(config, AI_OFFICE_ALIAS, AI_OFFICE_REPO, enabled, persisted=persisted)
+
+
+def apply_status_widget_repo(config: Any, enabled: bool, *, persisted: Any = None) -> str:
+    """`mini_coder.allow_status_widget` 토글 반영 — `status-widget` alias 1개만 보강/제거."""
+    return apply_managed_repo(config, STATUS_WIDGET_ALIAS, STATUS_WIDGET_REPO, enabled,
+                              persisted=persisted)
 
 
 def atomic_write_text(path: Path, text: str) -> None:
