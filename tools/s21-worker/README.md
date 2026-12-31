@@ -530,3 +530,39 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
 - 디스크 여유(`shutil.disk_usage`) < `disk_min_free_mb`(기본 500 MB) 또는 현재 프로세스 RSS(`/proc/self/status` VmRSS) > `mem_max_mb`(기본 200 MB) 이면 텔레그램 경고. 종류별 `cooldown_seconds`(기본 6시간) 동안 중복 알림을 억제합니다.
 - 미니 코더 `python_unittest` 프로파일은 편집 경로 아래 `test_*.py` 가 있는 디렉터리를 `unittest discover -s` 시작점으로 자동 선택합니다(예: `tools/s21-worker/modules/x.py` 수정 → `-s tools/s21-worker`; 없으면 기존 `.`).
 - 테스트: `test_worker_health.py` 37개 + `test_mini_coder.py` 회귀 1개 추가 → 전체 **687**개.
+
+## 15. S21 지표 위젯 (`modules/status_metrics.py` — 기본 비활성 · opt-in)
+
+배터리·RSS·디스크·로그 크기·s21-task-queue 카운트·플래그·AI provider 상태와 시간대별 위젯 문구를
+**900초(15분)** 마다 Cloudflare Worker `POST /metrics` 로 덮어쓰기 push 합니다(하루 96 write).
+
+```json
+"status_metrics": {
+  "enabled": false,
+  "interval_seconds": 900,
+  "relay_url": "",
+  "metrics_path": "/metrics",
+  "request_timeout_seconds": 10,
+  "ticker": {},
+  "ticker_file": "",
+  "max_ticker_chars": 120,
+  "queue": {},
+  "queue_file": "",
+  "flags": {},
+  "flags_file": "",
+  "allow_hosts": ["workers.dev"]
+}
+```
+
+- 켜면 `relay_url`(예: `https://kkabi-remote-web-relay.<계정>.workers.dev`)과 `.env`의 `RELAY_TOKEN`이 필요하며,
+  없으면 네트워크 요청 0회로 건너뛰고 로그·상태에만 남깁니다. HTTP 오류·타임아웃은 예외를 삼키고 로그만 남깁니다.
+- `relay_url` 은 **https + `allow_hosts`(기본 `*.workers.dev`)** 만 허용하며 토큰은 `Authorization` 헤더로만 보냅니다.
+- `ticker` 는 `ticker.example.json` 모양의 4슬롯(`morning`·`day`·`evening`·`night`) × `title`·`news`·`schedule`·`note`.
+  `ticker_file`(기본 `base_dir` 기준 상대경로) → 인라인 `ticker` 덮어쓰기 순서로 읽고, 길이 제한(`max_ticker_chars`, 기본 120)과
+  `SecretRedactor` 이중 마스킹을 거칩니다.
+- `slot` 은 KST 기준 `morning` 06~11 · `day` 11~19 · `evening` 19~24 · `night` 00~06 자동 판정.
+- `queue` 카운트는 `queue_file`(JSON: `{"open":0,"running":0,"done":0,"failed":0}`) 또는 인라인 `queue` 에서 읽고,
+  `flags` 는 워커 config 의 모듈 on/off·`issue_queue.enabled`·`mini_coder.max_tasks_per_day` 와 `flags_file`/`flags` 를 요약합니다(값 bool/int만).
+- `ai` 는 `LLM_PROVIDER`·`LLM_API_KEY`·`GROQ_API_KEY`·`OPENROUTER_API_KEY` 의 **존재 여부만** 요약하며 키 원문은 넣지 않습니다.
+- KWGT 위젯 수식·Flow 설정은 [`docs/kwgt-widget.md`](docs/kwgt-widget.md), Worker 계약은 `worker/README.md` 를 본다.
+- 테스트: `test_status_metrics.py` 57개(시간대·배터리·크기/필드 검증·마스킹·push 실패 비전파·AST 무해성).

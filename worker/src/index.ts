@@ -11,8 +11,11 @@
  *   POST /upload     원격 파일 올리기(v0.8.0)  { filename, mime, data(base64) } → { ok, file_id, filename, mime, size, ttlSeconds, expiresAt }
  *   GET  /file/:id   원격 파일 단발 조회(v0.8.0) → { ok, file_id, filename, mime, size, data(base64) } · 읽고 즉시 삭제 · 없으면 404
  *   GET  /health     설정 확인(앱에서 연결 점검용) → { ok, service, time }
+ *   POST /metrics    S21 지표(최신 1건) 덮어쓰기 → { ok, key, at }  (RELAY_TOKEN 필요 · 본문 최대 16KB)
+ *   GET  /metrics    S21 지표 최신 JSON → 지표 JSON · 없으면 404  (METRICS_READ_TOKEN 또는 RELAY_TOKEN)
  *
  * 모든 경로가 `Authorization: Bearer <RELAY_TOKEN>`을 요구한다. 토큰이 틀리면 401.
+ * (`GET /metrics`만 예외로, METRICS_READ_TOKEN이 설정돼 있으면 그 토큰만 허용한다.)
  * 앱이 동적 폴링(작업 중 0.75초·유휴 7초·대기 30초)으로 /next를 폴링해 명령을 가져가므로
  * 기기 쪽 인바운드 포트를 열 필요가 없다.
  *
@@ -22,6 +25,7 @@
  */
 
 import { isAuthorized } from "./auth.ts";
+import { METRICS_KEY, isMetricsReadAuthorized, readMetricsBody } from "./metrics.ts";
 import { createCommandBackend, resolveBackendSelection } from "./backend/factory.ts";
 import type { CommandBackendEnv } from "./backend/types.ts";
 import {
@@ -179,6 +183,38 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
     const method = request.method.toUpperCase();
+
+    // ---- /metrics : S21 위젯용 최신 지표 JSON -----------------------------
+    // GET은 METRICS_READ_TOKEN(설정 시)만, POST는 기존 RELAY_TOKEN만 허용한다.
+    if (path === "/metrics") {
+      if (method === "GET") {
+        if (!(await isMetricsReadAuthorized(request, env))) {
+          return fail(401, "unauthorized", { "www-authenticate": 'Bearer realm="kkabi-remote-web"' });
+        }
+        let stored: string | null;
+        try {
+          stored = await env.RESULTS.get(METRICS_KEY);
+        } catch {
+          return fail(503, "지표 저장소에서 읽지 못했습니다 — 잠시 뒤 다시 시도하세요");
+        }
+        if (stored === null) {
+          return json({ ok: false, error: "not_found", hint: "아직 POST /metrics 로 올라온 지표가 없습니다." }, 404);
+        }
+        return new Response(stored, { status: 200, headers: JSON_HEADERS });
+      }
+      if (!(await isAuthorized(request, env.RELAY_TOKEN))) {
+        return fail(401, "unauthorized", { "www-authenticate": 'Bearer realm="kkabi-remote-web"' });
+      }
+      if (method !== "POST") return fail(405, "method_not_allowed", { allow: "GET, POST" });
+      const metricsBody = await readMetricsBody(request);
+      if (!metricsBody.ok) return fail(metricsBody.status, metricsBody.error);
+      try {
+        await env.RESULTS.put(METRICS_KEY, metricsBody.serialized);
+      } catch {
+        return fail(503, "지표를 저장하지 못했습니다 — 잠시 뒤 다시 시도하세요");
+      }
+      return json({ ok: true, key: METRICS_KEY, at: Date.now() });
+    }
 
     if (!(await isAuthorized(request, env.RELAY_TOKEN))) {
       return fail(401, "unauthorized", { "www-authenticate": 'Bearer realm="kkabi-remote-web"' });

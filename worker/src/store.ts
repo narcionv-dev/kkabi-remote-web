@@ -37,6 +37,8 @@ export interface Env {
   CMDQ: KVNamespace;
   RESULTS: KVNamespace;
   RELAY_TOKEN: string;
+  /** `GET /metrics` 전용 읽기 토큰(선택) — 설정하면 이 토큰만 읽기를 허용하고, 없으면 RELAY_TOKEN을 요구한다. */
+  METRICS_READ_TOKEN?: string;
   COMMAND_TTL_SECONDS?: string;
   RESULT_TTL_SECONDS?: string;
   /** v0.8.0 — 원격 파일 업로드 임시 키 TTL(초, 60~600으로 클램프). */

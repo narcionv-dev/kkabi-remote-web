@@ -1,0 +1,26 @@
+{
+  "morning": {
+    "title": "아침",
+    "news": "아침 뉴스 한 줄을 여기에",
+    "schedule": "오늘 일정 한 줄을 여기에",
+    "note": "챙길 것 메모"
+  },
+  "day": {
+    "title": "낮",
+    "news": "낮 뉴스 한 줄을 여기에",
+    "schedule": "낮 일정 한 줄을 여기에",
+    "note": ""
+  },
+  "evening": {
+    "title": "저녁",
+    "news": "저녁 뉴스 한 줄을 여기에",
+    "schedule": "퇴근·저녁 일정을 여기에",
+    "note": ""
+  },
+  "night": {
+    "title": "밤",
+    "news": "밤 뉴스 한 줄을 여기에",
+    "schedule": "내일 첫 일정을 여기에",
+    "note": ""
+  }
+}

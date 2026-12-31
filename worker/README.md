@@ -23,6 +23,7 @@
 ## API
 
 모든 경로에 `Authorization: Bearer <RELAY_TOKEN>`이 필요합니다. 토큰이 없거나 틀리면 `401`.
+(예외: `GET /metrics`는 `METRICS_READ_TOKEN`이 설정돼 있으면 **그 읽기 전용 토큰만** 허용합니다.)
 
 | 메서드·경로 | 본문 / 쿼리 | 응답 |
 | --- | --- | --- |
@@ -34,6 +35,57 @@
 | `GET /file/:id` (v0.8.0) | — | `200 { ok, file_id, filename, mime, size, data }` · **읽자마자 삭제(단발)** · 없거나 만료·이미 소비면 `404 { ok:false, error:"not_found", hint }` |
 | `GET /status` | 선택(PR-T1): `?compact=1`·`?maxChars=100~4000`·`?sinceHash=<64hex>`·`If-None-Match` | `200 { ok, volatile: true, observationSource: "isolate_memory", observed, alive, health, lastPollAt, lastCommandAt, lastCommandFinishedAt, lastErrorAt, mode, queueLen, process, poll, webview, screen, ageMs, time, kvEstimate }` · opt-in 시 `ETag`/`304`·`sinceHash`·compact |
 | `GET /health` | — | `200 { ok, service, time, backend, backendReason }` (`backend`: `kv\|do`, 앱은 `ok`·`service`만 봄) |
+| `POST /metrics` | S21 지표 JSON(최대 16KB, 아래 스키마) | `200 { ok, key, at }` · 인증은 `RELAY_TOKEN`만 · 400/413/503 |
+| `GET /metrics` | — | `200` 최신 지표 JSON (`application/json`, `Cache-Control: no-store`) · 없으면 `404 { ok:false, error:"not_found" }` · 인증은 `METRICS_READ_TOKEN`(설정 시) 또는 `RELAY_TOKEN` |
+
+### S21 지표 위젯 — `POST /metrics` · `GET /metrics` (opt-in)
+
+S21 Termux 의 `status_metrics` 모듈이 15분(900초)마다 최신 지표 1건을 `POST /metrics` 로 덮어쓰고,
+갤럭시 홈 화면 KWGT 위젯이 `GET /metrics` 로 읽는다. 저장은 `RESULTS` KV의 **단일 키 `s21_metrics_latest`** 에
+정규화된 JSON 문자열로만 하며(`list` 0회, 키 추가 없음), 900초 간격이면 하루 96 write 로 무료 한도(1,000/일) 안이다.
+기존 `/cmd`·`/next`·`/result`·`/status`·`/upload`·`/file/:id` 경로와 큐 구조는 바뀌지 않는다.
+
+**인증**
+- `POST /metrics`: 기존 `RELAY_TOKEN`만(`METRICS_READ_TOKEN`으로는 401).
+- `GET /metrics`: `METRICS_READ_TOKEN`이 비어 있지 않으면 **그 토큰만**, 미설정이면 `RELAY_TOKEN`만.
+  둘 다 비어 있으면 401 — 무인증 공개는 없다.
+
+**본문 상한·검증** (실패는 모두 `{ ok:false, error }`)
+- 최대 **16KB(UTF-8 바이트)** — 초과 시 `413`.
+- 빈 본문·잘못된 UTF-8/JSON·배열/원시값 → `400`.
+- 필수 8필드만 허용(모르는 필드·누락 필드 `400`):
+  `updated_at`(ISO 8601 + 시간대) · `slot`(`morning\|day\|evening\|night`) ·
+  `device { battery_pct:0~100\|null, charging:bool\|null, temp_c:-50~150\|null }` ·
+  `worker { rss_mb\|null, disk_free_mb\|null, log_bytes:int\|null, interval_seconds:10~86400\|null }` ·
+  `queue { open, running, done, failed }`(모두 0 이상 정수) ·
+  `flags`(키 `^[a-z][a-z0-9_.-]{0,63}$` · 값 bool 또는 정수 · 최대 32개) ·
+  `ai { provider:string\|null, configured:bool, groq:bool, openrouter:bool }` ·
+  `ticker { morning, day, evening, night }` 각 `{ title, news, schedule, note }`(200자 이하 문자열, 제어문자 불가).
+- `ghp_`·`github_pat_`·`sk-`·`AIza`·`xox`·JWT·텔레그램 봇 토큰·`Bearer …`·`api_key=`·`?token=` 같은
+  비밀값 패턴이 문자열에 하나라도 보이면 `400`으로 거부한다(fail-closed). 알려진 필드만 새 객체로 다시 만들어 저장한다.
+- KV put 실패는 `503`으로 알리고 성공을 주장하지 않는다. `GET` KV 오류도 `503`.
+
+**응답 예시** (`GET /metrics`, 저장된 JSON 그대로)
+
+```json
+{
+  "updated_at": "2027-01-01T00:50:01+09:00",
+  "slot": "night",
+  "device": { "battery_pct": 82, "charging": true, "temp_c": 31.5 },
+  "worker": { "rss_mb": 45.2, "disk_free_mb": 12345.6, "log_bytes": 4096, "interval_seconds": 900 },
+  "queue": { "open": 1, "running": 0, "done": 12, "failed": 2 },
+  "flags": { "issue_queue": true, "mini_coder.max_tasks_per_day": 20 },
+  "ai": { "provider": "gemini", "configured": true, "groq": true, "openrouter": false },
+  "ticker": {
+    "morning": { "title": "아침", "news": "…", "schedule": "…", "note": "…" },
+    "day": { "title": "낮", "news": "…", "schedule": "…", "note": "…" },
+    "evening": { "title": "저녁", "news": "…", "schedule": "…", "note": "…" },
+    "night": { "title": "밤", "news": "…", "schedule": "…", "note": "…" }
+  }
+}
+```
+
+KWGT 위젯 수식·Flow 설정은 `tools/s21-worker/docs/kwgt-widget.md` 를 본다.
 
 ### 원격 파일 업로드 (v0.8.0) — `POST /upload` · `GET /file/:id` · `upload_file` 명령
 
