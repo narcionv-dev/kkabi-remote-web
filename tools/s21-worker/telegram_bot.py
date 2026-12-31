@@ -10,7 +10,7 @@
 /junior_answer [YYYY-MM-DD] (주니어 신문 비공개 정답표 — 관리자 TELEGRAM_CHAT_ID 전용, state.answer_keys),
 /task <repo_alias> <지시문> | status (미니 코더 — 기본 비활성), /menu (또는 /m — 인라인 버튼 메뉴),
 /flag [list | <key> on|off | mini_coder.max_tasks_per_day 5|20]
-  (allowlist 안전 플래그 조회·변경 + 1탭 토글 인라인 버튼(7종 · 한도 5↔20) — modules/flag_store.py),
+  (allowlist 안전 플래그 조회·변경 + 1탭 토글 인라인 버튼(8종 · 한도 5↔20) — modules/flag_store.py),
 /update [check|apply] (git ff-only 자체 업데이트 — 기본 비활성, modules/self_update.py)
 - `.txt` 문서 첨부 (허용된 TELEGRAM_CHAT_ID 전용, 32KB 이하): 파일 안의 명령을 읽어
   일반 텍스트 명령과 같은 ALLOWED_BOT_COMMANDS 파서/디스패처로 넘긴다.
@@ -77,6 +77,7 @@ FLAG_BUTTON_LABELS = {
     "issue_queue.enabled": "Issue 큐",
     "mini_coder.allow_ai_office": "ai-office",
     "mini_coder.allow_status_widget": "status-widget",
+    "status_metrics.enabled": "상태 위젯",
 }
 FLAG_TEXT = "🚩 안전 플래그 — 버튼을 눌러 바로 켜고 끌 수 있어요."
 MAX_CALLBACK_DATA_BYTES = 64
@@ -111,7 +112,7 @@ def build_limit_button(current: Any) -> Dict[str, str]:
 
 
 def build_flag_keyboard(flag_values: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """FLAG_KEYS 7종 1탭 토글 인라인 키보드 — 현재 상태에 맞는 반대 상태로 전환하는 버튼 1개씩.
+    """FLAG_KEYS 8종 1탭 토글 인라인 키보드 — 현재 상태에 맞는 반대 상태로 전환하는 버튼 1개씩.
 
     flag_values 에 `mini_coder.max_tasks_per_day` 키가 있으면 한도 5↔20 버튼을 마지막 줄에 덧붙인다.
     """

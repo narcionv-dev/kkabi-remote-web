@@ -154,7 +154,7 @@ class IssueQueueFlagKeyboardTests(unittest.TestCase):
             flag_store.LIMIT_FLAG_KEY: 20,
         })
         rows = keyboard["inline_keyboard"]
-        self.assertEqual(len(rows), 8)  # boolean 7종 + 한도 버튼
+        self.assertEqual(len(rows), 9)  # boolean 8종 + 한도 버튼
         issue_button = rows[4][0]
         self.assertEqual(issue_button["callback_data"], "flag:4:on")
         self.assertIn("Issue 큐", issue_button["text"])
@@ -170,7 +170,7 @@ class IssueQueueFlagKeyboardTests(unittest.TestCase):
         self.assertTrue(on_button["text"].endswith(" ON"))
         self.assertEqual(parse_flag_callback(on_button["callback_data"]),
                          (ISSUE_QUEUE_FLAG_KEY, "off"))
-        self.assertIsNone(parse_flag_callback("flag:7:on"))
+        self.assertIsNone(parse_flag_callback("flag:8:on"))
 
 
 class IssueQueueFlagWorkerTests(unittest.TestCase):

@@ -1180,14 +1180,15 @@ class Worker:
         return telegram_bot.MENU_TEXT, telegram_bot.build_menu_keyboard(self._menu_states())
 
     def _read_flag_value(self, key: str) -> Optional[bool]:
-        """유효 config 기준 boolean 플래그 값 — 관리형 저장소 토글은 미설정도 기본 false 로 본다."""
+        """유효 config 기준 boolean 플래그 값 — 관리형 저장소 토글·기본 false 플래그는 미설정도 false 로 본다."""
         value = flag_store.read_flag(self.config, key)
-        if value is None and key in flag_store.MANAGED_REPO_FLAGS:
+        if value is None and (key in flag_store.MANAGED_REPO_FLAGS
+                              or key in flag_store.DEFAULT_FALSE_FLAGS):
             return False
         return value
 
     def _flag_values(self) -> Dict[str, Any]:
-        """1탭 플래그 버튼 라벨용 안전 플래그 7종 + 일일 한도 현재값 (미설정은 None)."""
+        """1탭 플래그 버튼 라벨용 안전 플래그 8종 + 일일 한도 현재값 (미설정은 None)."""
         values: Dict[str, Any] = {key: self._read_flag_value(key)
                                   for key in flag_store.FLAG_KEYS}
         values[flag_store.LIMIT_FLAG_KEY] = flag_store.read_limit(self.config)
@@ -1365,14 +1366,18 @@ class Worker:
                 flag_store.set_path_value(base, path_tuple, value)
             self._base_config = base
             # 저장된 /toggle 덮어쓰기가 config 값을 가리지 않게 제거 — 이제 config 가 기준.
-            if key == "giveaway_watch.enabled":
+            flag_module = {"giveaway_watch.enabled": "giveaway_watch",
+                           flag_store.STATUS_METRICS_FLAG_KEY: "status_metrics"}.get(key)
+            if flag_module:
                 toggles = self.state.get("module_toggles")
-                if isinstance(toggles, dict) and "giveaway_watch" in toggles:
-                    toggles.pop("giveaway_watch", None)
+                if isinstance(toggles, dict) and flag_module in toggles:
+                    toggles.pop(flag_module, None)
                     self.save()
             self._apply_effective_config()
             if key == flag_store.ISSUE_QUEUE_FLAG_KEY:
                 return self._apply_issue_queue_runtime(value is True)
+            if key == flag_store.STATUS_METRICS_FLAG_KEY:
+                return self._apply_status_metrics_runtime(value is True)
             if key == "mini_coder.self_improve.enabled":
                 settings = getattr(self.mini_coder, "settings", None)
                 si = settings.get("self_improve") if isinstance(settings, dict) else None
@@ -1421,6 +1426,25 @@ class Worker:
         self.issue_queue = None
         self._init_issue_queue()
         return self.issue_queue is not None and self.issue_queue.enabled is True
+
+    def _apply_status_metrics_runtime(self, enabled: bool) -> bool:
+        """status_metrics.enabled 토글 즉시 반영 — ON 이면 마지막 실행 시각을 지워 15분 대기 없이 다음 사이클에 바로 첫 push.
+
+        모듈의 interval 쿨다운은 `state.last_run` 으로만 판단하므로(`due_modules`), 여기서
+        `last_run["status_metrics"]` 를 비우면 다음 `run_once` 에서 due 로 잡혀 첫 `POST /metrics` 가 나간다.
+        OFF 는 예약을 건드리지 않고 config 만 끄면 `enabled_module_names()` 에서 빠진다.
+        """
+        if enabled is not True:
+            return True
+        module = self.modules.get("status_metrics")
+        if module is None:
+            return True
+        last_run = self.state.get("last_run")
+        if isinstance(last_run, dict) and "status_metrics" in last_run:
+            last_run.pop("status_metrics", None)
+            self.save()
+        self.log("[INFO] /flag status_metrics.enabled=on — schedule reset for immediate first push")
+        return True
 
     def _handle_limit_flag(self, key: str, word: str) -> str:
         """일일 한도 플래그 — 허용된 5|20 정수만 저장·런타임 반영한다."""
@@ -1666,7 +1690,7 @@ class Worker:
                 if name in self.modules and isinstance(value, bool)}
 
     def _restore_persisted_flag_overrides(self) -> None:
-        """flag_store(config.json) 에 저장된 `issue_queue.enabled` · 관리형 저장소 허용 토글을 시작 시 되살린다.
+        """flag_store(config.json) 에 저장된 `issue_queue.enabled` · `status_metrics.enabled` · 관리형 저장소 허용 토글을 시작 시 되살린다.
 
         호출자가 넘긴 config 사본이 오래됐어도 재시작 후 /flag 로 고른 ON/OFF 를 유지한다.
         config.json 이 없거나 깨졌거나 값이 boolean 이 아니면 아무 것도 바꾸지 않는다.
@@ -1677,13 +1701,18 @@ class Worker:
         except flag_store.FlagError:
             return
         value = flag_store.read_flag(doc, flag_store.ISSUE_QUEUE_FLAG_KEY)
+        metrics_value = flag_store.read_flag(doc, flag_store.STATUS_METRICS_FLAG_KEY)
         repo_values = {key: flag_store.read_flag(doc, key) for key in flag_store.MANAGED_REPO_FLAGS}
-        if not isinstance(value, bool) and not any(isinstance(v, bool) for v in repo_values.values()):
+        if (not isinstance(value, bool) and not isinstance(metrics_value, bool)
+                and not any(isinstance(v, bool) for v in repo_values.values())):
             return
         base = copy.deepcopy(self._base_config)
         if isinstance(value, bool):
             for path_tuple in flag_store.resolve_update_paths(base, flag_store.ISSUE_QUEUE_FLAG_KEY):
                 flag_store.set_path_value(base, path_tuple, value)
+        if isinstance(metrics_value, bool):
+            for path_tuple in flag_store.resolve_update_paths(base, flag_store.STATUS_METRICS_FLAG_KEY):
+                flag_store.set_path_value(base, path_tuple, metrics_value)
         for key, repo_value in repo_values.items():
             if not isinstance(repo_value, bool):
                 continue
