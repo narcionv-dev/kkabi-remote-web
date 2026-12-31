@@ -3,7 +3,7 @@
 
 - 활성 모듈을 주기(interval_seconds)에 맞춰 실행하고, 알림은 텔레그램으로 보낸다.
 - 공유 제어판 commands.json 의 허용 명령을 처리한다 (command_runner.py).
-- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /place · /memo · /junior · /junior_answer · /task · /flag · /update).
+- 선택적 텔레그램 2-way 명령 (/status · /digest · /ddalkak · /check · /pause · /resume · /ask · /handoff · /toggle · /setkey · /setrelay · /place · /memo · /junior · /junior_answer · /task · /flag · /update).
 - 선택적 안전 자동 업데이트 (기본 비활성, auto_update.py).
 - 선택적 텔레그램 자체 업데이트 (/update [check|apply] — 기본 비활성, modules/self_update.py).
   ff-only pull → unittest 통과 시 `os.execv` 로 같은 인자·환경에서 스스로 재시작.
@@ -79,7 +79,12 @@ from modules.web_qa import WebQaModule
 from modules.task_state import (STATE_RELATIVE_PATH as TASK_STATE_RELATIVE_PATH,
                                 TaskStateStore, resume_action)
 from modules.worker_health import WorkerHealthModule
-from modules.status_metrics import StatusMetricsModule
+from modules.status_metrics import (
+    DEFAULT_ALLOW_HOSTS as STATUS_METRICS_DEFAULT_ALLOW_HOSTS,
+    StatusMetricsModule,
+    load_module_config as load_status_metrics_config,
+    validate_relay_url,
+)
 from instance_lock import InstanceLock, busy_message, lock_path_for
 
 VERSION = "2.1.1"
@@ -616,6 +621,92 @@ class Worker:
             deletion = "원본 메시지 삭제 완료" if deleted else "메시지 삭제 실패 — 직접 삭제 권장"
             inside = f"{detail} · {deletion}" if detail else deletion
             reply = f"{reply} ({inside})"
+        return self.redactor.redact(reply)
+
+    # ---------------------------------------------------------------- /setrelay (RELAY_URL)
+
+    _RELAY_URL_ERROR_REASONS: Dict[str, str] = {
+        "relay_url is empty": "URL 이 비어 있습니다",
+        "relay_url must use https": "https:// 여야 합니다",
+        "relay_url must not contain userinfo": "userinfo(@) 는 허용되지 않습니다",
+        "relay_url must not contain query or fragment": "? 쿼리·# 조각은 허용되지 않습니다",
+        "relay_url must be an origin without a path": "경로 없이 오리진만 입력하세요",
+        "relay_url has an invalid port": "포트 형식이 잘못됐습니다",
+        "relay_url must use port 443": "443 포트만 허용됩니다",
+        "relay_url host is invalid": "호스트 형식이 잘못됐습니다",
+        "relay_url host must be a hostname, not an IP address": "IP 주소는 허용되지 않습니다",
+        "relay_url host is not allowed": "허용되지 않은 호스트입니다",
+    }
+
+    def _status_metrics_allow_hosts(self) -> Tuple[str, ...]:
+        """status_metrics 모듈 설정의 allow_hosts — 설정이 깨졌으면 기본값(workers.dev)으로 fail-closed."""
+        try:
+            cfg = load_status_metrics_config(self.module_cfg("status_metrics"))
+            hosts = tuple(str(host).strip().lower() for host in cfg.get("allow_hosts") or ()
+                          if str(host).strip())
+            if hosts:
+                return hosts
+        except Exception:
+            pass
+        return tuple(STATUS_METRICS_DEFAULT_ALLOW_HOSTS)
+
+    def _status_metrics_config_relay_url(self) -> str:
+        """config.modules.status_metrics.relay_url 이 비어 있지 않은지 — .env RELAY_URL 보다 config 가 우선한다."""
+        cfg = self.module_cfg("status_metrics")
+        return str(cfg.get("relay_url") or "").strip()
+
+    def _relay_url_reject_reason(self, code: str, allow_hosts: Tuple[str, ...]) -> str:
+        """validate_relay_url() 거부 사유를 짧은 한국어 안내로 바꾼다(입력 원문은 절대 넣지 않는다)."""
+        if code == "relay_url host is not allowed":
+            return f"허용되지 않은 호스트입니다 ({', '.join(allow_hosts)} 만 허용)"
+        return self._RELAY_URL_ERROR_REASONS.get(code, "형식이 올바르지 않습니다")
+
+    def apply_setrelay(self, arg: str) -> Tuple[bool, str, Optional[str]]:
+        """텔레그램 `/setrelay <https://...workers.dev>` 처리 — `.env` RELAY_URL 원자적 갱신 + 즉시 반영.
+
+        - http·허용 밖 호스트·경로·쿼리·userinfo·비 443 포트는 status_metrics.validate_relay_url()
+          로 fail-closed 거부하고 `.env` 를 건드리지 않는다.
+        - 정확한 `/metrics` 경로와 끝 `/` 는 정규화로 떼어낸다.
+        - 저장 성공 시 worker.env · status_metrics.env 사본을 hot-reload 하고 예약(last_run)을 비워
+          다음 사이클에 곧바로 POST /metrics 가 나가게 한다(지표 위젯이 켜져 있을 때).
+        """
+        if not str(arg or "").strip():
+            return True, setkey.SETRELAY_USAGE_TEXT, None
+        try:
+            candidate = setkey.normalize_relay_url_arg(arg)
+        except setkey.SetKeyError as exc:
+            self.log("[WARN] /setrelay rejected: invalid format")
+            return False, f"❌ {exc}", None
+        allow_hosts = self._status_metrics_allow_hosts()
+        try:
+            normalized = validate_relay_url(candidate, allow_hosts)
+        except ValueError as exc:
+            code = str(exc)
+            self.log(f"[WARN] /setrelay rejected: {code[:80]}")
+            return False, f"❌ relay URL 거부 — {self._relay_url_reject_reason(code, allow_hosts)}", None
+        try:
+            setkey.save_relay_url(self.env_path, normalized)
+        except setkey.SetKeyError as exc:
+            return False, f"❌ {exc}", None
+        self.env[setkey.RELAY_URL_ENV_KEY] = normalized
+        self._reload_after_setkey()
+        self._reset_status_metrics_schedule()
+        if self._status_metrics_enabled():
+            detail = "다음 사이클에 바로 push"
+        else:
+            detail = "지표 위젯 꺼짐(/flag 로 켜기)"
+        if self._status_metrics_config_relay_url():
+            detail += " · ⚠️ config relay_url 우선"
+        return True, f"✅ RELAY_URL 저장 완료 ({detail})", None
+
+    def handle_setrelay_message(self, arg: str, message: Dict[str, Any]) -> str:
+        """텔레그램 /setrelay 디스패처 — 채팅 재검증 · 거부 시 .env 무변경 · 응답에 값 원문 비노출."""
+        msg = message if isinstance(message, dict) else {}
+        chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+        if not self.bot.is_authorized_chat(chat.get("id")):
+            self.log("[WARN] unauthorized /setrelay ignored")
+            return "⛔ 허용되지 않은 채팅입니다."
+        _ok, reply, _detail = self.apply_setrelay(arg)
         return self.redactor.redact(reply)
 
     def handle_task(self, arg: str) -> str:
@@ -1291,6 +1382,9 @@ class Worker:
         def setkey_cmd(arg: str, message: Dict[str, Any]) -> str:
             return self.handle_setkey_message(arg, message)
 
+        def setrelay_cmd(arg: str, message: Dict[str, Any]) -> str:
+            return self.handle_setrelay_message(arg, message)
+
         def place(arg: str) -> str:
             # 온디맨드 카카오맵 장소 검색 — 키 미설정이면 /setkey kakao 안내 문자열을 돌려준다.
             module = self.modules.get("kakao_place")
@@ -1329,7 +1423,7 @@ class Worker:
         return {"status": status, "digest": digest, "ddalkak": ddalkak,
                 "check": check, "pause": pause, "resume": resume,
                 "ask": ask, "handoff": handoff, "toggle": toggle,
-                "setkey": setkey_cmd, "place": place, "memo": memo, "junior": junior,
+                "setkey": setkey_cmd, "setrelay": setrelay_cmd, "place": place, "memo": memo, "junior": junior,
                 "junior_answer": self.handle_junior_answer,
                 "task": task, "flag": self.handle_flag, "update": self.handle_update,
                 "task_status": task_status, "setkey_status": setkey_status}

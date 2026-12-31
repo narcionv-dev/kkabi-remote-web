@@ -11,6 +11,9 @@
   쓰고 `os.replace()` 로 원자적 교체한다.
 - `LLM_PROVIDER` · `LLM_MODEL` · `LLM_API_KEY` 줄만 갱신하고 다른 모든 줄(주석·토큰·chat_id 등)은
   원문 그대로 보존한다.
+- 텔레그램 `/setrelay <https://...workers.dev>` 용 `normalize_relay_url_arg()` · `save_relay_url()` 은
+  `.env` 의 `RELAY_URL` 한 줄만 원자적으로 갱신한다(스킴·호스트 검증은 호출자가
+  status_metrics.validate_relay_url() 로 fail-closed 수행).
 - 반환값·예외 메시지·로그에 API 키 원문을 담지 않는다.
 """
 
@@ -23,6 +26,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib import parse as urlparse
 
 ALLOWED_PROVIDERS = ("gemini", "openai", "openai-compatible")
 DEFAULT_MODELS = {"gemini": "gemini-2.5-flash", "openai": "gpt-4o-mini"}
@@ -47,6 +51,11 @@ OPENROUTER_LABEL = "OpenRouter"
 RELAY_PROVIDER = "relay"
 RELAY_ENV_KEY = "RELAY_TOKEN"
 RELAY_LABEL = "Relay"
+# Relay URL(지표 위젯 push 대상) — `/setrelay <https://...workers.dev>` 가 RELAY_URL 한 줄만 갱신한다.
+RELAY_URL_ENV_KEY = "RELAY_URL"
+MAX_RELAY_URL_LENGTH = 512
+SETRELAY_USAGE_TEXT = ("사용법: /setrelay <https://<이름>.workers.dev>\n"
+                       "예: /setrelay https://my-relay.example.workers.dev")
 SERVICE_ENV_KEYS = {
     KAKAO_PROVIDER: KAKAO_ENV_KEY,
     KAKAO_MEMO_PROVIDER: KAKAO_MEMO_ENV_KEY,
@@ -402,6 +411,55 @@ def save_service_values(env_path: Any, updates: Dict[str, str]) -> None:
         cleaned[str(env_key)] = _validate_service_value(value)
     text = read_env_text(env_path)
     atomic_write_env(env_path, update_env_text(text, cleaned))
+
+
+def normalize_relay_url_arg(arg: Any) -> str:
+    """`/setrelay` 인자 정규화 — 앞뒤 공백·끝 `/` 제거, 정확한 `/metrics` 경로만 떼어낸다.
+
+    여기서는 형식만 다듬는다. https 스킴·허용 호스트(`allow_hosts`)·포트 443·경로/쿼리/조각 금지는
+    호출자(worker.apply_setrelay)가 status_metrics.validate_relay_url() 로 fail-closed 검증한다.
+    """
+    raw = arg if isinstance(arg, str) else ""
+    text = raw.strip()
+    if not text:
+        raise SetKeyError("relay URL 이 비어 있습니다.")
+    if len(text) > MAX_RELAY_URL_LENGTH:
+        raise SetKeyError("relay URL 이 너무 깁니다.")
+    if _has_whitespace(text) or _has_control_chars(text):
+        raise SetKeyError("relay URL 에 공백·개행·제어문자는 사용할 수 없습니다.")
+    try:
+        parsed = urlparse.urlsplit(text)
+    except ValueError:
+        raise SetKeyError("relay URL 형식이 올바르지 않습니다.") from None
+    if parsed.path in ("/metrics", "/metrics/") and not parsed.query and not parsed.fragment:
+        # 붙여 넣은 Worker 지표 경로(/metrics)는 정확히 그 접미사일 때만 떼어낸다.
+        text = text[: -len(parsed.path)]
+    text = text.rstrip("/")
+    try:
+        parsed = urlparse.urlsplit(text)
+    except ValueError:
+        raise SetKeyError("relay URL 형식이 올바르지 않습니다.") from None
+    if parsed.netloc and not parsed.path and not parsed.query and not parsed.fragment:
+        # 오리진만 있는 경우 scheme·host 대소문자를 소문자로 정규화한다(경로·쿼리가 있으면 그대로 두고 검증에서 거부).
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return text
+
+
+def save_relay_url(env_path: Any, relay_url: Any) -> str:
+    """`/setrelay` — `.env` 의 `RELAY_URL` 한 줄만 원자적으로 갱신한다(0o600 · `.env.bak` 0o600).
+
+    - 값은 호출자가 status_metrics.validate_relay_url() 로 이미 검증한 https 오리진이어야 하며,
+      여기서도 개행·공백·제어문자와 `https://` 스킴을 한 번 더 확인한다(fail-closed).
+    - 다른 모든 `.env` 줄(RELAY_TOKEN·WORKER_BASE_URL·LLM_API_KEY·주석 등)은 원문 그대로 보존한다.
+    - 형식 오류·저장 실패는 SetKeyError (메시지에 값 원문 없음).
+    """
+    value = str(relay_url or "").strip()
+    if (not value or len(value) > MAX_RELAY_URL_LENGTH or _has_whitespace(value)
+            or _has_control_chars(value) or not value.startswith("https://")):
+        raise SetKeyError("relay URL 형식이 올바르지 않습니다.")
+    text = read_env_text(env_path)
+    atomic_write_env(env_path, update_env_text(text, {RELAY_URL_ENV_KEY: value}))
+    return value
 
 
 def save_service_key(env_path: Any, provider: str, api_key: str) -> None:

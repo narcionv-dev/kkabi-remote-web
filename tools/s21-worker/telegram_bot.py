@@ -4,6 +4,7 @@
 `TELEGRAM_CHAT_ID` 로 설정된 단 하나의 채팅에서 온 명령만 처리한다.
 허용 명령: /status, /digest, /ddalkak, /check <url>, /pause, /resume, /ask <질문>, /handoff <메시지>,
 /toggle <module> on|off, /setkey <provider> <api_key> [model] | off,
+/setrelay <https://...workers.dev> (지표 위젯 RELAY_URL 저장 — https·허용 호스트만),
 /place <검색어> (카카오맵 장소 검색 — KAKAO_REST_API_KEY 필요, modules/kakao_place.py),
 /memo <텍스트> (카카오톡 나에게 보내기 — KAKAO_MEMO_ACCESS_TOKEN 필요, modules/kakao_memo.py),
 /junior (주니어 오늘 신문 수동 실시간 발송 — 피드 즉시 수집, modules/junior_news.py),
@@ -45,9 +46,9 @@ TXT_COMMAND_REQUIRED_REPLY = "📄 .txt 파일은 허용된 명령(예: /task re
 TXT_COMMAND_TOO_LONG_REPLY = "⚠️ 명령 내용이 너무 길어요. 4000자 이하로 줄여 주세요."
 
 ALLOWED_BOT_COMMANDS = ("status", "digest", "ddalkak", "check", "pause", "resume",
-                        "ask", "handoff", "toggle", "setkey", "place", "memo", "junior",
+                        "ask", "handoff", "toggle", "setkey", "setrelay", "place", "memo", "junior",
                         "junior_answer", "task", "update", "flag", "menu", "m")
-ARG_BOT_COMMANDS = ("check", "pause", "ask", "handoff", "toggle", "setkey", "place", "memo",
+ARG_BOT_COMMANDS = ("check", "pause", "ask", "handoff", "toggle", "setkey", "setrelay", "place", "memo",
                     "junior_answer", "task", "update", "flag")
 MENU_COMMANDS = ("menu", "m")
 # 버튼 메뉴로 토글할 수 있는 모듈 화이트리스트 (보안 설정·.env 등은 대상 아님).
@@ -387,7 +388,7 @@ class TelegramCommandBot:
         return (
             "허용 명령: /status · /digest · /ddalkak · /check <url> · /pause · /resume · "
             "/ask <질문> · /handoff <메시지> · /toggle <module> on|off · "
-            "/setkey <provider> <api_key> [model] | status | off · /place <검색어> · /memo <텍스트> · "
+            "/setkey <provider> <api_key> [model] | status | off · /setrelay <url> · /place <검색어> · /memo <텍스트> · "
             "/junior · /junior_answer [YYYY-MM-DD] · /task <repo_alias> <지시문> | status · "
             "/flag [list | <key> on|off] · "
             "/update [check|apply] · /menu (버튼 메뉴)\n"
@@ -408,8 +409,8 @@ class TelegramCommandBot:
         if handler is None:
             return True, "해당 명령을 처리할 수 없어요."
         try:
-            if command == "setkey":
-                # /setkey 는 원본 메시지 삭제를 위해 message 전체(message_id 포함)를 받는다.
+            if command in ("setkey", "setrelay"):
+                # /setkey · /setrelay 는 채팅 재검증(과 /setkey 의 원본 메시지 삭제)을 위해 message 전체를 받는다.
                 reply = handler(arg, message)
             elif command in ("update", "flag", "junior_answer"):
                 # /update · /flag · /junior_answer 는 핸들러 안에서도 chat.id 와 TELEGRAM_CHAT_ID 를 다시 대조한다.
