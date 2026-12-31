@@ -121,7 +121,7 @@ class StatusWidgetFlagStoreTests(unittest.TestCase):
         self.assertEqual(STATUS_WIDGET_FLAG_KEY, "mini_coder.allow_status_widget")
         self.assertEqual(FLAG_ALLOWLIST[STATUS_WIDGET_FLAG_KEY],
                          ("mini_coder", "allow_status_widget"))
-        # 기존 6종 순서 보존 · 새 키는 맨 끝(index 6)
+        # 기존 6종 순서 보존 · 새 키는 index 6 (뒤에 status_metrics.enabled index 7)
         self.assertEqual(FLAG_KEYS.index(STATUS_WIDGET_FLAG_KEY), 6)
         self.assertEqual(FLAG_KEYS.index(AI_OFFICE_FLAG_KEY), 5)
         self.assertEqual(flag_store.validate_flag_key(STATUS_WIDGET_FLAG_KEY), STATUS_WIDGET_FLAG_KEY)
@@ -219,7 +219,7 @@ class StatusWidgetFlagKeyboardTests(unittest.TestCase):
     def test_status_widget_button_text_and_callback(self):
         keyboard = build_flag_keyboard({STATUS_WIDGET_FLAG_KEY: False})
         rows = keyboard["inline_keyboard"]
-        self.assertEqual(len(rows), 7)
+        self.assertEqual(len(rows), 8)
         button = rows[6][0]
         self.assertEqual(button["text"], "⚪ status-widget OFF")
         self.assertEqual(button["callback_data"], "flag:6:on")
@@ -454,7 +454,7 @@ class StatusWidgetFlagWorkerTests(unittest.TestCase):
         self.assertIn("status-widget", w.mini_coder.settings["allowed_repos"])
 
     def test_forbidden_callback_index_rejected_without_change(self):
-        w = self.make_worker([[callback_update(1, "flag:7:on", cb_id="bad")]])
+        w = self.make_worker([[callback_update(1, "flag:8:on", cb_id="bad")]])
         before = self.config_path.read_bytes()
         self.assertEqual(w.poll_telegram(timeout=0), 1)
         for body in self.world.sends():
