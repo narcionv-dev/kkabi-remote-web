@@ -435,7 +435,12 @@ class Worker:
             "kakao_memo": KakaoMemoModule(self.env, save_env=self._save_memo_env, **common),
             "worker_health": WorkerHealthModule(self.env, base_dir=self.base_dir, **common),
             "status_metrics": StatusMetricsModule(
-                self.env, base_dir=self.base_dir, config_provider=lambda: self.config, **common,
+                self.env, base_dir=self.base_dir, config_provider=lambda: self.config,
+                state_provider=lambda: (
+                    (self.state.get("modules") if isinstance(self.state.get("modules"), dict) else {})
+                    .get("status_metrics") or {}
+                ),
+                **common,
             ),
         }
 

@@ -59,6 +59,11 @@ MAX_TICKER_CHARS_LIMIT = 200
 MAX_FLAGS = 32
 MAX_QUEUE_COUNT = 1_000_000
 DEFAULT_ALLOW_HOSTS: Tuple[str, ...] = ("workers.dev",)
+# relay_url 우선순위: config.modules.status_metrics.relay_url → .env RELAY_URL → .env WORKER_BASE_URL.
+RELAY_URL_ENV_KEYS: Tuple[str, ...] = ("RELAY_URL", "WORKER_BASE_URL")
+# Worker /metrics push 토큰 키(둘 다 Worker RELAY_TOKEN 전용 — 다른 서비스 토큰은 절대 쓰지 않는다).
+RELAY_TOKEN_ENV_KEYS: Tuple[str, ...] = ("RELAY_TOKEN", "KKABI_REMOTE_RELAY_TOKEN")
+LAST_ERROR_PATTERN = re.compile(r"^[A-Za-z0-9_]{1,40}$")
 
 SLOTS: Tuple[str, ...] = ("morning", "day", "evening", "night")
 SLOT_LABELS: Dict[str, str] = {"morning": "아침", "day": "낮", "evening": "저녁", "night": "밤"}
@@ -640,6 +645,25 @@ def push_payload(payload: Any, *, relay_url: Any, token: Any,
 # --------------------------------------------------------------------------- 모듈
 
 
+def last_push_text(state: Any) -> str:
+    """마지막 push 결과를 짧은 진단 문구로 만든다 — 비밀값·URL 원문은 절대 넣지 않는다."""
+    if not isinstance(state, dict) or "last_push_ok" not in state:
+        return "아직 없음"
+    raw_status = state.get("last_http_status")
+    status = raw_status if isinstance(raw_status, int) and not isinstance(raw_status, bool) else None
+    if state.get("last_push_ok") is True:
+        return f"OK (HTTP {status})" if status is not None else "OK"
+    error = state.get("last_error")
+    code = error if isinstance(error, str) and LAST_ERROR_PATTERN.match(error) else ""
+    if code == "http_error" and status is not None:
+        return f"실패 (http_{status})"
+    if code:
+        return f"실패 ({code})"
+    if status is not None:
+        return f"실패 (http_{status})"
+    return "실패"
+
+
 class StatusMetricsModule(BaseModule):
     metadata = ModuleMetadata(
         name="status_metrics",
@@ -655,6 +679,7 @@ class StatusMetricsModule(BaseModule):
                  battery_reader: Optional[Callable[[], Any]] = None,
                  rss_fn: Optional[Callable[[], Optional[float]]] = None,
                  disk_usage_fn: Optional[Callable[[Any], Any]] = None,
+                 state_provider: Optional[Callable[[], Any]] = None,
                  **kwargs: Any) -> None:
         super().__init__(env, **kwargs)
         self.base_dir: Path = Path(base_dir) if base_dir is not None else Path.cwd()
@@ -662,6 +687,8 @@ class StatusMetricsModule(BaseModule):
         self._battery_reader = battery_reader
         self._rss_fn = rss_fn
         self._disk_usage_fn = disk_usage_fn
+        self._state_provider = state_provider
+        self._last_result_state: Dict[str, Any] = {}
 
     def _read_battery(self) -> Dict[str, Any]:
         try:
@@ -719,17 +746,38 @@ class StatusMetricsModule(BaseModule):
         return redact_payload(payload, redactor)
 
     def _relay_token(self) -> str:
-        for key in ("RELAY_TOKEN", "KKABI_REMOTE_RELAY_TOKEN"):
+        for key in RELAY_TOKEN_ENV_KEYS:
             value = str(self.env.get(key) or "").strip()
             if value:
                 return value
         return ""
 
-    def _relay_url(self, cfg: Dict[str, Any]) -> str:
+    def _relay_url_info(self, cfg: Dict[str, Any]) -> Tuple[str, str]:
+        """(relay_url, 출처) — config 우선, 없으면 .env RELAY_URL → WORKER_BASE_URL 순 폴백.
+
+        반환한 URL 은 push_payload 의 validate_relay_url() 로 그대로 엄격 검증된다(fail-closed).
+        """
         configured = str(cfg.get("relay_url") or "").strip()
         if configured:
-            return configured
-        return str(self.env.get("RELAY_URL") or "").strip()
+            return configured, "config"
+        for key in RELAY_URL_ENV_KEYS:
+            value = str(self.env.get(key) or "").strip().rstrip("/")
+            if value:
+                return value, key
+        return "", ""
+
+    def _relay_url(self, cfg: Dict[str, Any]) -> str:
+        return self._relay_url_info(cfg)[0]
+
+    def _last_state(self) -> Dict[str, Any]:
+        if callable(self._state_provider):
+            try:
+                value = self._state_provider()
+            except Exception:
+                value = None
+            if isinstance(value, dict) and "last_push_ok" in value:
+                return value
+        return dict(self._last_result_state)
 
     def check(self, config: Optional[Dict[str, Any]],
               state: Optional[Dict[str, Any]]) -> Tuple[List[Any], Dict[str, Any]]:
@@ -764,6 +812,11 @@ class StatusMetricsModule(BaseModule):
         state["last_push_ok"] = bool(result["ok"])
         state["last_http_status"] = result["status"]
         state["last_error"] = result["error"]
+        self._last_result_state = {
+            "last_push_ok": state["last_push_ok"],
+            "last_http_status": state["last_http_status"],
+            "last_error": state["last_error"],
+        }
         if result["ok"]:
             state["last_push_at"] = now
             state["push_count"] += 1
@@ -773,8 +826,12 @@ class StatusMetricsModule(BaseModule):
 
     def digest(self, config: Optional[Dict[str, Any]]) -> List[str]:
         cfg = load_module_config(self.module_config(config))
-        relay_text = "설정됨" if self._relay_url(cfg) else "미설정"
+        relay_url, url_source = self._relay_url_info(cfg)
+        relay_text = f"설정됨 ({url_source})" if relay_url else "미설정"
+        token_text = "설정됨" if self._relay_token() else "미설정"
+        last_text = last_push_text(self._last_state())
         return [
             f"📊 S21 지표 위젯 — {cfg['interval_seconds']}초마다 POST {cfg['metrics_path']} · "
-            f"relay_url {relay_text} · 티커 {cfg['max_ticker_chars']}자"
+            f"relay_url {relay_text} · token {token_text} · 마지막 전송: {last_text} · "
+            f"티커 {cfg['max_ticker_chars']}자"
         ]

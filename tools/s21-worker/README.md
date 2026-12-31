@@ -554,8 +554,8 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
 }
 ```
 
-- 켜면 `relay_url`(예: `https://kkabi-remote-web-relay.<계정>.workers.dev`)과 `.env`의 `RELAY_TOKEN`이 필요하며,
-  없으면 네트워크 요청 0회로 건너뛰고 로그·상태에만 남깁니다. HTTP 오류·타임아웃은 예외를 삼키고 로그만 남깁니다.
+- 켜면 `relay_url`(`config.modules.status_metrics.relay_url`) → `.env`의 `RELAY_URL` → `.env`의 `WORKER_BASE_URL` 순으로 URL을 찾고(뒤쪽 공백·끝 `/` 제거, 모두 https + `allow_hosts` 엄격 검증), 토큰은 `.env`의 `RELAY_TOKEN`(또는 `KKABI_REMOTE_RELAY_TOKEN`)을 씁니다. 없으면 네트워크 요청 0회로 건너뛰고 로그·상태에만 남깁니다. HTTP 오류·타임아웃은 예외를 삼키고 로그만 남깁니다.
+- 텔레그램 `/digest` 한 줄에 `relay_url 설정됨(config|RELAY_URL|WORKER_BASE_URL)` / `미설정`, `token 설정됨` / `미설정`, `마지막 전송: OK (HTTP 200)` 또는 실패 코드(`missing_relay_url` · `missing_token` · `invalid_relay_url` · `http_401` 등)가 표시되며 URL·토큰 원문은 절대 노출하지 않습니다.
 - `relay_url` 은 **https + `allow_hosts`(기본 `*.workers.dev`)** 만 허용하며 토큰은 `Authorization` 헤더로만 보냅니다.
 - `ticker` 는 `ticker.example.json` 모양의 4슬롯(`morning`·`day`·`evening`·`night`) × `title`·`news`·`schedule`·`note`.
   `ticker_file`(기본 `base_dir` 기준 상대경로) → 인라인 `ticker` 덮어쓰기 순서로 읽고, 길이 제한(`max_ticker_chars`, 기본 120)과
@@ -565,4 +565,4 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
   `flags` 는 워커 config 의 모듈 on/off·`issue_queue.enabled`·`mini_coder.max_tasks_per_day` 와 `flags_file`/`flags` 를 요약합니다(값 bool/int만).
 - `ai` 는 `LLM_PROVIDER`·`LLM_API_KEY`·`GROQ_API_KEY`·`OPENROUTER_API_KEY` 의 **존재 여부만** 요약하며 키 원문은 넣지 않습니다.
 - KWGT 위젯 수식·Flow 설정은 [`docs/kwgt-widget.md`](docs/kwgt-widget.md), Worker 계약은 `worker/README.md` 를 본다.
-- 테스트: `test_status_metrics.py` 57개(시간대·배터리·크기/필드 검증·마스킹·push 실패 비전파·AST 무해성). `/flag` 의 `status_metrics.enabled` 1탭 토글(`flag:7:on|off`)로도 켜고 끌 수 있으며(기본 false · ON 직후 첫 push), 자세한 검증은 `test_flag_status_metrics.py`.
+- 테스트: `test_status_metrics.py` 66개(시간대·배터리·크기/필드 검증·마스킹·push 실패 비전파·relay URL 폴백·`/digest` 진단·AST 무해성). `/flag` 의 `status_metrics.enabled` 1탭 토글(`flag:7:on|off`)로도 켜고 끌 수 있으며(기본 false · ON 직후 첫 push), 자세한 검증은 `test_flag_status_metrics.py`.
