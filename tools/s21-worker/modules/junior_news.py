@@ -74,6 +74,9 @@ PR_URL_RE = re.compile(r"https://github\.com/[^\s]+/pull/\d+")
 HISTORY_SOURCE_URL = "https://ko.wikipedia.org/"  # 내장 역사 샘플의 공개 출처 링크
 PR_BODY_MAX_BYTES = 1500
 PROTECTED_BRANCHES = ("main", "master")
+# base 브랜치 이름은 git 인자·refspec 한 토큰으로 안전해야 한다(옵션 인젝션·refspec 조작 차단).
+BASE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+GIT_COMMIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")  # SHA-1 40자 · SHA-256 64자
 DISPATCH_PENDING_TEXT = "검수 대기"
 
 # 일요일 주간 복습 퀴즈 특별판 — 지난 월~토 6일 공개 이슈 요약에서 3~5문제를 낸다.
@@ -393,6 +396,7 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     prefix = str(cfg.get("head_branch_prefix") or "").strip()
     if not base_branch or not prefix:
         raise ModuleConfigError("base_branch and head_branch_prefix must be non-empty strings")
+    cfg["base_branch"] = validate_base_branch(base_branch)
     if prefix.lower().lstrip("/") in PROTECTED_BRANCHES:
         raise ModuleConfigError("head_branch_prefix must not target a protected branch")
     if cfg.get("image_mode") != IMAGE_MODE:
@@ -1906,6 +1910,21 @@ def assert_not_protected_branch(branch: Any, protected: Sequence[str] = PROTECTE
     return str(branch).strip()
 
 
+def validate_base_branch(branch: Any) -> str:
+    """base 브랜치 이름이 git 인자·refspec 한 토큰으로 안전한지 검증한다.
+
+    `git fetch origin +refs/heads/<base>:refs/remotes/origin/<base>` 처럼 인자로 들어가므로
+    `-` 로 시작하는 옵션·공백·refspec 구분자(`:` `*` 등)를 허용하지 않는다.
+    """
+    if not isinstance(branch, str):
+        raise ModuleConfigError("base_branch must be a non-empty string")
+    value = branch.strip()
+    if (not value or value.startswith(("-", "/")) or value.endswith(("/", ".", ".lock"))
+            or ".." in value or "//" in value or not BASE_BRANCH_RE.match(value)):
+        raise ModuleConfigError("base_branch must be a safe branch name")
+    return value
+
+
 def update_issue_index(index_entries: Optional[Sequence[Dict[str, Any]]], issue: Dict[str, Any],
                        *, max_entries: int = 120) -> List[Dict[str, Any]]:
     entries = [dict(e) for e in (index_entries or [])
@@ -2068,6 +2087,10 @@ class GitHubPrAdapter:
 
     - `subprocess.run` 인자 리스트만 사용(`shell=False` 고정), 모든 명령에 `timeout` 적용.
     - 작업 전 `git status --porcelain` 이 깨끗해야만 진행한다.
+    - 발행 전 `git fetch origin <base>` 로 `origin/<base>` 를 최신화하고, fetch 실패·시간 초과·
+      최신 커밋 미확인 시 stale base 로 진행하지 않고 중단한다(fail-closed).
+    - `feat/issue-{YYYY-MM-DD}` 브랜치를 방금 받은 `origin/<base>` 최신 커밋에서 분기해
+      호수(제N호)·지난 호 아카이브를 최신 `index.html`·`issues/*.html` 기준으로 계산한다.
     - `feat/issue-{YYYY-MM-DD}` 브랜치 → `apply_issue_to_repo_dir` → 공개 금지 키(`answer_key`)
       미포함 검증 → `git add` → `git commit` → `git push` → `gh pr create --draft`.
     - `gh pr merge` 는 절대 호출하지 않는다(`auto_merge=True` 는 생성 시점에 거부).
@@ -2099,7 +2122,7 @@ class GitHubPrAdapter:
             raise ModuleConfigError("runner must be callable")
         self.repo_dir = Path(str(repo_dir))
         self.target_repo = target_repo.strip()
-        self.base_branch = str(base_branch or "main").strip() or "main"
+        self.base_branch = validate_base_branch(str(base_branch or "main").strip() or "main")
         self.auto_merge = False  # 항상 False 고정
         self.timeout = int(timeout)
         self.max_archive_links = int(max_archive_links)
@@ -2214,8 +2237,24 @@ class GitHubPrAdapter:
         if status.strip():
             raise JuniorNewsError("작업 트리에 미커밋 변경이 있어 Draft PR 을 거부합니다")
 
-        # 2) 브랜치 생성/체크아웃
-        self._run_checked("git checkout", self._git(self.repo_dir, "checkout", "-B", branch))
+        # 1.5) 발행 전 origin/<base> 최신화 — fail-closed.
+        #   오래된 로컬 base 에서 브랜치를 열면 호수(제N호)가 밀리고 지난 호 아카이브가
+        #   origin 에 이미 있는 파일과 충돌한다. fetch 가 실패하거나 시간 초과면 stale base 로
+        #   조용히 진행하지 않고 여기서 중단한다.
+        base_ref = f"origin/{self.base_branch}"
+        fetch_spec = f"+refs/heads/{self.base_branch}:refs/remotes/{base_ref}"
+        self._run_checked("git fetch", self._git(self.repo_dir, "fetch", "--no-tags", "origin", fetch_spec))
+        base_sha = self._run_checked(
+            "git rev-parse",
+            self._git(self.repo_dir, "rev-parse", "--verify", f"refs/remotes/{base_ref}^{{commit}}"))
+        base_sha = base_sha.strip()
+        if not GIT_COMMIT_SHA_RE.match(base_sha):
+            raise JuniorNewsError(self._redact(
+                f"{base_ref} 최신 커밋을 확인하지 못해 Draft PR 을 중단합니다"))
+
+        # 2) 방금 받은 origin/<base> 최신 커밋에서 브랜치 생성/체크아웃
+        #   → 작업 트리의 index.html·issues/*.html 도 origin/<base> 기준이라 호수·아카이브가 최신이다.
+        self._run_checked("git checkout", self._git(self.repo_dir, "checkout", "-B", branch, base_sha))
 
         try:
             # 3) HTML 렌더링 + 전날 호 아카이브 이동
