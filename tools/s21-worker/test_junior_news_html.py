@@ -556,6 +556,10 @@ class ApplyIssueToRepoDirTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class GitHubPrAdapterTests(unittest.TestCase):
+    BASE_SHA = "a" * 40  # fake git rev-parse 가 돌려주는 origin/main 최신 커밋
+    FETCH_CMD = ["fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"]
+    REV_PARSE_CMD = ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]
+
     def _payload(self, date_str=SUNDAY, issue_no=361):
         issue, public = make_public(date_str, issue_no=issue_no, recent=sunday_recent())
         return build_pr_payload(issue, repo=TARGET_REPO)
@@ -577,6 +581,8 @@ class GitHubPrAdapterTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout=gh_out, stderr="")
             if "status" in args and "--porcelain" in args:
                 return SimpleNamespace(returncode=0, stdout=status, stderr="")
+            if "rev-parse" in args:
+                return SimpleNamespace(returncode=0, stdout=self.BASE_SHA + "\n", stderr="")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         return fake_run
 
@@ -601,15 +607,17 @@ class GitHubPrAdapterTests(unittest.TestCase):
                 self.assertNotIn("merge", [str(a).lower() for a in args])
             commands = [args for args, _ in calls]
             self.assertEqual(commands[0][:5], ["git", "-C", str(repo), "status", "--porcelain"])
-            self.assertIn("checkout", commands[1])
-            self.assertIn("-B", commands[1])
-            self.assertIn("feat/issue-2026-12-27", commands[1])
-            self.assertEqual(commands[2][:4], ["git", "-C", str(repo), "add"])
-            self.assertIn("index.html", commands[2])
-            self.assertIn("issues/2026-12-26.html", commands[2])
-            self.assertIn("commit", commands[3])
-            self.assertIn("push", commands[4])
-            gh = commands[5]
+            # 발행 전 origin/main 최신화(fetch) → 최신 커밋 확인 → 그 커밋에서 브랜치 분기
+            self.assertEqual(commands[1], ["git", "-C", str(repo), *self.FETCH_CMD])
+            self.assertEqual(commands[2], ["git", "-C", str(repo), *self.REV_PARSE_CMD])
+            self.assertEqual(commands[3], ["git", "-C", str(repo), "checkout", "-B",
+                                           "feat/issue-2026-12-27", self.BASE_SHA])
+            self.assertEqual(commands[4][:4], ["git", "-C", str(repo), "add"])
+            self.assertIn("index.html", commands[4])
+            self.assertIn("issues/2026-12-26.html", commands[4])
+            self.assertIn("commit", commands[5])
+            self.assertIn("push", commands[6])
+            gh = commands[7]
             self.assertEqual(gh[0], "gh")
             self.assertEqual(gh[1:3], ["pr", "create"])
             self.assertIn("--draft", gh)
@@ -675,11 +683,13 @@ class GitHubPrAdapterTests(unittest.TestCase):
                     adapter.open_draft_pr(payload)
             steps = [args for args, _ in calls]
             self.assertEqual(steps[0][:5], ["git", "-C", str(repo), "status", "--porcelain"])
-            self.assertEqual(steps[1][:5], ["git", "-C", str(repo), "checkout", "-B"])
+            self.assertEqual(steps[1], ["git", "-C", str(repo), *self.FETCH_CMD])
+            self.assertEqual(steps[2], ["git", "-C", str(repo), *self.REV_PARSE_CMD])
+            self.assertEqual(steps[3][:5], ["git", "-C", str(repo), "checkout", "-B"])
             self.assertFalse(any("add" in a for a in steps))
             self.assertFalse(any(a[0] == "gh" for a in steps))
             # 실패 뒤 정리: 변경 되돌림 + 새 파일 정리 + base 복귀
-            cleanup = steps[2:]
+            cleanup = steps[4:]
             self.assertEqual(cleanup, [
                 ["git", "-C", str(repo), "checkout", "--", "."],
                 ["git", "-C", str(repo), "reset", "--hard", "HEAD"],
@@ -743,10 +753,14 @@ class GitHubPrAdapterTests(unittest.TestCase):
             self.assertEqual(result["skipped"], "unchanged")
             self.assertEqual(result["files"], [])
             steps = [args for args, _ in calls]
-            self.assertEqual(steps[1][:5], ["git", "-C", str(repo), "checkout", "-B"])
+            self.assertEqual(steps[3][:5], ["git", "-C", str(repo), "checkout", "-B"])
             # 변경 없이 건너뛰어도 base 브랜치로 복귀한다
             self.assertEqual(steps[-1], ["git", "-C", str(repo), "checkout", "main"])
-            self.assertEqual(len(steps), 6)  # status, checkout -B, 정리 4개
+            self.assertEqual(len(steps), 8)  # status, fetch, rev-parse, checkout -B, 정리 4개
+
+    def _git_ok(self, *argv):
+        return subprocess.run([str(a) for a in argv], check=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True).stdout.strip()
 
     def _init_git_repo(self, repo):
         for argv in (
@@ -757,8 +771,89 @@ class GitHubPrAdapterTests(unittest.TestCase):
         ):
             subprocess.run(argv, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    def test_failed_push_restores_worktree_and_returns_to_base_branch(self):
-        """실패한 시도가 작업 트리를 dirty 로 남기면 다음 날 실행이 '미커밋 변경'으로 영구 거부된다."""
+    def _seed_repo_with_origin(self, tmp_path, *, index_html, push_url=None):
+        """bare origin + 로컬 클론(repo)을 만들고 index.html 을 main 에 커밋·푸시해 둔다."""
+        origin = tmp_path / "origin.git"
+        repo = tmp_path / "repo"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        repo.mkdir(parents=True, exist_ok=True)
+        self._init_git_repo(repo)
+        (repo / "index.html").write_text(index_html, encoding="utf-8")
+        self._git_ok("git", "-C", repo, "add", "index.html")
+        self._git_ok("git", "-C", repo, "commit", "-m", "seed")
+        self._git_ok("git", "-C", repo, "remote", "add", "origin", origin)
+        self._git_ok("git", "-C", repo, "push", "-u", "origin", "main")
+        if push_url is not None:
+            self._git_ok("git", "-C", repo, "remote", "set-url", "--push", "origin", push_url)
+        return repo, origin
+
+    def test_fetch_failure_fails_closed_without_using_stale_base(self):
+        """fetch 가 실패하면 낡은 로컬 base 로 초안을 만들지 않고 즉시 중단한다(fail-closed)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._seed(tmp)
+            adapter = GitHubPrAdapter(repo_dir=repo)
+            calls = []
+            with mock.patch("modules.junior_news.subprocess.run",
+                            side_effect=self._run_mock(calls, fail_on="fetch",
+                                                       stderr="fatal: unable to access remote")):
+                with self.assertRaises(JuniorNewsError) as ctx:
+                    adapter.open_draft_pr(self._payload())
+            self.assertIn("fetch", str(ctx.exception))
+            steps = [args for args, _ in calls]
+            self.assertEqual(steps, [
+                ["git", "-C", str(repo), "status", "--porcelain"],
+                ["git", "-C", str(repo), *self.FETCH_CMD],
+            ])  # checkout·add·commit·push·gh 전혀 없음
+            # 로컬 index 는 손대지 않았다 — stale base 로 초안을 쓰지 않았다
+            self.assertEqual(extract_issue_date((repo / "index.html").read_text(encoding="utf-8")), DATE)
+            self.assertFalse((repo / "issues").exists())
+
+    def test_fetch_timeout_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._seed(tmp)
+            adapter = GitHubPrAdapter(repo_dir=repo, timeout=30)
+            calls = []
+
+            def fake_run(args, **kwargs):
+                calls.append(list(args))
+                if "fetch" in args:
+                    raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+                if "status" in args and "--porcelain" in args:
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with mock.patch("modules.junior_news.subprocess.run", side_effect=fake_run):
+                with self.assertRaises(JuniorNewsError) as ctx:
+                    adapter.open_draft_pr(self._payload())
+            self.assertIn("시간 초과", str(ctx.exception))
+            self.assertEqual(len(calls), 2)  # status, fetch — 그 뒤 checkout 없음
+            self.assertFalse(any("checkout" in a for a in calls))
+            self.assertEqual(extract_issue_date((repo / "index.html").read_text(encoding="utf-8")), DATE)
+
+    def test_unresolved_origin_main_after_fetch_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._seed(tmp)
+            adapter = GitHubPrAdapter(repo_dir=repo)
+            calls = []
+
+            def fake_run(args, **kwargs):
+                calls.append(list(args))
+                if "status" in args and "--porcelain" in args:
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if "rev-parse" in args:
+                    return SimpleNamespace(returncode=0, stdout="\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with mock.patch("modules.junior_news.subprocess.run", side_effect=fake_run):
+                with self.assertRaises(JuniorNewsError) as ctx:
+                    adapter.open_draft_pr(self._payload())
+            self.assertIn("확인하지 못해", str(ctx.exception))
+            self.assertFalse(any("checkout" in a for a in calls))
+            self.assertFalse(any("add" in a for a in calls))
+
+    def test_missing_origin_remote_fails_closed_and_leaves_worktree_untouched(self):
+        """실제 git: origin 리모트가 없으면 fetch 실패로 중단하고 브랜치·파일을 만들지 않는다."""
         if shutil.which("git") is None:
             self.skipTest("git not available")
         with tempfile.TemporaryDirectory() as tmp:
@@ -767,14 +862,97 @@ class GitHubPrAdapterTests(unittest.TestCase):
             _issue, public = make_public(DATE, issue_no=360)
             old_html = render_issue_html(public, issue_number=360)
             (repo / "index.html").write_text(old_html, encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "add", "index.html"], check=True,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            subprocess.run(["git", "-C", str(repo), "commit", "-m", "seed"], check=True,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self._git_ok("git", "-C", repo, "add", "index.html")
+            self._git_ok("git", "-C", repo, "commit", "-m", "seed")
+            adapter = GitHubPrAdapter(repo_dir=repo, target_repo=TARGET_REPO, timeout=30)
+            with self.assertRaises(JuniorNewsError) as ctx:
+                adapter.open_draft_pr(self._payload(DATE, 361))
+            self.assertIn("fetch", str(ctx.exception))
+            self.assertEqual(self._git_ok("git", "-C", repo, "symbolic-ref", "--short", "HEAD"), "main")
+            self.assertEqual(self._git_ok("git", "-C", repo, "status", "--porcelain"), "")
+            self.assertEqual((repo / "index.html").read_text(encoding="utf-8"), old_html)
+            self.assertFalse((repo / "issues" / f"{DATE}.html").exists())
+            self.assertNotIn("feat/issue-2026-12-27", self._git_ok("git", "-C", repo, "branch", "--list"))
+
+    def test_branch_and_issue_number_follow_fetched_origin_main(self):
+        """로컬 main 이 낡아도 fetch 한 origin/main 기준으로 호수를 계산하고 그 커밋에서 분기한다."""
+        if shutil.which("git") is None:
+            self.skipTest("git not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _issue, public_360 = make_public(DATE, issue_no=360)
+            repo, origin = self._seed_repo_with_origin(
+                tmp_path, index_html=render_issue_html(public_360, issue_number=360))
+            # 다른 작업자(까바 측 병합)가 origin/main 에 제361호(2026-12-27)를 먼저 올린다.
+            other = tmp_path / "other"
+            self._git_ok("git", "clone", origin, other)
+            self._git_ok("git", "-C", other, "config", "user.email", "test@example.com")
+            self._git_ok("git", "-C", other, "config", "user.name", "Test")
+            self._git_ok("git", "-C", other, "config", "commit.gpgsign", "false")
+            _issue, public_361 = make_public(SUNDAY, issue_no=361)
+            (other / "index.html").write_text(render_issue_html(public_361, issue_number=361),
+                                               encoding="utf-8")
+            self._git_ok("git", "-C", other, "add", "index.html")
+            self._git_ok("git", "-C", other, "commit", "-m", "upstream 361")
+            self._git_ok("git", "-C", other, "push", "origin", "main")
+            upstream_sha = self._git_ok("git", "-C", other, "rev-parse", "HEAD")
+            # 로컬 repo 의 main 은 여전히 제360호(2026-12-26) — 낡은 base
+            self.assertEqual(extract_issue_number((repo / "index.html").read_text(encoding="utf-8")), 360)
+
+            gh_calls = []
+
+            def runner(cmd, **kwargs):
+                if str(cmd[0]) == "gh":
+                    gh_calls.append(list(cmd))
+                    return SimpleNamespace(
+                        returncode=0, stderr="",
+                        stdout="https://github.com/narcionv-dev/junior-news-web/pull/123\n")
+                return subprocess.run(cmd, **kwargs)
+
+            issue, _public = make_public(MONDAY, issue_no=None)
+            payload = build_pr_payload(issue, repo=TARGET_REPO)  # issue_no 없음 → 저장소 index.html 에서 계산
+            adapter = GitHubPrAdapter(repo_dir=repo, target_repo=TARGET_REPO, timeout=60, runner=runner)
+            result = adapter.open_draft_pr(payload)
+
+            self.assertEqual(result["issue_number"], 362)  # origin/main 의 제361호 + 1
+            self.assertEqual(result["branch"], "feat/issue-2026-12-28")
+            self.assertEqual(result["files"], ["issues/2026-12-27.html", "index.html"])
+            self.assertEqual(len(gh_calls), 1)
+            # 푸시된 브랜치는 origin/main 최신 커밋(제361호)에서 분기했다 — 낡은 로컬 main(제360호) 아님
+            pushed_parent = self._git_ok("git", "-C", origin, "rev-parse", "feat/issue-2026-12-28^")
+            self.assertEqual(pushed_parent, upstream_sha)
+            pushed_html = self._git_ok("git", "-C", origin, "show", "feat/issue-2026-12-28:index.html")
+            self.assertEqual(extract_issue_number(pushed_html), 362)
+            self.assertEqual(extract_issue_date(pushed_html), MONDAY)
+            self.assertIn("제362호", pushed_html)
+            # 전날 호 아카이브도 origin/main 의 제361호(2026-12-27)에서 만들어졌다
+            archived = self._git_ok("git", "-C", origin, "show", "feat/issue-2026-12-28:issues/2026-12-27.html")
+            self.assertEqual(extract_issue_number(archived), 361)
+
+    def test_base_branch_validation_rejects_option_like_names(self):
+        for bad in ("-x", "--upload-pack=evil", "main:evil", "a b", "main..x", "/main", "main//x"):
+            with self.assertRaises(ModuleConfigError):
+                GitHubPrAdapter(repo_dir="/workspace", base_branch=bad)
+            with self.assertRaises(ModuleConfigError):
+                load_module_config({"base_branch": bad})
+        self.assertEqual(GitHubPrAdapter(repo_dir="/workspace", base_branch="release/main").base_branch,
+                         "release/main")
+
+    def test_failed_push_restores_worktree_and_returns_to_base_branch(self):
+        """실패한 시도가 작업 트리를 dirty 로 남기면 다음 날 실행이 '미커밋 변경'으로 영구 거부된다."""
+        if shutil.which("git") is None:
+            self.skipTest("git not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _issue, public = make_public(DATE, issue_no=360)
+            old_html = render_issue_html(public, issue_number=360)
+            # fetch 는 성공하지만 push 만 실패하도록 push URL 만 존재하지 않는 경로로 바꾼다.
+            repo, _origin = self._seed_repo_with_origin(
+                tmp_path, index_html=old_html, push_url=str(tmp_path / "no-such-origin.git"))
             adapter = GitHubPrAdapter(repo_dir=repo, target_repo=TARGET_REPO, timeout=30)
             payload = self._payload(DATE, 360 + 1)  # 2026-12-27 호 → 전날 호 아카이브 생성
             with self.assertRaises(JuniorNewsError) as ctx:
-                adapter.open_draft_pr(payload)  # remote 없음 → git push 실패
+                adapter.open_draft_pr(payload)  # push 실패
             self.assertIn("push", str(ctx.exception))
             # 되돌림 확인: base 브랜치 · 깨끗한 작업 트리 · 이전 index 복원 · 새 아카이브 제거
             branch = subprocess.run(["git", "-C", str(repo), "symbolic-ref", "--short", "HEAD"],
