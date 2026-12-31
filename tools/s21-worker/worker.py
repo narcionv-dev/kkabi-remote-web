@@ -525,6 +525,11 @@ class Worker:
         sync = getattr(mc, "sync_context", None)
         if callable(sync):
             sync(env=self.env, log=self.log, llm_client=self.llm_client)
+        # status_metrics 는 env 사본으로 RELAY_TOKEN·AI 요약을 계산하므로 재시작 없이 최신 env 로 맞춘다.
+        modules = getattr(self, "modules", None)
+        status_module = modules.get("status_metrics") if isinstance(modules, dict) else None
+        if status_module is not None:
+            status_module.env = dict(self.env)
 
     def _save_memo_env(self, updates: Dict[str, str]) -> None:
         """카카오 메모 토큰 자동 갱신 결과를 메모리와 `.env`(0600)에 반영한다(재시작 불필요).
@@ -569,7 +574,15 @@ class Worker:
             self.env[setkey.SERVICE_ENV_KEYS[provider]] = request.api_key
             self._reload_after_setkey()
             label, usage = setkey.SERVICE_REPLY.get(provider, (provider, "/place 사용 가능"))
-            return True, f"✅ {label} 키 설정 완료 — {usage}", f"키 길이 {len(request.api_key)}자"
+            detail = f"키 길이 {len(request.api_key)}자"
+            if provider == setkey.RELAY_PROVIDER:
+                # RELAY_TOKEN 즉시 반영 — 지표 위젯 예약을 비워 15분 대기 없이 다음 사이클에 바로 push.
+                self._reset_status_metrics_schedule()
+                if self._status_metrics_enabled():
+                    detail += " · 다음 사이클에 바로 push"
+                else:
+                    detail += " · 지표 위젯 꺼짐(/flag 로 켜기)"
+            return True, f"✅ {label} 키 설정 완료 — {usage}", detail
         model = setkey.resolve_model(provider, request.model, self.env)
         try:
             setkey.save_llm_config(self.env_path, provider, request.api_key, model)
@@ -1444,12 +1457,29 @@ class Worker:
         module = self.modules.get("status_metrics")
         if module is None:
             return True
+        self._reset_status_metrics_schedule()
+        self.log("[INFO] /flag status_metrics.enabled=on — schedule reset for immediate first push")
+        return True
+
+    def _reset_status_metrics_schedule(self) -> bool:
+        """`state.last_run['status_metrics']` 를 지워 다음 사이클에 곧바로 push 되게 한다(예약 초기화)."""
         last_run = self.state.get("last_run")
         if isinstance(last_run, dict) and "status_metrics" in last_run:
             last_run.pop("status_metrics", None)
             self.save()
-        self.log("[INFO] /flag status_metrics.enabled=on — schedule reset for immediate first push")
-        return True
+            return True
+        return False
+
+    def _status_metrics_enabled(self) -> bool:
+        """status_metrics 모듈이 지금 켜져 있는지 — /setkey relay 응답 문구용(실패는 꺼짐으로)."""
+        modules = getattr(self, "modules", None)
+        module = modules.get("status_metrics") if isinstance(modules, dict) else None
+        if module is None:
+            return False
+        try:
+            return bool(module.enabled(self.module_cfg("status_metrics"), self.env))
+        except Exception:
+            return False
 
     def _handle_limit_flag(self, key: str, word: str) -> str:
         """일일 한도 플래그 — 허용된 5|20 정수만 저장·런타임 반영한다."""
@@ -1999,6 +2029,21 @@ class Worker:
         return sum(1 for ts in log
                    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and float(ts) >= cutoff)
 
+    def _status_metrics_diag_line(self) -> str:
+        """/status 에 붙이는 status_metrics 진단 1줄 — relay_url 출처·토큰 유무·마지막 전송 결과만(비밀값·URL 원문 없음)."""
+        modules = getattr(self, "modules", None)
+        module = modules.get("status_metrics") if isinstance(modules, dict) else None
+        if module is None or not callable(getattr(module, "digest", None)):
+            return ""
+        try:
+            messages = module.digest(self.module_cfg("status_metrics"))
+        except Exception as exc:
+            return f"📊 S21 지표 위젯 — 진단 오류({type(exc).__name__})"
+        for message in messages or []:
+            if isinstance(message, str) and message.strip():
+                return message.strip()
+        return ""
+
     def status_text(self) -> str:
         now = self.now()
         control = self.state.get("control", {})
@@ -2066,6 +2111,9 @@ class Worker:
             lines.append("APK 빌드 파이프라인: 활성")
         if self.issue_queue is not None and self.issue_queue.enabled:
             lines.append("Issue 큐(s21-task): 활성")
+        sm_diag = self._status_metrics_diag_line()
+        if sm_diag:
+            lines.append(sm_diag)
         return "\n".join(lines)
 
 
