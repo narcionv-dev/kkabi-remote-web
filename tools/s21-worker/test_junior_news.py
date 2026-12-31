@@ -459,17 +459,49 @@ class JuniorNewsTests(unittest.TestCase):
         leaked["quiz"]["questions"][0]["answer_index"] = 0
         self.assertTrue(any("leaks" in p for p in validate_issue(leaked)))
 
-    def test_history_sample_fallback(self):
+    def test_history_sample_exact_date_only(self):
         sample = find_history_sample(DATE)
         self.assertEqual(sample["month_day"], "12-26")
         self.assertEqual(sample["year"], 1991)
-        other = find_history_sample("2026-06-15")
-        self.assertIn("month_day", other)  # 없는 날짜도 결정적 대체
-        only = [HISTORY_SAMPLES[0]]
-        self.assertIs(find_history_sample("2026-06-15", only), HISTORY_SAMPLES[0])
+        # 같은 월·일 샘플이 없는 날은 다른 날짜 사건을 끌어오지 않고 None
+        self.assertIsNone(find_history_sample("2026-06-15"))
+        # 12-31에는 10-04 스푸트니크 1호 같은 다른 날짜 사건이 오면 안 된다
+        self.assertIsNone(find_history_sample("2026-12-31"))
+        only = [HISTORY_SAMPLES[0]]  # 01-15만 있는 풀
+        self.assertIsNone(find_history_sample("2026-06-15", only))
+        self.assertIs(find_history_sample("2027-01-15", only), HISTORY_SAMPLES[0])
         issue = build_draft_issue("2026-06-15", [], sources=[], history_samples=[])
         self.assertEqual(issue["sections"][3]["articles"], [])
         self.assertEqual(validate_issue(issue), [])
+
+    def test_no_history_sample_on_unmatched_date_keeps_history_empty_and_quiz_generic(self):
+        # 2026-12-31: 내장 HISTORY_SAMPLES 에 12-31 항목이 없다(예전에는 day-of-year 순환으로
+        # 10-04 스푸트니크 1호가 '12월 31일 오늘'로 잘못 실렸다).
+        issue = build_draft_issue("2026-12-31", [], sources=[])
+        self.assertEqual(issue["date"], "2026-12-31")
+        self.assertEqual(issue["sections"][3]["id"], "history")
+        self.assertEqual(issue["sections"][3]["articles"], [])
+        dump = json.dumps(issue, ensure_ascii=False)
+        for leaked in ("스푸트니크", "1957", "역사 속 사건"):
+            self.assertNotIn(leaked, dump)
+        # 퀴즈는 5문제 그대로, 1·2번은 날짜·역사와 무관한 상식 문제로 채운다
+        questions = issue["quiz"]["questions"]
+        self.assertEqual([q["id"] for q in questions], ["q1", "q2", "q3", "q4", "q5"])
+        self.assertEqual(questions[0]["type"], "multiple_choice")
+        self.assertEqual(len(set(questions[0]["choices"])), 4)
+        key = issue["answer_key"]["answers"]
+        self.assertEqual(key["q1"]["answer"], questions[0]["choices"][key["q1"]["answer_index"]])
+        self.assertEqual(key["q1"]["answer"], "서울")
+        self.assertIs(key["q2"]["answer"], True)
+        self.assertEqual(validate_issue(issue), [])
+        # JSON 직렬화를 거쳐도 문제없이 채점된다
+        self.assertTrue(grade_answer(issue, "q1", key["q1"]["answer_index"], date_str="2026-12-31")["correct"])
+        self.assertFalse(grade_answer(issue, "q1", (key["q1"]["answer_index"] + 1) % 4,
+                                      date_str="2026-12-31")["correct"])
+        # 같은 날짜에 샘플이 있는 날(12-26)은 그대로 역사 문제를 낸다
+        matched = build_draft_issue(DATE, [], sources=[])
+        self.assertIn("1991", matched["quiz"]["questions"][1]["prompt"])
+        self.assertEqual(len(matched["sections"][3]["articles"]), 1)
 
     # ------------------------------------------------------------- 매일 아재개그
 
