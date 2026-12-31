@@ -1087,16 +1087,17 @@ def sunday_review_window(date_str: str) -> Tuple[str, str]:
 
 
 def find_history_sample(date_str: str, samples: Optional[Sequence[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
+    """`YYYY-MM-DD` 와 월·일(`month_day`)이 정확히 같은 역사 샘플만 돌려준다. 없으면 None.
+
+    다른 날짜의 사건을 day-of-year 순환 등으로 끌어와 '오늘'로 싣지 않는다.
+    """
     _validate_date(date_str)
     pool = list(HISTORY_SAMPLES if samples is None else samples)
-    if not pool:
-        return None
     md = date_str[5:10]
     for sample in pool:
         if sample.get("month_day") == md:
             return sample
-    day_of_year = datetime.strptime(date_str, "%Y-%m-%d").timetuple().tm_yday
-    return pool[day_of_year % len(pool)]
+    return None
 
 
 def pick_daily_joke(issue_date: str,
@@ -1134,30 +1135,50 @@ def build_draft_quiz(date_str: str, history_sample: Optional[Dict[str, Any]]) ->
     """초안 템플릿 퀴즈 5문제(객관식·OX) + 서술형 1문항, 정답지 분리 반환.
 
     활성화 후에는 LLM 작성 퀴즈로 교체하되 같은 스키마를 유지한다.
+    오늘과 같은 날짜의 역사 샘플이 없으면(None) 역사 문제 대신 날짜와 무관한 상식 문제를 낸다.
     """
     _validate_date(date_str)
     sample = history_sample or find_history_sample(date_str)
-    others = [s for s in HISTORY_SAMPLES if s is not sample]
     month_day = date_str[5:10]
-    year = int(sample["year"]) if sample else 2000
-    event_title = str(sample["title"]) if sample else "역사 속 사건"
-    event_desc = str(sample.get("description") or "")
-
-    distractors = [s["title"] for s in others[:3]] or ["첫 달 착륙", "첫 인공위성 발사", "한글 반포"]
-    choices1, idx1 = _ordered_choices(event_title, distractors, date_str)
-
-    q1_options = ["언제, 어디서, 누가 쓴 기사인지", "제목이 얼마나 자극적인지", "댓글이 많은지", "글씨가 큰지"]
+    q3_options = ["언제, 어디서, 누가 쓴 기사인지", "제목이 얼마나 자극적인지", "댓글이 많은지", "글씨가 큰지"]
     q5_choices = ["수성", "목성", "지구", "화성"]
 
+    if sample:
+        others = [s for s in HISTORY_SAMPLES if s is not sample]
+        year = int(sample["year"])
+        event_title = str(sample["title"])
+        event_desc = str(sample.get("description") or "")
+        distractors = [s["title"] for s in others[:3]] or ["첫 달 착륙", "첫 인공위성 발사", "한글 반포"]
+        choices1, idx1 = _ordered_choices(event_title, distractors, date_str)
+        q1 = {"id": "q1", "type": "multiple_choice",
+              "prompt": f"오늘({month_day})과 같은 날, {year}년에 일어난 일은 무엇일까요?",
+              "choices": choices1}
+        q2 = {"id": "q2", "type": "ox",
+              "prompt": f"'{event_title}'은(는) {year}년에 일어났어요."}
+        a1 = {"answer": event_title, "answer_index": idx1,
+              "explanation": f"{year}년 {month_day}, '{event_title}'. {event_desc}"[:300]}
+        a2 = {"answer": True,
+              "explanation": f"맞아요. '{event_title}'은(는) {year}년에 일어난 일이에요."}
+    else:
+        # 같은 날짜의 역사 샘플이 없는 날 — 없는 역사 사건을 지어내지 않고 일반 상식 문제로 채운다.
+        answer1 = "서울"
+        choices1, idx1 = _ordered_choices(answer1, ["부산", "인천", "대전"], date_str)
+        q1 = {"id": "q1", "type": "multiple_choice",
+              "prompt": "대한민국의 수도는 어느 도시일까요?",
+              "choices": choices1}
+        q2 = {"id": "q2", "type": "ox",
+              "prompt": "지구는 태양 주위를 돌고 있어요."}
+        a1 = {"answer": answer1, "answer_index": idx1,
+              "explanation": "대한민국의 수도는 서울이에요."}
+        a2 = {"answer": True,
+              "explanation": "맞아요. 지구는 태양 주위를 1년에 한 바퀴 돌아요."}
+
     questions = [
-        {"id": "q1", "type": "multiple_choice",
-         "prompt": f"오늘({month_day})과 같은 날, {year}년에 일어난 일은 무엇일까요?",
-         "choices": choices1},
-        {"id": "q2", "type": "ox",
-         "prompt": f"'{event_title}'은(는) {year}년에 일어났어요."},
+        q1,
+        q2,
         {"id": "q3", "type": "multiple_choice",
          "prompt": "기사를 읽을 때 가장 먼저 확인하면 좋은 것은 무엇일까요?",
-         "choices": q1_options},
+         "choices": q3_options},
         {"id": "q4", "type": "ox",
          "prompt": "인터넷이나 친구가 말한 내용은 확인하지 않아도 항상 사실이에요."},
         {"id": "q5", "type": "multiple_choice",
@@ -1170,11 +1191,9 @@ def build_draft_quiz(date_str: str, history_sample: Optional[Dict[str, Any]]) ->
     quiz = {"generator": "draft_template", "questions": questions, "thought": thought}
 
     answers = {
-        "q1": {"answer": event_title, "answer_index": idx1,
-               "explanation": f"{year}년 {month_day}, '{event_title}'. {event_desc}"[:300]},
-        "q2": {"answer": True,
-               "explanation": f"맞아요. '{event_title}'은(는) {year}년에 일어난 일이에요."},
-        "q3": {"answer": q1_options[0], "answer_index": 0,
+        "q1": a1,
+        "q2": a2,
+        "q3": {"answer": q3_options[0], "answer_index": 0,
                "explanation": "기사의 출처·날짜·쓴 사람을 확인하면 가짜 정보를 가려낼 수 있어요."},
         "q4": {"answer": False,
                "explanation": "인터넷 내용은 꼭 공식 자료나 여러 곳에서 맞는지 확인해요."},
