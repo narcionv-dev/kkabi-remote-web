@@ -247,6 +247,21 @@
       "disk_min_free_mb": 500,
       "mem_max_mb": 200,
       "cooldown_seconds": 21600
+    },
+    "status_metrics": {
+      "enabled": false,
+      "interval_seconds": 900,
+      "relay_url": "",
+      "metrics_path": "/metrics",
+      "request_timeout_seconds": 10,
+      "ticker": {},
+      "ticker_file": "",
+      "max_ticker_chars": 120,
+      "queue": {},
+      "queue_file": "",
+      "flags": {},
+      "flags_file": "",
+      "allow_hosts": ["workers.dev"]
     }
   },
   "security": {

@@ -11,6 +11,8 @@
   이미 다른 인스턴스가 실행 중이면 안내 로그만 남기고 즉시 exit 0. `--status` 는 락 없이 조회.
 - 선택적 워커 건강·로그 정리 (modules/worker_health.py, 기본 비활성) — worker.log copytruncate 회전,
   디스크 여유·메모리 RSS 경고(쿨다운 6시간 · 0토큰 · 네트워크 0회).
+- 선택적 S21 지표 위젯 (modules/status_metrics.py, 기본 비활성) — 배터리·RSS·디스크·큐·플래그·
+  시간대별 문구를 15분(900초)마다 Worker POST /metrics 로 덮어쓰기 push.
 - 선택적 원격 스위치 (기본 비활성, remote_config.py) — 공개 remote-config.json 의 허용 키만 반영.
 - 선택적 AI 브리지 경로: `ask_llm` / `handoff` (기본 비활성 — LLM_API_KEY·HANDOFF_ENABLED 설정 시에만).
 - 상태는 state.json 에 atomic write. `WORKER_TRIGGER_ENABLED=false` 는 건드리지 않는다
@@ -77,6 +79,7 @@ from modules.web_qa import WebQaModule
 from modules.task_state import (STATE_RELATIVE_PATH as TASK_STATE_RELATIVE_PATH,
                                 TaskStateStore, resume_action)
 from modules.worker_health import WorkerHealthModule
+from modules.status_metrics import StatusMetricsModule
 from instance_lock import InstanceLock, busy_message, lock_path_for
 
 VERSION = "2.1.1"
@@ -112,6 +115,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "notion_watcher": {"enabled": False, "interval_seconds": 300, "page_ids": []},
         "site_health": {"enabled": True, "interval_seconds": 300},
         "web_qa": {"enabled": False, "interval_seconds": 3600, "targets": []},
+        "status_metrics": {"enabled": False, "interval_seconds": 900},
     },
     "security": {"allow_hosts": ["narcion-spec.github.io", "narcionv-dev.github.io", "ddalkak.work"]},
     "commands": {"enabled": True, "commands_file": "commands.json"},
@@ -429,6 +433,9 @@ class Worker:
             "kakao_place": KakaoPlaceModule(self.env, **common),
             "kakao_memo": KakaoMemoModule(self.env, save_env=self._save_memo_env, **common),
             "worker_health": WorkerHealthModule(self.env, base_dir=self.base_dir, **common),
+            "status_metrics": StatusMetricsModule(
+                self.env, base_dir=self.base_dir, config_provider=lambda: self.config, **common,
+            ),
         }
 
     def _send_junior_news(self, chat_id: str, text: str) -> bool:
