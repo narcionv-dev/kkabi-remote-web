@@ -1,6 +1,6 @@
 """텔레그램 /flag 안전 플래그 테스트.
 
-- 명시적 allowlist boolean 6종만 조회/ON/OFF · 금지 키(auto_merge·allowed_repos·임의 경로) 차단
+- 명시적 allowlist boolean 7종만 조회/ON/OFF · 금지 키(auto_merge·allowed_repos·임의 경로) 차단
 - 관리자 TELEGRAM_CHAT_ID 인가 가드(비관리자 거부 · 응답 없음)
 - 원자적 쓰기(같은 폴더 .tmp → os.replace · chmod 0o600 · 다른 키 보존)
 - 감사 로그 state/flag_audit.jsonl(비밀값 없음 · 200건 FIFO 회전)
@@ -77,7 +77,7 @@ def tg_update(update_id: int, text: str, chat_id=CHAT_ID):
 
 
 class AllowlistTests(unittest.TestCase):
-    def test_allowlist_is_exact_six_boolean_flags(self):
+    def test_allowlist_is_exact_seven_boolean_flags(self):
         self.assertEqual(FLAG_ALLOWLIST, {
             "junior_news.html_enabled": ("modules", "junior_news", "html_enabled"),
             "junior_news.dry_run": ("modules", "junior_news", "dry_run"),
@@ -88,6 +88,8 @@ class AllowlistTests(unittest.TestCase):
             "issue_queue.enabled": ("issue_queue", "enabled"),
             # 미니 코더 ai-office 허용 토글 — boolean 1개만 저장, allowed_repos 보강은 런타임 파생
             "mini_coder.allow_ai_office": ("mini_coder", "allow_ai_office"),
+            # 미니 코더 status-widget 허용 토글 — boolean 1개만 저장, allowed_repos 보강은 런타임 파생
+            "mini_coder.allow_status_widget": ("mini_coder", "allow_status_widget"),
         })
         self.assertEqual(set(FLAG_KEYS), set(FLAG_ALLOWLIST))
         for forbidden in ("auto_merge", "allowed_repos", "allow_hosts", "telegram",
@@ -113,9 +115,9 @@ class AllowlistTests(unittest.TestCase):
         self.assertEqual(flag_store.LIMIT_ALLOWLIST,
                          {"mini_coder.max_tasks_per_day": ("mini_coder", "max_tasks_per_day")})
         self.assertEqual(flag_store.LIMIT_VALUES, (5, 20))
-        # 한도 키는 boolean allowlist 와 별도 — 6종 FLAG_KEYS 는 그대로
+        # 한도 키는 boolean allowlist 와 별도 — 7종 FLAG_KEYS 는 그대로
         self.assertNotIn(flag_store.LIMIT_FLAG_KEY, FLAG_ALLOWLIST)
-        self.assertEqual(len(FLAG_KEYS), 6)
+        self.assertEqual(len(FLAG_KEYS), 7)
         for good, expected in (("5", 5), ("20", 20), (5, 5), (20, 20), (" 20 ", 20)):
             with self.subTest(good=good):
                 self.assertEqual(flag_store.parse_limit_word(good), expected)
@@ -373,7 +375,7 @@ class FlagWorkerTests(unittest.TestCase):
     def new_store(self):
         return FlagStore(self.config_path, self.base / "state" / "flag_audit.jsonl")
 
-    def test_list_shows_all_six_flags(self):
+    def test_list_shows_all_seven_flags(self):
         w = self.build()
         for arg in ("", "list", "LIST"):
             with self.subTest(arg=arg):
@@ -384,6 +386,7 @@ class FlagWorkerTests(unittest.TestCase):
                 self.assertIn("mini_coder.self_improve.enabled = off", reply)
                 self.assertIn("issue_queue.enabled = 미설정", reply)
                 self.assertIn("mini_coder.allow_ai_office = off", reply)
+                self.assertIn("mini_coder.allow_status_widget = off", reply)
                 self.assertIn("/flag <키> on|off", reply)
 
     def test_allowed_flags_toggle_on_off_and_reflect_runtime(self):
@@ -410,8 +413,8 @@ class FlagWorkerTests(unittest.TestCase):
                 self.assertIs(flag_store.read_flag(self.read_config(), key), second_word == "on")
                 self.assertIs(flag_store.read_flag(w.config, key), second_word == "on")
         audit = self.audit()
-        self.assertEqual(len(audit), before_audit + 12)
-        self.assertEqual([a["key"] for a in audit[-2:]], [flag_store.AI_OFFICE_FLAG_KEY] * 2)
+        self.assertEqual(len(audit), before_audit + 14)
+        self.assertEqual([a["key"] for a in audit[-2:]], [flag_store.STATUS_WIDGET_FLAG_KEY] * 2)
         self.assertIs(audit[-1]["old"], audit[-1]["new"] is False)
 
     def test_true_false_words_accepted(self):
