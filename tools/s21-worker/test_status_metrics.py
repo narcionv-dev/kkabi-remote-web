@@ -763,6 +763,160 @@ class ModuleTests(unittest.TestCase):
         self.assertNotIn(TOKEN, lines[0])
 
 
+# --------------------------------------------------------------------------- relay URL 폴백·진단
+
+
+class RelayUrlFallbackTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.logs = []
+
+    def build(self, env, transport=None, state_provider=None):
+        return sm.StatusMetricsModule(
+            env, base_dir=self.base,
+            battery_reader=lambda: {"percent": 80, "status": "CHARGING", "temperature": 30},
+            rss_fn=lambda: 40.0,
+            disk_usage_fn=lambda _p: DiskUsage(2048 * 1024 * 1024),
+            now_fn=lambda: NOW, log=self.logs.append,
+            transport=transport or RecordingTransport(lambda *a: HttpResponse(200, None, {"ok": True})),
+            state_provider=state_provider,
+        )
+
+    def test_url_priority_config_then_relay_url_then_worker_base_url(self):
+        env_all = {"RELAY_URL": "https://relay-env.example.workers.dev",
+                   "WORKER_BASE_URL": "https://worker-base.example.workers.dev"}
+        module = self.build(env_all)
+        self.assertEqual(module._relay_url_info(sm.load_module_config({"relay_url": RELAY_URL})),
+                         (RELAY_URL, "config"))
+        self.assertEqual(module._relay_url_info(sm.load_module_config({})),
+                         ("https://relay-env.example.workers.dev", "RELAY_URL"))
+        module_env2 = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev"})
+        self.assertEqual(module_env2._relay_url_info(sm.load_module_config({})),
+                         ("https://worker-base.example.workers.dev", "WORKER_BASE_URL"))
+        self.assertEqual(self.build({})._relay_url_info(sm.load_module_config({})), ("", ""))
+
+    def test_config_url_wins_end_to_end_over_env_urls(self):
+        transport = RecordingTransport()
+        module = self.build({"RELAY_URL": "https://relay-env.example.workers.dev",
+                             "WORKER_BASE_URL": "https://worker-base.example.workers.dev",
+                             "RELAY_TOKEN": TOKEN}, transport)
+        _, state = module.check({"enabled": True, "relay_url": RELAY_URL}, {})
+        self.assertTrue(state["last_push_ok"])
+        self.assertEqual(transport.requests[0]["url"], RELAY_URL + "/metrics")
+
+    def test_worker_base_url_trailing_slash_and_spaces_normalize_and_push(self):
+        transport = RecordingTransport()
+        module = self.build({"WORKER_BASE_URL": "  https://worker-base.example.workers.dev/  ",
+                             "RELAY_TOKEN": TOKEN}, transport)
+        _, state = module.check({"enabled": True}, {})
+        self.assertTrue(state["last_push_ok"])
+        self.assertEqual(len(transport.requests), 1)
+        self.assertEqual(transport.requests[0]["url"], "https://worker-base.example.workers.dev/metrics")
+        self.assertEqual(transport.requests[0]["headers"]["Authorization"], f"Bearer {TOKEN}")
+        self.assertEqual(sm.validate_relay_url(module._relay_url(sm.load_module_config({}))),
+                         "https://worker-base.example.workers.dev")
+
+    def test_invalid_worker_base_url_is_rejected_fail_closed(self):
+        bad_urls = [
+            "http://worker-base.example.workers.dev",
+            "https://evil.com",
+            "https://worker-base.example.workers.dev/api",
+            "https://worker-base.example.workers.dev/?x=1",
+            "https://user:pass@worker-base.example.workers.dev",
+            "https://127.0.0.1",
+        ]
+        for bad in bad_urls:
+            transport = RecordingTransport()
+            module = self.build({"WORKER_BASE_URL": bad, "RELAY_TOKEN": TOKEN}, transport)
+            alerts, state = module.check({"enabled": True}, {})
+            self.assertEqual(alerts, [])
+            self.assertEqual(transport.requests, [], bad)
+            self.assertEqual(state["last_error"], "invalid_relay_url", bad)
+            self.assertIs(state["last_push_ok"], False, bad)
+            line = module.digest({"enabled": True})[0]
+            self.assertIn("invalid_relay_url", line, bad)
+            self.assertNotIn(TOKEN, line)
+            self.assertNotIn(bad, line)
+
+    def test_token_keys_only_relay_token_and_kkabi_alias(self):
+        transport = RecordingTransport()
+        module = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev",
+                             "RELAY_TOKEN": TOKEN,
+                             "KKABI_REMOTE_RELAY_TOKEN": "kkabi-alias-token-0123456789"}, transport)
+        module.check({"enabled": True}, {})
+        self.assertEqual(transport.requests[0]["headers"]["Authorization"], f"Bearer {TOKEN}")
+
+        transport2 = RecordingTransport()
+        module2 = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev",
+                              "KKABI_REMOTE_RELAY_TOKEN": "kkabi-alias-token-0123456789"}, transport2)
+        _, state2 = module2.check({"enabled": True}, {})
+        self.assertTrue(state2["last_push_ok"])
+        self.assertEqual(transport2.requests[0]["headers"]["Authorization"],
+                         "Bearer kkabi-alias-token-0123456789")
+
+        # 다른 서비스 토큰(GitHub·Telegram·LLM·Worker 서명 secret)은 절대 relay 토큰으로 쓰지 않는다.
+        for key in ("GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN", "LLM_API_KEY",
+                    "WORKER_TRIGGER_SECRET", "OPENROUTER_API_KEY"):
+            transport3 = RecordingTransport()
+            module3 = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev", key: TOKEN}, transport3)
+            _, state3 = module3.check({"enabled": True}, {})
+            self.assertEqual(transport3.requests, [], key)
+            self.assertEqual(state3["last_error"], "missing_token", key)
+            self.assertIn("token 미설정", module3.digest({"enabled": True})[0])
+
+    def test_digest_reports_url_source_and_token_presence_without_leaking_values(self):
+        env = {"WORKER_BASE_URL": "https://worker-base.example.workers.dev/", "RELAY_TOKEN": TOKEN}
+        module = self.build(env)
+        line = module.digest({"enabled": True})[0]
+        self.assertIn("relay_url 설정됨 (WORKER_BASE_URL)", line)
+        self.assertIn("token 설정됨", line)
+        self.assertNotIn(TOKEN, line)
+        self.assertNotIn("worker-base", line)
+        self.assertNotIn("https://", line)
+
+        line_env = self.build({"RELAY_URL": "https://relay-env.example.workers.dev",
+                               "WORKER_BASE_URL": "https://worker-base.example.workers.dev"}).digest({"enabled": True})[0]
+        self.assertIn("relay_url 설정됨 (RELAY_URL)", line_env)
+        self.assertIn("token 미설정", line_env)
+
+        line_cfg = self.build({}).digest({"enabled": True, "relay_url": RELAY_URL})[0]
+        self.assertIn("relay_url 설정됨 (config)", line_cfg)
+        self.assertNotIn(RELAY_URL, line_cfg)
+
+        line_none = self.build({}).digest({"enabled": True})[0]
+        self.assertIn("relay_url 미설정", line_none)
+        self.assertIn("token 미설정", line_none)
+
+    def test_digest_shows_last_push_result_from_state_or_memory(self):
+        module = self.build({})
+        self.assertIn("마지막 전송: 아직 없음", module.digest({"enabled": True})[0])
+
+        provider = {"value": {"last_push_ok": True, "last_http_status": 200, "last_error": None}}
+        module2 = self.build({}, state_provider=lambda: provider["value"])
+        self.assertIn("마지막 전송: OK (HTTP 200)", module2.digest({"enabled": True})[0])
+        provider["value"] = {"last_push_ok": False, "last_http_status": 401, "last_error": "http_error"}
+        self.assertIn("마지막 전송: 실패 (http_401)", module2.digest({"enabled": True})[0])
+        provider["value"] = {"last_push_ok": False, "last_http_status": None, "last_error": "missing_relay_url"}
+        self.assertIn("마지막 전송: 실패 (missing_relay_url)", module2.digest({"enabled": True})[0])
+
+        # check() 직후에는 state_provider 없이도 메모리 기록으로 보인다.
+        transport = RecordingTransport(lambda *a: HttpResponse(401, None, {"ok": False}))
+        module3 = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev",
+                              "RELAY_TOKEN": TOKEN}, transport)
+        module3.check({"enabled": True}, {})
+        self.assertIn("마지막 전송: 실패 (http_401)", module3.digest({"enabled": True})[0])
+
+    def test_last_push_text_never_echoes_untrusted_error_or_secret(self):
+        self.assertEqual(sm.last_push_text({}), "아직 없음")
+        text = sm.last_push_text({"last_push_ok": False, "last_http_status": None,
+                                  "last_error": f"boom {TOKEN} https://x.workers.dev"})
+        self.assertEqual(text, "실패")
+        self.assertNotIn(TOKEN, text)
+        self.assertFalse(sm.last_push_text({"last_push_ok": False, "last_error": "missing_token"}).count("\n"))
+
+
 # --------------------------------------------------------------------------- worker.py 배선
 
 
@@ -807,6 +961,18 @@ class WorkerWiringTests(unittest.TestCase):
         self.assertIsInstance(worker.modules["status_metrics"], sm.StatusMetricsModule)
         self.assertNotIn("status_metrics", worker.enabled_module_names())
         self.assertEqual(worker.modules["status_metrics"].base_dir, self.base)
+
+    def test_worker_digest_sees_persisted_module_state(self):
+        config = self.write_config({"enabled": True, "interval_seconds": 900})
+        transport = RecordingTransport(lambda *a: HttpResponse(200, None, {"ok": True}))
+        env = {"WORKER_BASE_URL": RELAY_URL + "/", "RELAY_TOKEN": TOKEN}
+        worker = self.make_worker(config, env, transport)
+        worker.run_once(poll_telegram=False)
+        lines = worker.modules["status_metrics"].digest(worker.module_cfg("status_metrics"))
+        self.assertIn("(WORKER_BASE_URL)", lines[0])
+        self.assertIn("token 설정됨", lines[0])
+        self.assertIn("마지막 전송: OK (HTTP 200)", lines[0])
+        self.assertNotIn(TOKEN, lines[0])
 
     def test_enabled_module_pushes_once_per_interval(self):
         config = self.write_config({"enabled": True, "interval_seconds": 900,
