@@ -25,6 +25,15 @@
       KST 오늘·내일 `d("off", "early", "memo")` 를 방어적으로 정규식 파싱해 한 줄(`" · "` 항목 구분 · `" | "` 오늘/내일 구분)로 채운다
       (6시간 TTL 캐시 · 실패·타임아웃·날짜 미존재는 조용히 빈 값 유지 · Worker 400 제어문자 금지 때문에 `\n` 없음).
     · 수동 `ticker_file`/`ticker` 값은 항상 자동 채움보다 우선한다.
+  - 선택 모듈 2개(기본 enabled true · 실패 시 조용히 생략 · Worker 먼저 배포 필요):
+    · `news_status` — 오늘(KST) 주니어 신문 발행 상태 `{date, issue, state, pr}`.
+      로컬 `junior_news` 상태/공개 HTML(`issues/YYYY-MM-DD.html`) 우선, 없으면 `GITHUB_TOKEN` +
+      `narcionv-dev/junior-news-web` 읽기 전용 GET(발행 파일 → 열린 PR). `state` 는
+      `published|pr_open|draft|pending|unknown`.
+    · `gh_status` — 열린 PR 수·최근 CI 결론 요약 `{open_prs, ci_ok, ci_fail, ci_pending}`.
+      `gh_status.repos` → `mini_coder.allowed_repos` → `github_watcher.repos` → 기본 주요 저장소 순으로 최대
+      `max_repos`(기본 5)곳에 저장소당 read-only GET 2회(`/pulls?state=open`, `/actions/runs`)만 보낸다.
+      토큰이 없거나 모든 조회가 실패하면 `None`(필드 생략).
 - push 실패(HTTP 오류·타임아웃·URL 거부)는 예외를 삼키고 로그만 남긴다 — 워커를 중단시키지 않는다.
 - 외부 패키지 없음(표준 라이브러리만) · 셸 실행은 `termux-battery-status` 1개뿐 ·
   relay_url 은 https + `allow_hosts`(기본 `workers.dev`)만 허용해 토큰이 다른 호스트로 나가지 않는다.
@@ -34,6 +43,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import html
 import ipaddress
@@ -53,10 +63,12 @@ from security import UrllibTransport, follow_safe_request
 try:
     from .base import BaseModule, ModuleConfigError, ModuleMetadata
     from .formatting import make_redactor, mask_secrets, truncate_codepoints
+    from .junior_news_html import extract_issue_number as _extract_issue_number
     from .worker_health import read_rss_mb
 except ImportError:  # pragma: no cover
     from modules.base import BaseModule, ModuleConfigError, ModuleMetadata
     from modules.formatting import make_redactor, mask_secrets, truncate_codepoints
+    from modules.junior_news_html import extract_issue_number as _extract_issue_number
     from modules.worker_health import read_rss_mb
 
 VERSION = "0.2.0"
@@ -101,6 +113,38 @@ DEFAULT_NEWS_FEEDS: Tuple[str, ...] = (
 MAX_FLAGS = 32
 MAX_QUEUE_COUNT = 1_000_000
 DEFAULT_ALLOW_HOSTS: Tuple[str, ...] = ("workers.dev",)
+
+# ---- 선택 모듈(2개): news_status(주니어 신문 발행 상태) · gh_status(열린 PR·CI 요약) ----
+DEFAULT_JUNIOR_NEWS_REPO = "narcionv-dev/junior-news-web"
+GITHUB_API_BASE = "https://api.github.com"
+GITHUB_API_HOSTS: Tuple[str, ...] = ("api.github.com",)
+REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+NEWS_STATUS_STATES: Tuple[str, ...] = ("published", "pr_open", "draft", "pending", "unknown")
+MAX_NEWS_STATUS_ISSUE = 99_999
+MAX_NEWS_STATUS_PR = 999_999
+MAX_GH_STATUS_COUNT = 1_000
+MAX_GH_REPOS = 20
+DEFAULT_NEWS_STATUS_TIMEOUT_SECONDS = 5
+DEFAULT_NEWS_STATUS_CACHE_TTL_SECONDS = 900
+DEFAULT_NEWS_STATUS_MAX_BYTES = 262144
+MIN_STATUS_MAX_BYTES = 1024
+MAX_STATUS_MAX_BYTES = 1_048_576
+DEFAULT_GH_STATUS_TIMEOUT_SECONDS = 5
+DEFAULT_GH_STATUS_CACHE_TTL_SECONDS = 900
+DEFAULT_GH_STATUS_MAX_BYTES = 262144
+DEFAULT_GH_STATUS_MAX_REPOS = 5
+# 설정·allowed_repos·github_watcher.repos 가 모두 비었을 때만 쓰는 기본 주요 저장소.
+DEFAULT_GH_REPOS: Tuple[str, ...] = (
+    "narcionv-dev/kkabi-remote-web",
+    "narcionv-dev/junior-news-web",
+    "narcionv-dev/kkabi-office",
+)
+GH_PULLS_PER_PAGE = 50
+GH_RUNS_PER_PAGE = 20
+GH_CI_FAIL_CONCLUSIONS: Tuple[str, ...] = ("failure", "timed_out", "startup_failure")
+GH_PR_NUMBER_PATTERN = re.compile(r"/pull/(\d{1,6})(?:[/?#]|$)")
+GH_ISSUE_NUMBER_PATTERN = re.compile(r"제\s*(\d{1,5})\s*호")
+_UNKNOWN_REMOTE = object()  # GitHub 조회 실패(확정 불가) 센티널
 # relay_url 우선순위: config.modules.status_metrics.relay_url → .env RELAY_URL → .env WORKER_BASE_URL.
 RELAY_URL_ENV_KEYS: Tuple[str, ...] = ("RELAY_URL", "WORKER_BASE_URL")
 # Worker /metrics push 토큰 키(둘 다 Worker RELAY_TOKEN 전용 — 다른 서비스 토큰은 절대 쓰지 않는다).
@@ -173,6 +217,24 @@ DEFAULTS: Dict[str, Any] = {
         "max_items": DEFAULT_NEWS_MAX_ITEMS,
         "item_max_chars": DEFAULT_NEWS_ITEM_MAX_CHARS,
     },
+    # 주니어 신문 발행 상태(오늘자 호·PR 유무) — 작은 객체 1개, 실패 시 조용히 생략.
+    "news_status": {
+        "enabled": True,
+        "output_repo": "",  # 빈 값이면 modules.junior_news.output_repo → 기본 junior-news-web
+        "repo_dir": "",     # 빈 값이면 modules.junior_news.html_repo_dir (로컬 체크아웃, 있으면 최우선)
+        "timeout_seconds": DEFAULT_NEWS_STATUS_TIMEOUT_SECONDS,
+        "cache_ttl_seconds": DEFAULT_NEWS_STATUS_CACHE_TTL_SECONDS,
+        "max_bytes": DEFAULT_NEWS_STATUS_MAX_BYTES,
+    },
+    # 열린 PR 수·최근 Actions run 결론 요약 — 15분 틱당 저장소마다 read-only GET 2회.
+    "gh_status": {
+        "enabled": True,
+        "repos": [],
+        "max_repos": DEFAULT_GH_STATUS_MAX_REPOS,
+        "timeout_seconds": DEFAULT_GH_STATUS_TIMEOUT_SECONDS,
+        "cache_ttl_seconds": DEFAULT_GH_STATUS_CACHE_TTL_SECONDS,
+        "max_bytes": DEFAULT_GH_STATUS_MAX_BYTES,
+    },
     "queue": {},
     "queue_file": "",
     "flags": {},
@@ -191,7 +253,9 @@ _STRING_FIELDS: Tuple[str, ...] = (
     "relay_url", "metrics_path", "ticker_file", "schedule_file", "queue_file", "flags_file",
 )
 
-_DICT_FIELDS: Tuple[str, ...] = ("ticker", "news", "dinner_schedule", "queue", "flags")
+_DICT_FIELDS: Tuple[str, ...] = (
+    "ticker", "news", "dinner_schedule", "news_status", "gh_status", "queue", "flags",
+)
 
 
 # --------------------------------------------------------------------------- 설정
@@ -280,6 +344,65 @@ def _normalize_dinner_config(raw: Any) -> Dict[str, Any]:
     return out
 
 
+def _normalize_news_status_config(raw: Any) -> Dict[str, Any]:
+    """`news_status` 설정을 기본값과 병합하고 검증한다(모르는 키는 버린다)."""
+    out: Dict[str, Any] = copy.deepcopy(DEFAULTS["news_status"])
+    if isinstance(raw, dict):
+        for key in out:
+            if key in raw:
+                out[key] = copy.deepcopy(raw[key])
+    if not isinstance(out.get("enabled"), bool):
+        raise ModuleConfigError("config value must be a boolean: news_status.enabled")
+    for key in ("output_repo", "repo_dir"):
+        if not isinstance(out.get(key), str):
+            raise ModuleConfigError(f"config value must be a string: news_status.{key}")
+        out[key] = out[key].strip()
+    if out["output_repo"] and not REPO_PATTERN.match(out["output_repo"]):
+        raise ModuleConfigError("config value is invalid: news_status.output_repo")
+    if len(out["repo_dir"]) > 512 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in out["repo_dir"]):
+        raise ModuleConfigError("config value is invalid: news_status.repo_dir")
+    for key, minimum, maximum in (
+        ("timeout_seconds", 1, 30),
+        ("cache_ttl_seconds", 0, 86_400),
+        ("max_bytes", MIN_STATUS_MAX_BYTES, MAX_STATUS_MAX_BYTES),
+    ):
+        value = out.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+            raise ModuleConfigError(f"config value out of range: news_status.{key}")
+    return out
+
+
+def _normalize_gh_status_config(raw: Any) -> Dict[str, Any]:
+    """`gh_status` 설정을 기본값과 병합하고 검증한다(모르는 키는 버린다)."""
+    out: Dict[str, Any] = copy.deepcopy(DEFAULTS["gh_status"])
+    if isinstance(raw, dict):
+        for key in out:
+            if key in raw:
+                out[key] = copy.deepcopy(raw[key])
+    if not isinstance(out.get("enabled"), bool):
+        raise ModuleConfigError("config value must be a boolean: gh_status.enabled")
+    repos = out.get("repos")
+    if (not isinstance(repos, (list, tuple)) or len(repos) > MAX_GH_REPOS
+            or not all(isinstance(repo, str) and REPO_PATTERN.match(repo.strip()) for repo in repos)):
+        raise ModuleConfigError("config value must be a list of owner/name repos: gh_status.repos")
+    deduped: List[str] = []
+    for repo in repos:
+        cleaned = str(repo).strip()
+        if cleaned not in deduped:
+            deduped.append(cleaned)
+    out["repos"] = deduped
+    for key, minimum, maximum in (
+        ("timeout_seconds", 1, 30),
+        ("cache_ttl_seconds", 0, 86_400),
+        ("max_bytes", MIN_STATUS_MAX_BYTES, MAX_STATUS_MAX_BYTES),
+        ("max_repos", 1, MAX_GH_REPOS),
+    ):
+        value = out.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+            raise ModuleConfigError(f"config value out of range: gh_status.{key}")
+    return out
+
+
 def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """modules.status_metrics 설정을 기본값과 병합하고 검증한다(입력 dict 는 변경하지 않는다)."""
     if raw is not None and not isinstance(raw, dict):
@@ -315,6 +438,8 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     cfg["allow_hosts"] = [str(h).strip().lower() for h in allow_hosts]
     cfg["news"] = _normalize_news_config(cfg.get("news"))
     cfg["dinner_schedule"] = _normalize_dinner_config(cfg.get("dinner_schedule"))
+    cfg["news_status"] = _normalize_news_status_config(cfg.get("news_status"))
+    cfg["gh_status"] = _normalize_gh_status_config(cfg.get("gh_status"))
     return cfg
 
 
@@ -1108,11 +1233,413 @@ def apply_auto_ticker(ticker_source: Any, cfg: Dict[str, Any], *, base_dir: Any,
     return out
 
 
+# --------------------------------------------------------------------------- 선택 모듈: 주니어 신문 · PR/CI
+
+
+def _bounded_int(value: Any, minimum: int, maximum: int) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < minimum or value > maximum:
+        return None
+    return value
+
+
+def is_valid_date_key(value: Any) -> bool:
+    """`YYYY-MM-DD` 형식이면서 실제 달력에 있는 날짜인지 확인한다."""
+    if not isinstance(value, str) or not _SCHEDULE_DATE_PATTERN.match(value):
+        return False
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+def build_news_status(date_key: Any = None, issue: Any = None, state: Any = "unknown",
+                      pr: Any = None) -> Dict[str, Any]:
+    """Worker `news_status` 스키마와 같은 객체를 만든다(범위 밖 값은 null/enum 기본값으로 정리)."""
+    return {
+        "date": date_key if is_valid_date_key(date_key) else None,
+        "issue": _bounded_int(issue, 0, MAX_NEWS_STATUS_ISSUE),
+        "state": state if isinstance(state, str) and state in NEWS_STATUS_STATES else "unknown",
+        "pr": _bounded_int(pr, 1, MAX_NEWS_STATUS_PR),
+    }
+
+
+def build_gh_status(open_prs: Any = None, ci_ok: Any = None, ci_fail: Any = None,
+                    ci_pending: Any = None) -> Dict[str, Any]:
+    """Worker `gh_status` 스키마와 같은 객체를 만든다(범위 밖 값은 null 로 정리)."""
+    return {
+        "open_prs": _bounded_int(open_prs, 0, MAX_GH_STATUS_COUNT),
+        "ci_ok": _bounded_int(ci_ok, 0, MAX_GH_STATUS_COUNT),
+        "ci_fail": _bounded_int(ci_fail, 0, MAX_GH_STATUS_COUNT),
+        "ci_pending": _bounded_int(ci_pending, 0, MAX_GH_STATUS_COUNT),
+    }
+
+
+def parse_pr_number_from_url(url: Any) -> Optional[int]:
+    """PR 주소 `https://github.com/owner/repo/pull/123` 에서 호수를 뽑는다(없으면 None)."""
+    if not isinstance(url, str):
+        return None
+    match = GH_PR_NUMBER_PATTERN.search(url.strip())
+    if not match:
+        return None
+    return _bounded_int(int(match.group(1)), 1, MAX_NEWS_STATUS_PR)
+
+
+def _issue_number_from_html(html_text: Any) -> Optional[int]:
+    """공개 호 HTML 에서 호수(제NNN호·meta issue-number)를 읽는다(없으면 None)."""
+    if not isinstance(html_text, str) or not html_text.strip():
+        return None
+    number: Any = None
+    try:
+        number = _extract_issue_number(html_text)
+    except Exception:
+        number = None
+    if isinstance(number, bool) or not isinstance(number, int):
+        match = GH_ISSUE_NUMBER_PATTERN.search(html_text[:200000])
+        number = int(match.group(1)) if match else None
+    if isinstance(number, bool) or not isinstance(number, int):
+        return None
+    return number if 0 <= number <= MAX_NEWS_STATUS_ISSUE else None
+
+
+def read_local_published_issue(repo_dir: Any, date_key: Any, *, base_dir: Any = None,
+                               max_bytes: int = DEFAULT_NEWS_STATUS_MAX_BYTES) -> Tuple[bool, Optional[int]]:
+    """로컬 junior-news-web 체크아웃에 `issues/YYYY-MM-DD.html` 이 있으면 (True, 호수|None)."""
+    if not isinstance(repo_dir, str) or not repo_dir.strip():
+        return False, None
+    if not is_valid_date_key(date_key):
+        return False, None
+    root = Path(repo_dir.strip())
+    if not root.is_absolute() and base_dir is not None:
+        root = Path(base_dir) / root
+    path = root / "issues" / f"{date_key}.html"
+    try:
+        if not path.is_file():
+            return False, None
+        stat = path.stat()
+        if stat.st_size <= 0:
+            return False, None
+        if stat.st_size > max(1, int(max_bytes)):
+            return True, None
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError, TypeError):
+        return False, None
+    return True, _issue_number_from_html(text)
+
+
+def resolve_gh_repos(gh_cfg: Any, modules_config: Any = None) -> List[str]:
+    """gh_status 조회 저장소 결정 — config.repos → mini_coder.allowed_repos → github_watcher.repos → 기본."""
+    cfg = gh_cfg if isinstance(gh_cfg, dict) else {}
+    max_repos = _bounded_int(cfg.get("max_repos"), 1, MAX_GH_REPOS) or DEFAULT_GH_STATUS_MAX_REPOS
+    raw: List[str] = []
+    configured = cfg.get("repos")
+    if isinstance(configured, (list, tuple)) and configured:
+        raw = [str(repo).strip() for repo in configured if isinstance(repo, str)]
+    if not raw and isinstance(modules_config, dict):
+        mini_coder = modules_config.get("mini_coder") if isinstance(modules_config.get("mini_coder"), dict) else {}
+        allowed = mini_coder.get("allowed_repos") if isinstance(mini_coder.get("allowed_repos"), dict) else {}
+        for value in allowed.values():
+            repo = value if isinstance(value, str) else (
+                value.get("repo") if isinstance(value, dict) else "")
+            if isinstance(repo, str) and repo.strip():
+                raw.append(repo.strip())
+    if not raw and isinstance(modules_config, dict):
+        watcher = (modules_config.get("github_watcher")
+                   if isinstance(modules_config.get("github_watcher"), dict) else {})
+        repos = watcher.get("repos")
+        entries: List[Any] = []
+        if isinstance(repos, list):
+            entries = list(repos)
+        elif isinstance(repos, dict):
+            entries = list(repos.values())
+        for item in entries:
+            if isinstance(item, str):
+                raw.append(item.strip())
+            elif isinstance(item, dict):
+                owner = str(item.get("owner") or "").strip()
+                name = str(item.get("repo") or item.get("name") or "").strip()
+                repo = f"{owner}/{name}" if owner and "/" not in name else name
+                if repo.strip():
+                    raw.append(repo.strip())
+    if not raw:
+        raw = list(DEFAULT_GH_REPOS)
+    out: List[str] = []
+    for repo in raw:
+        if not REPO_PATTERN.match(repo) or repo in out:
+            continue
+        out.append(repo)
+        if len(out) >= max_repos:
+            break
+    return out
+
+
+def _github_get_json(path: str, *, token: str, transport: Any = None, resolver: Any = None,
+                     timeout: float = DEFAULT_NEWS_STATUS_TIMEOUT_SECONDS,
+                     max_bytes: int = DEFAULT_NEWS_STATUS_MAX_BYTES) -> Tuple[int, Any]:
+    """api.github.com read-only GET 1회 — 토큰은 Authorization 헤더로만 보내고 로그·예외에 남기지 않는다."""
+    if (not isinstance(path, str) or not path.startswith("/") or len(path) > 512
+            or any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in path)):
+        raise ValueError("invalid github api path")
+    token_text = str(token or "").strip()
+    if not token_text:
+        raise ValueError("missing github token")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "s21-worker/status_metrics",
+        "Authorization": f"Bearer {token_text}",
+    }
+    _, resp = follow_safe_request(
+        GITHUB_API_BASE + path, allow_hosts=GITHUB_API_HOSTS, transport=transport,
+        timeout=float(timeout), max_bytes=max(1, int(max_bytes)), resolver=resolver, headers=headers,
+    )
+    status = int(getattr(resp, "status", 0) or 0)
+    body = getattr(resp, "body", b"")
+    if isinstance(body, str):
+        body = body.encode("utf-8", errors="replace")
+    if not isinstance(body, (bytes, bytearray)):
+        body = b""
+    data: Any = None
+    if body:
+        try:
+            data = json.loads(bytes(body).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            data = None
+    return status, data
+
+
+def _github_published_issue(github_get: Any, repo: str, date_key: str,
+                            log: Optional[Callable[[str], None]] = None) -> Any:
+    """원격 `issues/YYYY-MM-DD.html` 존재 확인 → {found, issue} 또는 _UNKNOWN_REMOTE."""
+    def _log(message: str) -> None:
+        if callable(log):
+            log(message)
+    try:
+        status, data = github_get(f"/repos/{repo}/contents/issues/{date_key}.html")
+    except Exception as exc:
+        _log(f"[WARN] status_metrics: news_status contents skipped ({type(exc).__name__})")
+        return _UNKNOWN_REMOTE
+    if not isinstance(status, int) or isinstance(status, bool):
+        return _UNKNOWN_REMOTE
+    if status == 404:
+        return {"found": False, "issue": None}
+    if not 200 <= status < 300 or not isinstance(data, dict):
+        _log(f"[WARN] status_metrics: news_status contents HTTP {status}")
+        return _UNKNOWN_REMOTE
+    issue: Optional[int] = None
+    content = data.get("content")
+    encoding = data.get("encoding")
+    if isinstance(content, str) and content.strip() and encoding in (None, "base64"):
+        try:
+            raw = base64.b64decode("".join(content.split()))
+        except Exception:
+            raw = b""
+        if raw:
+            issue = _issue_number_from_html(raw.decode("utf-8", errors="replace"))
+    return {"found": True, "issue": issue}
+
+
+def _github_open_pr_for_date(github_get: Any, repo: str, date_key: str,
+                            log: Optional[Callable[[str], None]] = None) -> Any:
+    """열린 PR 중 제목·head 브랜치에 오늘 날짜가 있는 PR 1개 → {found, number, issue} 또는 _UNKNOWN_REMOTE."""
+    def _log(message: str) -> None:
+        if callable(log):
+            log(message)
+    try:
+        status, data = github_get(f"/repos/{repo}/pulls?state=open&per_page={GH_PULLS_PER_PAGE}")
+    except Exception as exc:
+        _log(f"[WARN] status_metrics: news_status pulls skipped ({type(exc).__name__})")
+        return _UNKNOWN_REMOTE
+    if not isinstance(status, int) or isinstance(status, bool) or not 200 <= status < 300:
+        _log(f"[WARN] status_metrics: news_status pulls HTTP {status}")
+        return _UNKNOWN_REMOTE
+    if not isinstance(data, list):
+        return _UNKNOWN_REMOTE
+    for item in data[:GH_PULLS_PER_PAGE]:
+        if not isinstance(item, dict):
+            continue
+        number = _bounded_int(item.get("number"), 1, MAX_NEWS_STATUS_PR)
+        if number is None:
+            continue
+        title = item.get("title") if isinstance(item.get("title"), str) else ""
+        head = item.get("head") if isinstance(item.get("head"), dict) else {}
+        ref = head.get("ref") if isinstance(head.get("ref"), str) else ""
+        if date_key not in title and date_key not in ref:
+            continue
+        match = GH_ISSUE_NUMBER_PATTERN.search(title)
+        issue = _bounded_int(int(match.group(1)), 0, MAX_NEWS_STATUS_ISSUE) if match else None
+        return {"found": True, "number": number, "issue": issue}
+    return {"found": False}
+
+
+def collect_news_status(*, now_ts: float, news_cfg: Any, junior_state: Any = None,
+                        base_dir: Any = None, github_get: Any = None,
+                        log: Optional[Callable[[str], None]] = None) -> Optional[Dict[str, Any]]:
+    """오늘(KST) 주니어 신문 발행 상태 1건. 실패·근거 없음은 조용히 None.
+
+    우선순위: 로컬 공개 HTML(`repo_dir/issues/YYYY-MM-DD.html`) > 오늘자 junior_news 모듈 상태
+    (`last_issue` 의 PR URL·dry_run) > GitHub API(발행 파일 → 열린 PR) > 모듈 상태 있음이면 pending.
+    """
+    cfg = news_cfg if isinstance(news_cfg, dict) else {}
+    if not cfg.get("enabled", True):
+        return None
+    def _log(message: str) -> None:
+        if callable(log):
+            log(message)
+    date_key = datetime.fromtimestamp(float(now_ts), tz=KST).date().isoformat()
+    max_bytes = _bounded_int(cfg.get("max_bytes"), MIN_STATUS_MAX_BYTES, MAX_STATUS_MAX_BYTES)
+    if max_bytes is None:
+        max_bytes = DEFAULT_NEWS_STATUS_MAX_BYTES
+    repo_dir = cfg.get("repo_dir") if isinstance(cfg.get("repo_dir"), str) else ""
+    output_repo = cfg.get("output_repo") if isinstance(cfg.get("output_repo"), str) else ""
+    if not REPO_PATTERN.match(output_repo or ""):
+        output_repo = DEFAULT_JUNIOR_NEWS_REPO
+    getter = github_get if callable(github_get) else None
+
+    # 1) 로컬 공개 HTML 체크아웃 — 있으면 가장 확실한 published 근거.
+    try:
+        found, issue_no = read_local_published_issue(repo_dir, date_key, base_dir=base_dir,
+                                                     max_bytes=max_bytes)
+    except Exception:
+        found, issue_no = False, None
+    if found:
+        return build_news_status(date_key, issue_no, "published", None)
+
+    state = junior_state if isinstance(junior_state, dict) and junior_state else None
+    if state is not None:
+        last = state.get("last_issue")
+        if isinstance(last, dict) and str(last.get("date") or "") == date_key:
+            issue_no = _bounded_int(last.get("issue_no"), 0, MAX_NEWS_STATUS_ISSUE)
+            pr_no = parse_pr_number_from_url(last.get("url"))
+            if pr_no is not None:
+                # PR 이 이미 merge 돼 공개 파일이 생겼을 수 있으니 토큰이 있으면 한 번 확인한다.
+                if getter is not None:
+                    pub = _github_published_issue(getter, output_repo, date_key, log=_log)
+                    if pub is not _UNKNOWN_REMOTE and pub.get("found"):
+                        published_issue = pub.get("issue") if pub.get("issue") is not None else issue_no
+                        return build_news_status(date_key, published_issue, "published", pr_no)
+                return build_news_status(date_key, issue_no, "pr_open", pr_no)
+            if last.get("dry_run") is True:
+                return build_news_status(date_key, issue_no, "draft", None)
+            if isinstance(last.get("url"), str) and last.get("url").strip():
+                # PR 주소가 아닌 공개 주소 — 발행 여부를 확정하지 않는다.
+                return build_news_status(date_key, issue_no, "unknown", None)
+
+    # 2) GitHub API 경량 조회 — 오늘자 발행 파일 → 오늘자 열린 PR → 둘 다 없으면 pending.
+    if getter is not None:
+        pub = _github_published_issue(getter, output_repo, date_key, log=_log)
+        if pub is not _UNKNOWN_REMOTE and pub.get("found"):
+            return build_news_status(date_key, pub.get("issue"), "published", None)
+        pr_info = _github_open_pr_for_date(getter, output_repo, date_key, log=_log)
+        if pr_info is not _UNKNOWN_REMOTE and pr_info.get("found"):
+            return build_news_status(date_key, pr_info.get("issue"), "pr_open", pr_info.get("number"))
+        if pub is not _UNKNOWN_REMOTE and pr_info is not _UNKNOWN_REMOTE:
+            return build_news_status(date_key, None, "pending", None)
+        # 조회 실패 — 로컬 모듈 상태가 있으면 "오늘 기록 없음 = 미발행"으로만 보고한다.
+        if state is not None:
+            return build_news_status(date_key, None, "pending", None)
+        return None
+
+    # 3) 토큰 없음 — junior_news 상태가 있을 때만 오늘 미발행으로 판단(없으면 모름 → 생략).
+    if state is not None:
+        return build_news_status(date_key, None, "pending", None)
+    return None
+
+
+def count_latest_workflow_runs(runs: Any) -> Dict[str, int]:
+    """최근 Actions run 목록에서 workflow 별 최신 1건만 골라 성공/실패/대기로 센다."""
+    counts = {"ci_ok": 0, "ci_fail": 0, "ci_pending": 0}
+    if not isinstance(runs, (list, tuple)):
+        return counts
+    latest: Dict[Any, Dict[str, Any]] = {}
+    for idx, run in enumerate(runs[:GH_RUNS_PER_PAGE]):
+        if not isinstance(run, dict):
+            continue
+        workflow_id = run.get("workflow_id")
+        if isinstance(workflow_id, bool) or not isinstance(workflow_id, int):
+            name = run.get("name") if isinstance(run.get("name"), str) else ""
+            workflow_id = f"name:{name}" if name else f"idx:{idx}"
+        if workflow_id in latest:
+            continue  # API 는 최신순 — 처음 본 run 이 그 workflow 의 최신이다.
+        latest[workflow_id] = run
+    for run in latest.values():
+        status = str(run.get("status") or "").lower()
+        conclusion = run.get("conclusion")
+        conclusion_text = str(conclusion).lower() if isinstance(conclusion, str) else ""
+        if status and status != "completed":
+            counts["ci_pending"] += 1
+        elif conclusion_text == "success":
+            counts["ci_ok"] += 1
+        elif conclusion_text in GH_CI_FAIL_CONCLUSIONS:
+            counts["ci_fail"] += 1
+        else:
+            counts["ci_pending"] += 1
+    return counts
+
+
+def collect_gh_status(*, gh_cfg: Any, repos: Sequence[str], github_get: Any,
+                      log: Optional[Callable[[str], None]] = None) -> Optional[Dict[str, Any]]:
+    """저장소별 열린 PR 수 + 최근 Actions run 결론 집계. 실패한 저장소는 조용히 건너뛴다.
+
+    모든 저장소에서 두 API 가 모두 실패하면 None. 일부만 성공하면 성공한 쪽만 값으로 넣고
+    실패한 쪽(open_prs 또는 ci_*)은 null 로 둔다.
+    """
+    if not callable(github_get):
+        return None
+    cfg = gh_cfg if isinstance(gh_cfg, dict) else {}
+    def _log(message: str) -> None:
+        if callable(log):
+            log(message)
+    max_repos = _bounded_int(cfg.get("max_repos"), 1, MAX_GH_REPOS) or DEFAULT_GH_STATUS_MAX_REPOS
+    targets = [repo for repo in list(repos or []) if isinstance(repo, str) and REPO_PATTERN.match(repo)][:max_repos]
+    if not targets:
+        return None
+
+    pulls_valid = False
+    runs_valid = False
+    open_total = 0
+    ci_ok = 0
+    ci_fail = 0
+    ci_pending = 0
+    for repo in targets:
+        try:
+            status, data = github_get(f"/repos/{repo}/pulls?state=open&per_page={GH_PULLS_PER_PAGE}")
+        except Exception as exc:
+            _log(f"[WARN] status_metrics: gh_status pulls skipped ({type(exc).__name__})")
+            status, data = None, None
+        if isinstance(status, int) and not isinstance(status, bool) and 200 <= status < 300 and isinstance(data, list):
+            pulls_valid = True
+            open_total += min(len(data), MAX_GH_STATUS_COUNT)
+        try:
+            status_r, data_r = github_get(f"/repos/{repo}/actions/runs?per_page={GH_RUNS_PER_PAGE}")
+        except Exception as exc:
+            _log(f"[WARN] status_metrics: gh_status runs skipped ({type(exc).__name__})")
+            status_r, data_r = None, None
+        if (isinstance(status_r, int) and not isinstance(status_r, bool) and 200 <= status_r < 300
+                and isinstance(data_r, dict) and isinstance(data_r.get("workflow_runs"), list)):
+            runs_valid = True
+            counts = count_latest_workflow_runs(data_r.get("workflow_runs"))
+            ci_ok += counts["ci_ok"]
+            ci_fail += counts["ci_fail"]
+            ci_pending += counts["ci_pending"]
+    if not pulls_valid and not runs_valid:
+        return None
+    return build_gh_status(
+        open_prs=min(open_total, MAX_GH_STATUS_COUNT) if pulls_valid else None,
+        ci_ok=min(ci_ok, MAX_GH_STATUS_COUNT) if runs_valid else None,
+        ci_fail=min(ci_fail, MAX_GH_STATUS_COUNT) if runs_valid else None,
+        ci_pending=min(ci_pending, MAX_GH_STATUS_COUNT) if runs_valid else None,
+    )
+
+
 # --------------------------------------------------------------------------- payload
 
 
 def build_payload(*, now: float, device: Any, worker: Any, queue: Any, flags: Any,
-                  ai: Any, ticker: Any) -> Dict[str, Any]:
+                  ai: Any, ticker: Any, news_status: Any = None,
+                  gh_status: Any = None) -> Dict[str, Any]:
     """Worker `/metrics` 계약과 같은 8필드 payload 를 만든다(모든 값 범위 정규화)."""
     ai_raw = ai if isinstance(ai, dict) else {}
     provider = ai_raw.get("provider")
@@ -1127,7 +1654,7 @@ def build_payload(*, now: float, device: Any, worker: Any, queue: Any, flags: An
             field: entry.get(field) if isinstance(entry.get(field), str) else default[field]
             for field in TICKER_FIELDS
         }
-    return {
+    payload: Dict[str, Any] = {
         "updated_at": kst_iso(now),
         "slot": slot_for_timestamp(now),
         "device": normalize_device(device),
@@ -1142,6 +1669,16 @@ def build_payload(*, now: float, device: Any, worker: Any, queue: Any, flags: An
         },
         "ticker": ticker_out,
     }
+    # 선택 2필드 — 값이 있을 때만 덧붙여 기존 8필드 계약을 그대로 유지한다.
+    if isinstance(news_status, dict):
+        payload["news_status"] = build_news_status(
+            news_status.get("date"), news_status.get("issue"),
+            news_status.get("state"), news_status.get("pr"))
+    if isinstance(gh_status, dict):
+        payload["gh_status"] = build_gh_status(
+            gh_status.get("open_prs"), gh_status.get("ci_ok"),
+            gh_status.get("ci_fail"), gh_status.get("ci_pending"))
+    return payload
 
 
 def redact_payload(value: Any, redactor: Any) -> Any:
@@ -1288,6 +1825,7 @@ class StatusMetricsModule(BaseModule):
                  rss_fn: Optional[Callable[[], Optional[float]]] = None,
                  disk_usage_fn: Optional[Callable[[Any], Any]] = None,
                  state_provider: Optional[Callable[[], Any]] = None,
+                 modules_state_provider: Optional[Callable[[], Any]] = None,
                  **kwargs: Any) -> None:
         super().__init__(env, **kwargs)
         self.base_dir: Path = Path(base_dir) if base_dir is not None else Path.cwd()
@@ -1296,9 +1834,14 @@ class StatusMetricsModule(BaseModule):
         self._rss_fn = rss_fn
         self._disk_usage_fn = disk_usage_fn
         self._state_provider = state_provider
+        self._modules_state_provider = modules_state_provider
         self._last_result_state: Dict[str, Any] = {}
         self._news_cache_text: Optional[str] = None
         self._news_cache_at: Optional[float] = None
+        self._news_status_cache: Optional[Dict[str, Any]] = None
+        self._news_status_cache_at: Optional[float] = None
+        self._gh_status_cache: Optional[Dict[str, Any]] = None
+        self._gh_status_cache_at: Optional[float] = None
         # 저녁식사 페이지 캐시는 "파싱한 날짜별 map" 을 둔다 — 자정이 지나도 오늘/내일 선택은 매번 새 KST 날짜로 한다.
         self._dinner_cache_map: Optional[Dict[str, Any]] = None
         self._dinner_cache_at: Optional[float] = None
@@ -1374,8 +1917,113 @@ class StatusMetricsModule(BaseModule):
         flags.update(normalize_flags(cfg.get("flags")))
         return normalize_flags(flags)
 
+    def _worker_modules_config(self) -> Dict[str, Any]:
+        """worker 전체 settings.modules (config_provider 가 있으면) — junior_news 설정·저장소 목록 폴백용."""
+        if callable(self._config_provider):
+            try:
+                worker_config = self._config_provider()
+            except Exception:
+                worker_config = None
+            if isinstance(worker_config, dict):
+                modules = worker_config.get("modules")
+                if isinstance(modules, dict):
+                    return modules
+        return {}
+
+    def _junior_news_state(self) -> Optional[Dict[str, Any]]:
+        """worker.state.modules.junior_news (modules_state_provider 주입 시) — 오늘 발행 기록 확인용."""
+        if not callable(self._modules_state_provider):
+            return None
+        try:
+            modules_state = self._modules_state_provider()
+        except Exception:
+            modules_state = None
+        if not isinstance(modules_state, dict):
+            return None
+        junior = modules_state.get("junior_news")
+        if isinstance(junior, dict) and junior:
+            return junior
+        return None
+
+    def _resolved_news_status_cfg(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        news_cfg = copy.deepcopy(cfg.get("news_status") or {})
+        modules = self._worker_modules_config()
+        junior_cfg = modules.get("junior_news") if isinstance(modules.get("junior_news"), dict) else {}
+        if not news_cfg.get("output_repo"):
+            repo = str(junior_cfg.get("output_repo") or "").strip()
+            news_cfg["output_repo"] = repo if REPO_PATTERN.match(repo) else DEFAULT_JUNIOR_NEWS_REPO
+        if not news_cfg.get("repo_dir"):
+            repo_dir = str(junior_cfg.get("html_repo_dir") or "").strip()
+            if repo_dir:
+                news_cfg["repo_dir"] = repo_dir
+        return news_cfg
+
+    def _collect_news_status(self, cfg: Dict[str, Any], now_ts: float) -> Optional[Dict[str, Any]]:
+        news_cfg = self._resolved_news_status_cfg(cfg)
+        if not news_cfg.get("enabled"):
+            return None
+        ttl = int(news_cfg.get("cache_ttl_seconds") or 0)
+        if (self._news_status_cache_at is not None and ttl > 0
+                and 0 <= now_ts - self._news_status_cache_at < ttl):
+            return copy.deepcopy(self._news_status_cache)
+        token = str(self.env.get("GITHUB_TOKEN") or "").strip()
+        getter = None
+        if token:
+            timeout = float(news_cfg.get("timeout_seconds") or DEFAULT_NEWS_STATUS_TIMEOUT_SECONDS)
+            max_bytes = int(news_cfg.get("max_bytes") or DEFAULT_NEWS_STATUS_MAX_BYTES)
+            def getter(path: str, _token: str = token, _timeout: float = timeout,
+                       _max_bytes: int = max_bytes) -> Tuple[int, Any]:
+                return _github_get_json(path, token=_token, transport=self.transport,
+                                        resolver=self.resolver, timeout=_timeout,
+                                        max_bytes=_max_bytes)
+        try:
+            result = collect_news_status(
+                now_ts=now_ts, news_cfg=news_cfg, junior_state=self._junior_news_state(),
+                base_dir=self.base_dir, github_get=getter, log=self.log,
+            )
+        except Exception as exc:
+            self.log(f"[WARN] status_metrics: news_status skipped ({type(exc).__name__})")
+            result = None
+        self._news_status_cache = copy.deepcopy(result)
+        self._news_status_cache_at = now_ts
+        return result
+
+    def _collect_gh_status(self, cfg: Dict[str, Any], now_ts: float) -> Optional[Dict[str, Any]]:
+        gh_cfg = cfg.get("gh_status") if isinstance(cfg.get("gh_status"), dict) else {}
+        if not gh_cfg.get("enabled"):
+            return None
+        token = str(self.env.get("GITHUB_TOKEN") or "").strip()
+        if not token:
+            return None
+        ttl = int(gh_cfg.get("cache_ttl_seconds") or 0)
+        if (self._gh_status_cache_at is not None and ttl > 0
+                and 0 <= now_ts - self._gh_status_cache_at < ttl):
+            return copy.deepcopy(self._gh_status_cache)
+        repos = resolve_gh_repos(gh_cfg, self._worker_modules_config())
+        if not repos:
+            return None
+        timeout = float(gh_cfg.get("timeout_seconds") or DEFAULT_GH_STATUS_TIMEOUT_SECONDS)
+        max_bytes = int(gh_cfg.get("max_bytes") or DEFAULT_GH_STATUS_MAX_BYTES)
+        def getter(path: str, _token: str = token, _timeout: float = timeout,
+                   _max_bytes: int = max_bytes) -> Tuple[int, Any]:
+            return _github_get_json(path, token=_token, transport=self.transport,
+                                    resolver=self.resolver, timeout=_timeout,
+                                    max_bytes=_max_bytes)
+        try:
+            result = collect_gh_status(gh_cfg=gh_cfg, repos=repos, github_get=getter, log=self.log)
+        except Exception as exc:
+            self.log(f"[WARN] status_metrics: gh_status skipped ({type(exc).__name__})")
+            result = None
+        self._gh_status_cache = copy.deepcopy(result)
+        self._gh_status_cache_at = now_ts
+        return result
+
     def build_payload_now(self, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """현재 시각·기기·워커 상태로 payload 1건을 만든다(네트워크 0회)."""
+        """현재 시각·기기·워커 상태로 payload 1건을 만든다.
+
+        기기·워커·큐·플래그는 로컬 읽기만 한다. 선택 모듈 2개(`news_status`·`gh_status`)만
+        설정과 토큰이 있을 때 제한된 GitHub read-only GET(기본 15분 TTL 캐시)을 보낸다.
+        """
         cfg = load_module_config(self.module_config(config))
         now = self.now()
         redactor = make_redactor(self.env)
@@ -1396,8 +2044,11 @@ class StatusMetricsModule(BaseModule):
             dinner_fetcher=self._cached_dinner_schedule, log=self.log,
         )
         ticker = build_ticker(ticker_source, redactor=redactor, max_chars=int(cfg["max_ticker_chars"]))
+        news_status = self._collect_news_status(cfg, now)
+        gh_status = self._collect_gh_status(cfg, now)
         payload = build_payload(
             now=now, device=device, worker=worker, queue=queue, flags=flags, ai=ai, ticker=ticker,
+            news_status=news_status, gh_status=gh_status,
         )
         return redact_payload(payload, redactor)
 
@@ -1463,6 +2114,26 @@ class StatusMetricsModule(BaseModule):
             allow_hosts=tuple(cfg["allow_hosts"]),
             redactor=make_redactor(self.env),
         )
+        # 옛 Worker 가 선택 필드(unknown top-level key)를 400 으로 거부하면 8필드 legacy 로 1회 재전송.
+        # Worker 배포가 S21 갱신보다 늦어도 위젯 지표가 끊기지 않는다.
+        if (not result["ok"] and result.get("status") == 400
+                and any(key in payload for key in ("news_status", "gh_status"))):
+            legacy_payload = {key: value for key, value in payload.items()
+                              if key not in ("news_status", "gh_status")}
+            retry = push_payload(
+                legacy_payload,
+                relay_url=self._relay_url(cfg),
+                token=self._relay_token(),
+                path=str(cfg["metrics_path"]),
+                timeout=float(cfg["request_timeout_seconds"]),
+                transport=self.transport,
+                log=self.log,
+                allow_hosts=tuple(cfg["allow_hosts"]),
+                redactor=make_redactor(self.env),
+            )
+            if retry["ok"]:
+                self.log("[WARN] status_metrics: optional fields rejected (HTTP 400) — pushed 8-field legacy payload")
+                result = retry
         state["last_slot"] = payload["slot"]
         state["last_updated_at"] = payload["updated_at"]
         state["last_push_ok"] = bool(result["ok"])

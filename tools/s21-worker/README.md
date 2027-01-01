@@ -568,6 +568,22 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
     "max_items": 5,
     "item_max_chars": 60
   },
+  "news_status": {
+    "enabled": true,
+    "output_repo": "",
+    "repo_dir": "",
+    "timeout_seconds": 5,
+    "cache_ttl_seconds": 900,
+    "max_bytes": 262144
+  },
+  "gh_status": {
+    "enabled": true,
+    "repos": [],
+    "max_repos": 5,
+    "timeout_seconds": 5,
+    "cache_ttl_seconds": 900,
+    "max_bytes": 262144
+  },
   "queue": {},
   "queue_file": "",
   "flags": {},
@@ -600,9 +616,22 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
   `security.follow_safe_request`(SSRF 가드)·타임아웃 5초·응답 256KB 상한으로 검증하고, `cache_ttl_seconds`(기본 21600초 = 6시간) TTL 캐시로
   묶으며(실패 결과도 캐시 · 자정이 지나면 캐시된 날짜 map 에서 오늘/내일을 다시 고름) 실패·날짜 미존재는 조용히 빈 값으로 둡니다.
   우선순위는 수동 `ticker_file`/`ticker` → `schedule_file` → `/dinner/` 자동입니다.
+- **선택 모듈 2개(`news_status`·`gh_status` · 기본 켜짐 · 실패 시 조용히 생략)**: payload에 작은 객체 2개를 덧붙입니다.
+  ⚠️ **Worker를 먼저 배포**한 뒤 S21을 갱신하세요(예전 Worker는 모르는 최상위 필드를 400으로 거부).
+  · `news_status {date, issue, state, pr}` — KST 오늘 주니어 신문 발행 상태.
+    우선순위: 로컬 공개 HTML(`repo_dir` 또는 `modules.junior_news.html_repo_dir`의 `issues/YYYY-MM-DD.html`) →
+    오늘자 `modules.junior_news` 상태(`last_issue.url`의 `/pull/N` → `pr_open`, `dry_run` → `draft`) →
+    `GITHUB_TOKEN`으로 `narcionv-dev/junior-news-web` read-only GET(발행 파일 → 오늘자 열린 PR) → `pending`.
+    `state` 는 `published`(공개됨) · `pr_open`(PR 머지 대기) · `draft`(dry-run 초안만) · `pending`(오늘 발행 전/미발행) · `unknown`.
+    토큰·근거가 없으면 필드를 생략합니다.
+  · `gh_status {open_prs, ci_ok, ci_fail, ci_pending}` — 저장소별 `GET /pulls?state=open`(열린 PR 수) +
+    `GET /actions/runs`(workflow 별 최신 run 성공/실패/대기 집계) 온리 read-only GET 2회/저장소.
+    저장소 목록은 `gh_status.repos` → `mini_coder.allowed_repos` → `github_watcher.repos` → 기본(`narcionv-dev/kkabi-remote-web`·`junior-news-web`·`kkabi-office`) 순으로 최대 `max_repos`(기본 5)곳.
+    `GITHUB_TOKEN`이 없거나 모든 조회가 실패하면 필드를 생략하고, 일부만 실패하면 성공한 쪽만 값으로 넣고 나머지는 `null` 입니다.
+  · 두 모듈 모두 `cache_ttl_seconds`(기본 900초) TTL 캐시이고 `Authorization` 헤더에만 토큰을 쓰며 토큰·오류 스택은 로그·payload에 남기지 않습니다.
 - `slot` 은 KST 기준 `morning` 06~11 · `day` 11~19 · `evening` 19~24 · `night` 00~06 자동 판정.
 - `queue` 카운트는 `queue_file`(JSON: `{"open":0,"running":0,"done":0,"failed":0}`) 또는 인라인 `queue` 에서 읽고,
   `flags` 는 워커 config 의 모듈 on/off·`issue_queue.enabled`·`mini_coder.max_tasks_per_day` 와 `flags_file`/`flags` 를 요약합니다(값 bool/int만).
 - `ai` 는 `LLM_PROVIDER`·`LLM_API_KEY`·`GROQ_API_KEY`·`OPENROUTER_API_KEY` 의 **존재 여부만** 요약하며 키 원문은 넣지 않습니다.
 - KWGT 위젯 수식·Flow 설정은 [`docs/kwgt-widget.md`](docs/kwgt-widget.md), Worker 계약은 `worker/README.md` 를 본다.
-- 테스트: `test_status_metrics.py` (시간대·배터리·sysfs 폴백·뉴스 RSS 파싱/TTL/실패 무시·휴무일정 파일·`/dinner/` 휴무 자동 파싱/6시간 TTL/실패 무시/Worker 400 교차 검증·크기/필드 검증·마스킹·push 실패 비전파·relay URL 폴백·`/digest` 진단·AST 무해성). `/flag` 의 `status_metrics.enabled` 1탭 토글(`flag:7:on|off`)로도 켜고 끌 수 있으며(기본 false · ON 직후 첫 push), 자세한 검증은 `test_flag_status_metrics.py`.
+- 테스트: `test_status_metrics.py` (시간대·배터리·sysfs 폴백·뉴스 RSS 파싱/TTL/실패 무시·휴무일정 파일·`/dinner/` 휴무 자동 파싱/6시간 TTL/실패 무시·Worker 400 교차 검증·선택 모듈 `news_status`/`gh_status`·크기/필드 검증·마스킹·push 실패 비전파·relay URL 폴백·`/digest` 진단·AST 무해성). `/flag` 의 `status_metrics.enabled` 1탭 토글(`flag:7:on|off`)로도 켜고 끌 수 있으며(기본 false · ON 직후 첫 push), 자세한 검증은 `test_flag_status_metrics.py`.

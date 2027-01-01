@@ -11,6 +11,8 @@
  *   둘 다 비어 있으면 어떤 요청도 통과하지 않는다(무인증 공개 금지).
  * - 검증: 본문 최대 16KB(UTF-8 바이트) · 허용 필드/타입 화이트리스트(모르는 필드·누락 필드 400) ·
  *   문자열 제어문자/길이 제한 · 비밀값 패턴(`ghp_`·`sk-`·`Bearer`·JWT 등) 포함 시 400.
+ * - 선택 모듈 2개(하위 호환): `news_status`(주니어 신문 발행 상태) · `gh_status`(열린 PR·CI 요약).
+ *   둘 다 생략 또는 `null` 허용 — 기존 8필드만 있는 payload 도 그대로 200 OK.
  *   저장 전에 알려진 필드만으로 새 객체를 다시 만들어 저장하므로 프로토타입 오염·임의 키가 남지 않는다.
  * - 기존 `/cmd` · `/next` · `/result` · `/status` · `/upload` · `/file/:id` 경로와 KV 큐 구조는 건드리지 않는다.
  */
@@ -28,6 +30,12 @@ export type MetricsSlot = (typeof METRICS_SLOTS)[number];
 
 export const TICKER_FIELDS = ["title", "news", "schedule", "note"] as const;
 export type TickerField = (typeof TICKER_FIELDS)[number];
+
+export const NEWS_STATUS_STATES = ["published", "pr_open", "draft", "pending", "unknown"] as const;
+export type NewsStatusState = (typeof NEWS_STATUS_STATES)[number];
+export const MAX_NEWS_STATUS_ISSUE = 99_999;
+export const MAX_NEWS_STATUS_PR = 999_999;
+export const MAX_GH_STATUS_COUNT = 1_000;
 
 export interface MetricsDevice {
   battery_pct: number | null;
@@ -59,6 +67,22 @@ export interface MetricsAi {
 export type MetricsTickerSlot = Record<TickerField, string>;
 export type MetricsTicker = Record<MetricsSlot, MetricsTickerSlot>;
 
+/** 오늘 주니어 신문 발행 상태(선택 모듈) — 작은 요약 객체 1개. */
+export interface MetricsNewsStatus {
+  date: string | null;
+  issue: number | null;
+  state: NewsStatusState;
+  pr: number | null;
+}
+
+/** 열린 PR · CI 상태 요약(선택 모듈) — 작은 요약 객체 1개. */
+export interface MetricsGhStatus {
+  open_prs: number | null;
+  ci_ok: number | null;
+  ci_fail: number | null;
+  ci_pending: number | null;
+}
+
 export interface MetricsPayload {
   updated_at: string;
   slot: MetricsSlot;
@@ -68,9 +92,11 @@ export interface MetricsPayload {
   flags: Record<string, boolean | number>;
   ai: MetricsAi;
   ticker: MetricsTicker;
+  news_status?: MetricsNewsStatus | null;
+  gh_status?: MetricsGhStatus | null;
 }
 
-const TOP_LEVEL_KEYS = [
+const REQUIRED_TOP_LEVEL_KEYS = [
   "updated_at",
   "slot",
   "device",
@@ -80,6 +106,10 @@ const TOP_LEVEL_KEYS = [
   "ai",
   "ticker",
 ] as const;
+const OPTIONAL_TOP_LEVEL_KEYS = ["news_status", "gh_status"] as const;
+const NEWS_STATUS_KEYS = ["date", "issue", "state", "pr"] as const;
+const GH_STATUS_KEYS = ["open_prs", "ci_ok", "ci_fail", "ci_pending"] as const;
+const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const DEVICE_KEYS = ["battery_pct", "charging", "temp_c"] as const;
 const WORKER_KEYS = ["rss_mb", "disk_free_mb", "log_bytes", "interval_seconds"] as const;
 const QUEUE_KEYS = ["open", "running", "done", "failed"] as const;
@@ -146,6 +176,21 @@ function isNullableBoolean(value: unknown): value is boolean | null {
   return value === null || typeof value === "boolean";
 }
 
+/** `YYYY-MM-DD` 형식이면서 실제 달력에 있는 날짜인지 확인한다. */
+function isValidDateKey(value: unknown): value is string {
+  if (typeof value !== "string" || !DATE_KEY_PATTERN.test(value)) return false;
+  const year = Number.parseInt(value.slice(0, 4), 10);
+  const month = Number.parseInt(value.slice(5, 7), 10);
+  const day = Number.parseInt(value.slice(8, 10), 10);
+  if (year < 1970 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
 /** 문자열 길이(UTF-16 단위) · 제어문자 · 고아 서로게이트 검사. 통과하면 원문 그대로 돌려준다. */
 function validText(value: unknown, maxChars: number): string | null {
   if (typeof value !== "string") return null;
@@ -176,15 +221,70 @@ export type MetricsValidationResult =
   | { ok: true; value: MetricsPayload }
   | { ok: false; error: string };
 
+type FieldValidation<T> = { ok: true; value: T } | { ok: false; error: string };
+
+/** 선택 모듈 `news_status` — 없으면 undefined, 있으면 null 또는 엄격 검증한 객체. */
+function validateNewsStatus(value: unknown): FieldValidation<MetricsNewsStatus | null> {
+  if (value === null) return { ok: true, value: null };
+  if (!isPlainObject(value) || !hasExactKeys(value, NEWS_STATUS_KEYS)) {
+    return { ok: false, error: "news_status는 date·issue·state·pr 만 허용합니다" };
+  }
+  const date = value.date;
+  if (date !== null && !isValidDateKey(date)) {
+    return { ok: false, error: "news_status.date는 null 또는 YYYY-MM-DD 날짜여야 합니다" };
+  }
+  const issue = value.issue;
+  if (!isNullableIntegerInRange(issue, 0, MAX_NEWS_STATUS_ISSUE)) {
+    return { ok: false, error: `news_status.issue는 null 또는 0~${MAX_NEWS_STATUS_ISSUE} 정수여야 합니다` };
+  }
+  const state = value.state;
+  if (typeof state !== "string" || !(NEWS_STATUS_STATES as readonly string[]).includes(state)) {
+    return { ok: false, error: "news_status.state는 published·pr_open·draft·pending·unknown 중 하나여야 합니다" };
+  }
+  const pr = value.pr;
+  if (!isNullableIntegerInRange(pr, 1, MAX_NEWS_STATUS_PR)) {
+    return { ok: false, error: `news_status.pr은 null 또는 1~${MAX_NEWS_STATUS_PR} 정수여야 합니다` };
+  }
+  return { ok: true, value: { date, issue, state: state as NewsStatusState, pr } };
+}
+
+/** 선택 모듈 `gh_status` — 없으면 undefined, 있으면 null 또는 엄격 검증한 객체. */
+function validateGhStatus(value: unknown): FieldValidation<MetricsGhStatus | null> {
+  if (value === null) return { ok: true, value: null };
+  if (!isPlainObject(value) || !hasExactKeys(value, GH_STATUS_KEYS)) {
+    return { ok: false, error: "gh_status는 open_prs·ci_ok·ci_fail·ci_pending 만 허용합니다" };
+  }
+  const out = {} as MetricsGhStatus;
+  for (const key of GH_STATUS_KEYS) {
+    const raw = value[key];
+    if (!isNullableIntegerInRange(raw, 0, MAX_GH_STATUS_COUNT)) {
+      return { ok: false, error: `gh_status.${key}는 null 또는 0~${MAX_GH_STATUS_COUNT} 정수여야 합니다` };
+    }
+    out[key] = raw;
+  }
+  return { ok: true, value: out };
+}
+
 /**
  * `/metrics` 본문을 엄격 검증한다. 허용 필드·타입만 통과하고, 알려진 필드만으로 새 객체를 만든다.
  * - 필수 8필드: updated_at · slot · device · worker · queue · flags · ai · ticker
+ * - 선택 2필드: news_status · gh_status (생략 또는 null 허용 — 기존 8필드 payload 하위 호환)
  * - 모르는 필드·누락 필드·범위 밖 숫자·제어문자·비밀값 패턴은 거부한다.
  */
 export function validateMetricsPayload(input: unknown): MetricsValidationResult {
   if (!isPlainObject(input)) return { ok: false, error: "본문은 JSON 객체여야 합니다" };
-  if (!hasExactKeys(input, TOP_LEVEL_KEYS)) {
-    return { ok: false, error: "허용되지 않은 필드이거나 빠진 필드가 있습니다(updated_at·slot·device·worker·queue·flags·ai·ticker)" };
+  for (const key of Object.keys(input)) {
+    if (
+      !(REQUIRED_TOP_LEVEL_KEYS as readonly string[]).includes(key) &&
+      !(OPTIONAL_TOP_LEVEL_KEYS as readonly string[]).includes(key)
+    ) {
+      return { ok: false, error: "허용되지 않은 필드가 있습니다(updated_at·slot·device·worker·queue·flags·ai·ticker·선택 news_status·gh_status)" };
+    }
+  }
+  for (const key of REQUIRED_TOP_LEVEL_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(input, key)) {
+      return { ok: false, error: "빠진 필드가 있습니다(updated_at·slot·device·worker·queue·flags·ai·ticker)" };
+    }
   }
   if (containsSecretLikeText(input)) {
     return { ok: false, error: "비밀값으로 보이는 문자열이 포함되어 있습니다" };
@@ -334,38 +434,52 @@ export function validateMetricsPayload(input: unknown): MetricsValidationResult 
     ticker[slotKey] = entry;
   }
 
-  return {
-    ok: true,
-    value: {
-      updated_at: updatedAt,
-      slot: slotValue,
-      device: {
-        battery_pct: batteryPct,
-        charging,
-        temp_c: tempC,
-      },
-      worker: {
-        rss_mb: rssMb,
-        disk_free_mb: diskFreeMb,
-        log_bytes: logBytes,
-        interval_seconds: intervalSeconds,
-      },
-      queue: {
-        open: openCount,
-        running: runningCount,
-        done: doneCount,
-        failed: failedCount,
-      },
-      flags,
-      ai: {
-        provider,
-        configured,
-        groq,
-        openrouter,
-      },
-      ticker,
+  // 선택 2필드 — 없으면 결과에서도 생략해 기존 8필드 payload 와 똑같이 저장한다.
+  let newsStatus: MetricsNewsStatus | null | undefined;
+  if (Object.prototype.hasOwnProperty.call(input, "news_status")) {
+    const parsed = validateNewsStatus(input.news_status);
+    if (!parsed.ok) return { ok: false, error: parsed.error };
+    newsStatus = parsed.value;
+  }
+  let ghStatus: MetricsGhStatus | null | undefined;
+  if (Object.prototype.hasOwnProperty.call(input, "gh_status")) {
+    const parsed = validateGhStatus(input.gh_status);
+    if (!parsed.ok) return { ok: false, error: parsed.error };
+    ghStatus = parsed.value;
+  }
+
+  const value: MetricsPayload = {
+    updated_at: updatedAt,
+    slot: slotValue,
+    device: {
+      battery_pct: batteryPct,
+      charging,
+      temp_c: tempC,
     },
+    worker: {
+      rss_mb: rssMb,
+      disk_free_mb: diskFreeMb,
+      log_bytes: logBytes,
+      interval_seconds: intervalSeconds,
+    },
+    queue: {
+      open: openCount,
+      running: runningCount,
+      done: doneCount,
+      failed: failedCount,
+    },
+    flags,
+    ai: {
+      provider,
+      configured,
+      groq,
+      openrouter,
+    },
+    ticker,
   };
+  if (newsStatus !== undefined) value.news_status = newsStatus;
+  if (ghStatus !== undefined) value.gh_status = ghStatus;
+  return { ok: true, value };
 }
 
 export type MetricsBodyResult =
