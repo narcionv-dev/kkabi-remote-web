@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import json
 import os
 import subprocess
@@ -1758,8 +1759,11 @@ class RelayUrlFallbackTests(unittest.TestCase):
                     "WORKER_TRIGGER_SECRET", "OPENROUTER_API_KEY"):
             transport3 = RecordingTransport()
             module3 = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev", key: TOKEN}, transport3)
+            # 선택 GitHub 모듈(news_status·gh_status)은 끔 — 이 테스트는 relay 토큰 선택만 본다.
             _, state3 = module3.check({"enabled": True, "news": {"enabled": False},
-                                       "dinner_schedule": {"enabled": False}}, {})
+                                       "dinner_schedule": {"enabled": False},
+                                       "news_status": {"enabled": False},
+                                       "gh_status": {"enabled": False}}, {})
             self.assertEqual(transport3.requests, [], key)
             self.assertEqual(state3["last_error"], "missing_token", key)
             self.assertIn("token 미설정", module3.digest({"enabled": True})[0])
@@ -2000,6 +2004,510 @@ class SafetyAstTests(unittest.TestCase):
         self.assertEqual(set(sample_payload()["ticker"]), set(sm.SLOTS))
         for slot in sm.SLOTS:
             self.assertEqual(set(sample_payload()["ticker"][slot]), set(sm.TICKER_FIELDS))
+
+
+# --------------------------------------------------------------------------- 선택 모듈: news_status · gh_status
+
+
+TODAY = "2027-01-15"  # NOW(KST) = 2027-01-15T17:00:00+09:00
+GH_TOKEN = "gh-token-for-test-0123456789"
+
+
+def contents_json(html_text: str) -> dict:
+    return {
+        "type": "file",
+        "encoding": "base64",
+        "content": base64.b64encode(html_text.encode("utf-8")).decode("ascii"),
+    }
+
+
+def published_html(issue_no: int) -> str:
+    return (f'<!DOCTYPE html><html><head><meta name="issue-number" content="{issue_no}">'
+            f'</head><body><h1>주니어 오늘 신문 제{issue_no}호</h1></body></html>')
+
+
+class OptionalConfigTests(unittest.TestCase):
+    def test_defaults_for_optional_modules(self):
+        cfg = sm.load_module_config({})
+        self.assertEqual(cfg["news_status"], {
+            "enabled": True, "output_repo": "", "repo_dir": "",
+            "timeout_seconds": 5, "cache_ttl_seconds": 900, "max_bytes": 262144,
+        })
+        self.assertEqual(cfg["gh_status"], {
+            "enabled": True, "repos": [], "max_repos": 5,
+            "timeout_seconds": 5, "cache_ttl_seconds": 900, "max_bytes": 262144,
+        })
+
+    def test_invalid_optional_config_rejected(self):
+        bad_cases = [
+            {"news_status": []},
+            {"news_status": {"enabled": "yes"}},
+            {"news_status": {"output_repo": "not-a-repo"}},
+            {"news_status": {"output_repo": 123}},
+            {"news_status": {"repo_dir": 123}},
+            {"news_status": {"repo_dir": "bad\npath"}},
+            {"news_status": {"timeout_seconds": 0}},
+            {"news_status": {"timeout_seconds": 31}},
+            {"news_status": {"cache_ttl_seconds": -1}},
+            {"news_status": {"max_bytes": 100}},
+            {"gh_status": []},
+            {"gh_status": {"enabled": 1}},
+            {"gh_status": {"repos": "a/b"}},
+            {"gh_status": {"repos": ["not-a-repo"]}},
+            {"gh_status": {"repos": ["a/b"] * 21}},
+            {"gh_status": {"max_repos": 0}},
+            {"gh_status": {"max_repos": 21}},
+            {"gh_status": {"timeout_seconds": 0}},
+            {"gh_status": {"max_bytes": 100}},
+        ]
+        for bad in bad_cases:
+            with self.assertRaises(sm.ModuleConfigError, msg=str(bad)):
+                sm.load_module_config(bad)
+
+    def test_optional_config_merges_partial_and_drops_unknown_keys(self):
+        cfg = sm.load_module_config({
+            "news_status": {"enabled": False, "unknown": 1},
+            "gh_status": {"repos": ["a/b", "a/b", "c/d"], "max_repos": 1},
+        })
+        self.assertIs(cfg["news_status"]["enabled"], False)
+        self.assertNotIn("unknown", cfg["news_status"])
+        self.assertEqual(cfg["news_status"]["timeout_seconds"], 5)
+        self.assertEqual(cfg["gh_status"]["repos"], ["a/b", "c/d"])
+        self.assertEqual(cfg["gh_status"]["max_repos"], 1)
+
+
+class NewsStatusUnitTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.logs = []
+        self.cfg = sm.load_module_config({})["news_status"]
+        self.cfg["output_repo"] = "narcionv-dev/junior-news-web"
+
+    def collect(self, **kwargs):
+        params = dict(now_ts=NOW, news_cfg=self.cfg, base_dir=self.base, log=self.logs.append)
+        params.update(kwargs)
+        return sm.collect_news_status(**params)
+
+    def test_helper_validation_and_clamping(self):
+        self.assertEqual(sm.build_news_status(TODAY, 366, "published", None),
+                         {"date": TODAY, "issue": 366, "state": "published", "pr": None})
+        self.assertEqual(sm.build_news_status("2027-02-30", -1, "weird", 0),
+                         {"date": None, "issue": None, "state": "unknown", "pr": None})
+        self.assertEqual(sm.build_news_status(TODAY, 100000, "pr_open", 1000000)["issue"], None)
+        self.assertEqual(sm.build_news_status(TODAY, True, "pr_open", True)["pr"], None)
+        self.assertTrue(sm.is_valid_date_key("2027-01-15"))
+        self.assertFalse(sm.is_valid_date_key("2027-02-30"))
+        self.assertFalse(sm.is_valid_date_key("2027-1-5"))
+        self.assertEqual(sm.parse_pr_number_from_url("https://github.com/o/r/pull/104"), 104)
+        self.assertEqual(sm.parse_pr_number_from_url("https://github.com/o/r/issues/1"), None)
+        self.assertEqual(sm.parse_pr_number_from_url(None), None)
+        self.assertEqual(sm._issue_number_from_html(published_html(366)), 366)
+        self.assertIsNone(sm._issue_number_from_html("<html></html>"))
+        self.assertEqual(sm.build_gh_status(-1, 5, 1001, True),
+                         {"open_prs": None, "ci_ok": 5, "ci_fail": None, "ci_pending": None})
+
+    def test_local_published_html_is_highest_priority(self):
+        issues = self.base / "site" / "issues"
+        issues.mkdir(parents=True)
+        (issues / f"{TODAY}.html").write_text(published_html(366), encoding="utf-8")
+        self.cfg["repo_dir"] = "site"
+        calls = []
+        def getter(path):
+            calls.append(path)
+            return 404, {}
+        result = self.collect(github_get=getter)
+        self.assertEqual(result, {"date": TODAY, "issue": 366, "state": "published", "pr": None})
+        self.assertEqual(calls, [])
+
+    def test_local_issue_file_missing_or_empty_or_big(self):
+        found, issue = sm.read_local_published_issue("site", TODAY, base_dir=self.base)
+        self.assertEqual((found, issue), (False, None))
+        issues = self.base / "site" / "issues"
+        issues.mkdir(parents=True)
+        (issues / f"{TODAY}.html").write_text("", encoding="utf-8")
+        self.assertEqual(sm.read_local_published_issue("site", TODAY, base_dir=self.base), (False, None))
+        (issues / f"{TODAY}.html").write_text(published_html(12), encoding="utf-8")
+        self.assertEqual(sm.read_local_published_issue("site", TODAY, base_dir=self.base, max_bytes=1),
+                         (True, None))
+        self.assertEqual(sm.read_local_published_issue("site", "2027-02-30", base_dir=self.base),
+                         (False, None))
+        self.assertEqual(sm.read_local_published_issue("", TODAY, base_dir=self.base), (False, None))
+
+    def test_local_state_today_pr_url_gives_pr_open(self):
+        junior_state = {"last_issue": {"date": TODAY, "issue_no": 366, "dry_run": False,
+                                      "url": "https://github.com/narcionv-dev/junior-news-web/pull/104"}}
+        self.assertEqual(self.collect(junior_state=junior_state),
+                         {"date": TODAY, "issue": 366, "state": "pr_open", "pr": 104})
+
+    def test_local_state_pr_with_remote_published_html_is_published(self):
+        junior_state = {"last_issue": {"date": TODAY, "issue_no": 366, "dry_run": False,
+                                      "url": "https://github.com/narcionv-dev/junior-news-web/pull/104"}}
+        def getter(path):
+            self.assertTrue(path.endswith(f"/contents/issues/{TODAY}.html"))
+            return 200, contents_json(published_html(366))
+        self.assertEqual(self.collect(junior_state=junior_state, github_get=getter),
+                         {"date": TODAY, "issue": 366, "state": "published", "pr": 104})
+
+    def test_local_state_dry_run_is_draft(self):
+        junior_state = {"last_issue": {"date": TODAY, "issue_no": 366, "dry_run": True, "url": None}}
+        self.assertEqual(self.collect(junior_state=junior_state),
+                         {"date": TODAY, "issue": 366, "state": "draft", "pr": None})
+
+    def test_old_state_without_token_is_pending(self):
+        junior_state = {"last_issue": {"date": "2027-01-14", "issue_no": 365, "dry_run": False, "url": None}}
+        self.assertEqual(self.collect(junior_state=junior_state),
+                         {"date": TODAY, "issue": None, "state": "pending", "pr": None})
+
+    def test_old_state_remote_open_pr_for_today(self):
+        junior_state = {"last_issue": {"date": "2027-01-14", "issue_no": 365}}
+        def getter(path):
+            if "/contents/issues/" in path:
+                return 404, {"message": "Not Found"}
+            return 200, [{"number": 105, "title": f"feat: 주니어 오늘 신문 {TODAY} 제367호 발행",
+                          "head": {"ref": f"bot/junior-news-{TODAY}"}}]
+        self.assertEqual(self.collect(junior_state=junior_state, github_get=getter),
+                         {"date": TODAY, "issue": 367, "state": "pr_open", "pr": 105})
+
+    def test_old_state_remote_nothing_today_is_pending(self):
+        junior_state = {"last_issue": {"date": "2027-01-14"}}
+        def getter(path):
+            if "/contents/issues/" in path:
+                return 404, {}
+            return 200, [{"number": 9, "title": "feat: 내일 신문 2027-01-14 제365호", "head": {"ref": "x"}}]
+        self.assertEqual(self.collect(junior_state=junior_state, github_get=getter),
+                         {"date": TODAY, "issue": None, "state": "pending", "pr": None})
+
+    def test_no_state_remote_published_from_base64(self):
+        def getter(path):
+            return 200, contents_json(published_html(366))
+        self.assertEqual(self.collect(github_get=getter),
+                         {"date": TODAY, "issue": 366, "state": "published", "pr": None})
+
+    def test_no_state_and_no_sources_returns_none(self):
+        self.assertIsNone(self.collect())
+
+    def test_fetch_failures_are_swallowed(self):
+        def boom(path):
+            raise TimeoutError("slow")
+        self.assertIsNone(self.collect(github_get=boom))
+        self.assertIsNone(self.collect(github_get=lambda path: (500, {"message": "err"})))
+        junior_state = {"last_issue": {"date": "2027-01-14"}}
+        self.assertEqual(self.collect(junior_state=junior_state, github_get=boom),
+                         {"date": TODAY, "issue": None, "state": "pending", "pr": None})
+        self.assertTrue(any("news_status" in line for line in self.logs))
+
+    def test_disabled_returns_none_without_requests(self):
+        self.cfg["enabled"] = False
+        calls = []
+        self.assertIsNone(self.collect(github_get=lambda path: calls.append(path) or (200, {})))
+        self.assertEqual(calls, [])
+
+    def test_non_pr_url_in_state_is_unknown(self):
+        junior_state = {"last_issue": {"date": TODAY, "issue_no": 366,
+                                      "dry_run": False, "url": "https://example.test/page"}}
+        self.assertEqual(self.collect(junior_state=junior_state),
+                         {"date": TODAY, "issue": 366, "state": "unknown", "pr": None})
+
+
+class GhStatusUnitTests(unittest.TestCase):
+    def test_resolve_gh_repos_priority_dedupe_and_cap(self):
+        self.assertEqual(sm.resolve_gh_repos({"repos": ["a/b", "c/d"], "max_repos": 5}), ["a/b", "c/d"])
+        self.assertEqual(sm.resolve_gh_repos({"repos": "x"}, {"mini_coder": {"allowed_repos": {"r": "z/z"}}}),
+                         ["z/z"])
+        modules = {"mini_coder": {"allowed_repos": {
+            "a": "o/a", "b": {"repo": "o/b"}, "c": {"owner": "o", "name": "c"}}}}
+        self.assertEqual(sm.resolve_gh_repos({"max_repos": 2}, modules), ["o/a", "o/b"])
+        watcher = {"github_watcher": {"repos": ["o/w1", {"owner": "o", "name": "w2"}, "bad repo"]}}
+        self.assertEqual(sm.resolve_gh_repos({}, watcher), ["o/w1", "o/w2"])
+        self.assertEqual(sm.resolve_gh_repos({}, {}), list(sm.DEFAULT_GH_REPOS))
+        self.assertEqual(sm.resolve_gh_repos({"max_repos": 1, "repos": ["a/b", "c/d"]}), ["a/b"])
+
+    def test_count_latest_workflow_runs_uses_latest_per_workflow(self):
+        runs = [
+            {"workflow_id": 1, "status": "completed", "conclusion": "success"},
+            {"workflow_id": 1, "status": "completed", "conclusion": "failure"},  # 오래된 run — 무시
+            {"workflow_id": 2, "status": "completed", "conclusion": "timed_out"},
+            {"workflow_id": 3, "status": "in_progress", "conclusion": None},
+            {"workflow_id": 4, "status": "completed", "conclusion": "cancelled"},
+            {"workflow_id": 5, "status": "completed", "conclusion": "startup_failure"},
+            "garbage",
+        ]
+        self.assertEqual(sm.count_latest_workflow_runs(runs),
+                         {"ci_ok": 1, "ci_fail": 2, "ci_pending": 2})
+        self.assertEqual(sm.count_latest_workflow_runs(None),
+                         {"ci_ok": 0, "ci_fail": 0, "ci_pending": 0})
+
+    def real_getter(self, responses):
+        calls = []
+        def getter(path):
+            calls.append(path)
+            for suffix, value in responses.items():
+                if path.endswith(suffix):
+                    if isinstance(value, Exception):
+                        raise value
+                    return value
+            raise AssertionError(f"unexpected path: {path}")
+        return getter, calls
+
+    def test_collect_gh_status_sums_repos_and_ci(self):
+        responses = {
+            "o/a/pulls?state=open&per_page=50": (200, [{"number": 1}, {"number": 2}]),
+            "o/a/actions/runs?per_page=20": (200, {"workflow_runs": [
+                {"workflow_id": 1, "status": "completed", "conclusion": "success"},
+                {"workflow_id": 2, "status": "completed", "conclusion": "failure"}]}),
+            "o/b/pulls?state=open&per_page=50": (200, []),
+            "o/b/actions/runs?per_page=20": (200, {"workflow_runs": [
+                {"workflow_id": 1, "status": "completed", "conclusion": "success"},
+                {"workflow_id": 3, "status": "in_progress", "conclusion": None}]}),
+        }
+        getter, calls = self.real_getter(responses)
+        result = sm.collect_gh_status(gh_cfg={"max_repos": 5}, repos=["o/a", "o/b"], github_get=getter)
+        self.assertEqual(result, {"open_prs": 2, "ci_ok": 2, "ci_fail": 1, "ci_pending": 1})
+        self.assertEqual(len(calls), 4)
+
+    def test_collect_gh_status_skips_failed_repo_and_returns_none_if_all_fail(self):
+        responses = {
+            "o/a/pulls?state=open&per_page=50": TimeoutError("slow"),
+            "o/a/actions/runs?per_page=20": (500, {"message": "err"}),
+            "o/b/pulls?state=open&per_page=50": (200, [{"number": 1}]),
+            "o/b/actions/runs?per_page=20": (200, {"workflow_runs": [
+                {"workflow_id": 1, "status": "completed", "conclusion": "success"}]}),
+        }
+        getter, _ = self.real_getter(responses)
+        logs = []
+        result = sm.collect_gh_status(gh_cfg={}, repos=["o/a", "o/b"], github_get=getter, log=logs.append)
+        self.assertEqual(result, {"open_prs": 1, "ci_ok": 1, "ci_fail": 0, "ci_pending": 0})
+        self.assertTrue(any("gh_status" in line for line in logs))
+
+        all_bad = {
+            "o/a/pulls?state=open&per_page=50": (500, None),
+            "o/a/actions/runs?per_page=20": (500, None),
+        }
+        getter2, _ = self.real_getter(all_bad)
+        self.assertIsNone(sm.collect_gh_status(gh_cfg={}, repos=["o/a"], github_get=getter2))
+        self.assertIsNone(sm.collect_gh_status(gh_cfg={}, repos=[], github_get=getter2))
+        self.assertIsNone(sm.collect_gh_status(gh_cfg={}, repos=["o/a"], github_get=None))
+
+    def test_collect_gh_status_pulls_failed_but_runs_ok_sets_open_prs_null(self):
+        responses = {
+            "o/a/pulls?state=open&per_page=50": (500, None),
+            "o/a/actions/runs?per_page=20": (200, {"workflow_runs": [
+                {"workflow_id": 1, "status": "completed", "conclusion": "success"}]}),
+        }
+        getter, _ = self.real_getter(responses)
+        result = sm.collect_gh_status(gh_cfg={}, repos=["o/a"], github_get=getter)
+        self.assertEqual(result, {"open_prs": None, "ci_ok": 1, "ci_fail": 0, "ci_pending": 0})
+
+
+class OptionalModulesIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.logs = []
+        self.clock = {"t": kst_timestamp(2027, 1, 15, 10)}  # 2027-01-15 10:00 KST
+        self.env = {"RELAY_TOKEN": TOKEN, "GITHUB_TOKEN": GH_TOKEN}
+        self.worker_config = {"modules": {
+            "github_watcher": {"repos": ["narcionv-dev/kkabi-remote-web", "narcionv-dev/junior-news-web"]},
+            "junior_news": {"output_repo": "narcionv-dev/junior-news-web", "html_repo_dir": ""},
+        }}
+        self.junior_state = {"last_issue": {
+            "date": TODAY, "issue_no": 366, "dry_run": False,
+            "url": "https://github.com/narcionv-dev/junior-news-web/pull/104"}}
+
+    def resolver(self, host, port):
+        return ["140.82.112.6"]
+
+    def gh_handler(self, fail_github=False):
+        def handler(method, url, headers, body, timeout):
+            if url == RELAY_URL + "/metrics":
+                return HttpResponse(200, None, {"ok": True})
+            if not url.startswith("https://api.github.com/"):
+                raise AssertionError(f"unexpected url: {url}")
+            if fail_github:
+                raise TimeoutError("slow github")
+            if "/junior-news-web/contents/issues/" in url:
+                return HttpResponse(404, None, {"message": "Not Found"})
+            if "/junior-news-web/pulls" in url:
+                return HttpResponse(200, None, [{"number": 104, "title": f"feat: 주니어 오늘 신문 {TODAY} 제366호 발행",
+                                                 "head": {"ref": f"bot/junior-news-{TODAY}"}}])
+            if "/kkabi-remote-web/pulls" in url:
+                return HttpResponse(200, None, [{"number": 102}])
+            if "/kkabi-remote-web/actions/runs" in url:
+                return HttpResponse(200, None, {"workflow_runs": [
+                    {"workflow_id": 1, "status": "completed", "conclusion": "success"},
+                    {"workflow_id": 2, "status": "completed", "conclusion": "failure"},
+                    {"workflow_id": 3, "status": "queued", "conclusion": None}]})
+            if "/junior-news-web/actions/runs" in url:
+                return HttpResponse(200, None, {"workflow_runs": [
+                    {"workflow_id": 1, "status": "completed", "conclusion": "success"}]})
+            raise AssertionError(f"unexpected url: {url}")
+        return handler
+
+    def make_module(self, transport, env=None, worker_config=None):
+        return sm.StatusMetricsModule(
+            env if env is not None else self.env, base_dir=self.base,
+            config_provider=lambda: (worker_config if worker_config is not None else self.worker_config),
+            modules_state_provider=lambda: {"junior_news": self.junior_state},
+            battery_reader=lambda: {"percent": 80, "status": "CHARGING", "temperature": 30},
+            rss_fn=lambda: 40.0, disk_usage_fn=lambda _p: DiskUsage(2048 * 1024 * 1024),
+            now_fn=lambda: self.clock["t"], log=self.logs.append,
+            transport=transport, resolver=self.resolver,
+        )
+
+    def module_config(self, **overrides):
+        cfg = {"enabled": True, "relay_url": RELAY_URL, "news": {"enabled": False},
+               "dinner_schedule": {"enabled": False}}
+        cfg.update(overrides)
+        return cfg
+
+    def test_check_pushes_both_optional_modules_with_separate_tokens(self):
+        transport = RecordingTransport(self.gh_handler())
+        module = self.make_module(transport)
+        alerts, state = module.check(self.module_config(), {})
+        self.assertEqual(alerts, [])
+        self.assertIs(state["last_push_ok"], True)
+        gadgets = [r for r in transport.requests if r["url"].startswith("https://api.github.com/")]
+        relay = [r for r in transport.requests if r["url"] == RELAY_URL + "/metrics"]
+        self.assertEqual(len(relay), 1)
+        self.assertEqual(relay[0]["method"], "POST")
+        self.assertEqual(relay[0]["headers"]["Authorization"], f"Bearer {TOKEN}")
+        # 저장소 2곳 × (pulls + runs) = 4회 + news contents 1회 = 5회
+        self.assertEqual(len(gadgets), 5)
+        for req in gadgets:
+            self.assertEqual(req["method"], "GET")
+            self.assertEqual(req["headers"]["Authorization"], f"Bearer {GH_TOKEN}")
+            self.assertNotEqual(req["url"], RELAY_URL + "/metrics")
+        # open_prs = kkabi-remote-web 열린 PR 1 + junior-news-web 오늘자 PR 1 = 2
+        # ci_ok 2 · ci_fail 1 · ci_pending 1
+        body = json.loads(relay[0]["body"].decode("utf-8"))
+        self.assertEqual(body["news_status"],
+                         {"date": TODAY, "issue": 366, "state": "pr_open", "pr": 104})
+        self.assertEqual(body["gh_status"],
+                         {"open_prs": 2, "ci_ok": 2, "ci_fail": 1, "ci_pending": 1})
+        # 비밀값·토큰은 payload·로그·상태 어디에도 남지 않는다.
+        self.assertNotIn(GH_TOKEN, relay[0]["body"].decode("utf-8"))
+        self.assertNotIn(GH_TOKEN, json.dumps(state, ensure_ascii=False))
+        self.assertFalse(any(GH_TOKEN in line for line in self.logs))
+        self.assertLessEqual(len(relay[0]["body"]), sm.MAX_PAYLOAD_BYTES)
+
+    def test_ttl_cache_avoids_repeated_github_calls(self):
+        transport = RecordingTransport(self.gh_handler())
+        module = self.make_module(transport)
+        cfg = self.module_config()
+        module.build_payload_now(cfg)
+        first = len(transport.requests)
+        self.assertEqual(first, 5)
+        self.clock["t"] += 60
+        payload2 = module.build_payload_now(cfg)
+        self.assertEqual(len(transport.requests), first)  # 캐시 적중 — 추가 호출 0
+        self.assertIn("gh_status", payload2)
+        self.clock["t"] += 900
+        module.build_payload_now(cfg)
+        self.assertEqual(len(transport.requests), first * 2)
+
+    def test_no_github_token_skips_optional_modules_without_requests(self):
+        self.junior_state = {}
+        transport = RecordingTransport(lambda *a: HttpResponse(200, None, {"ok": True}))
+        module = self.make_module(transport, env={"RELAY_TOKEN": TOKEN})
+        payload = module.build_payload_now(self.module_config())
+        self.assertNotIn("news_status", payload)
+        self.assertNotIn("gh_status", payload)
+        self.assertEqual(list(payload), ["updated_at", "slot", "device", "worker", "queue", "flags", "ai", "ticker"])
+        self.assertEqual(transport.requests, [])
+
+    def test_offline_news_status_from_local_state_without_token(self):
+        transport = RecordingTransport(lambda *a: HttpResponse(200, None, {"ok": True}))
+        module = self.make_module(transport, env={"RELAY_TOKEN": TOKEN})
+        payload = module.build_payload_now(self.module_config())
+        self.assertEqual(payload["news_status"],
+                         {"date": TODAY, "issue": 366, "state": "pr_open", "pr": 104})
+        self.assertNotIn("gh_status", payload)
+        self.assertEqual(transport.requests, [])
+
+    def test_github_failures_are_fail_safe_and_push_still_succeeds(self):
+        self.junior_state = {}
+        transport = RecordingTransport(self.gh_handler(fail_github=True))
+        module = self.make_module(transport)
+        alerts, state = module.check(self.module_config(), {})
+        self.assertEqual(alerts, [])
+        self.assertIs(state["last_push_ok"], True)
+        relay = [r for r in transport.requests if r["url"] == RELAY_URL + "/metrics"]
+        self.assertEqual(len(relay), 1)
+        body = json.loads(relay[0]["body"].decode("utf-8"))
+        self.assertNotIn("news_status", body)
+        self.assertNotIn("gh_status", body)
+        self.assertTrue(any("skipped" in line for line in self.logs))
+
+    def test_optional_modules_can_be_disabled_individually(self):
+        transport = RecordingTransport(self.gh_handler())
+        module = self.make_module(transport)
+        payload = module.build_payload_now(self.module_config(
+            news_status={"enabled": False}, gh_status={"enabled": False}))
+        self.assertNotIn("news_status", payload)
+        self.assertNotIn("gh_status", payload)
+        self.assertEqual(transport.requests, [])
+
+    def test_news_repo_dir_from_junior_news_config_allows_offline_published(self):
+        issues = self.base / "jn" / "issues"
+        issues.mkdir(parents=True)
+        (issues / f"{TODAY}.html").write_text(published_html(366), encoding="utf-8")
+        worker_config = {"modules": {
+            "junior_news": {"output_repo": "narcionv-dev/junior-news-web", "html_repo_dir": "jn"},
+        }}
+        transport = RecordingTransport(self.gh_handler())
+        module = self.make_module(transport, worker_config=worker_config, env={"RELAY_TOKEN": TOKEN})
+        self.junior_state = {}
+        payload = module.build_payload_now(self.module_config(gh_status={"enabled": False}))
+        self.assertEqual(payload["news_status"],
+                         {"date": TODAY, "issue": 366, "state": "published", "pr": None})
+        self.assertEqual(transport.requests, [])
+
+    def test_old_worker_400_on_optional_fields_retries_with_8_field_payload(self):
+        post_bodies = []
+        def handler(method, url, headers, body, timeout):
+            if url == RELAY_URL + "/metrics":
+                data = json.loads(body.decode("utf-8"))
+                post_bodies.append(data)
+                if "news_status" in data or "gh_status" in data:
+                    return HttpResponse(400, None, {"ok": False, "error": "unknown field"})
+                return HttpResponse(200, None, {"ok": True})
+            return self.gh_handler()(method, url, headers, body, timeout)
+        transport = RecordingTransport(handler)
+        module = self.make_module(transport)
+        alerts, state = module.check(self.module_config(), {})
+        self.assertEqual(alerts, [])
+        self.assertIs(state["last_push_ok"], True)
+        self.assertEqual(state["last_http_status"], 200)
+        self.assertEqual(len(post_bodies), 2)
+        self.assertIn("news_status", post_bodies[0])
+        self.assertIn("gh_status", post_bodies[0])
+        self.assertEqual(list(post_bodies[1]), [
+            "updated_at", "slot", "device", "worker", "queue", "flags", "ai", "ticker"])
+        self.assertTrue(any("legacy" in line for line in self.logs))
+
+    def test_worker_wiring_passes_modules_state_provider(self):
+        env_path = self.base / ".env"
+        env_path.write_text("", encoding="utf-8")
+        os.chmod(env_path, 0o600)
+        cfg = {
+            "modules": {"status_metrics": {"enabled": False}},
+            "commands": {"enabled": False}, "telegram_commands": {"enabled": False},
+            "auto_update": {"enabled": False}, "remote_config": {"enabled": False},
+        }
+        path = self.base / "config.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        config = worker_mod.load_worker_config(path)
+        worker = Worker(config, {}, self.base, state_path=self.base / "state.json",
+                        env_path=env_path, commands_path=self.base / "commands.json",
+                        transport=RecordingTransport(), now_fn=lambda: NOW, log=self.logs.append)
+        worker.state["modules"]["junior_news"] = self.junior_state
+        module = worker.modules["status_metrics"]
+        self.assertIsInstance(module, sm.StatusMetricsModule)
+        self.assertEqual(module._junior_news_state(), self.junior_state)
+        self.assertIs(callable(module._modules_state_provider), True)
 
 
 if __name__ == "__main__":

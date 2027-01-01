@@ -278,6 +278,22 @@
         "max_items": 5,
         "item_max_chars": 60
       },
+      "news_status": {
+        "enabled": true,
+        "output_repo": "",
+        "repo_dir": "",
+        "timeout_seconds": 5,
+        "cache_ttl_seconds": 900,
+        "max_bytes": 262144
+      },
+      "gh_status": {
+        "enabled": true,
+        "repos": [],
+        "max_repos": 5,
+        "timeout_seconds": 5,
+        "cache_ttl_seconds": 900,
+        "max_bytes": 262144
+      },
       "queue": {},
       "queue_file": "",
       "flags": {},

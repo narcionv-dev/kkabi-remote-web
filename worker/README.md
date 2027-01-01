@@ -61,6 +61,10 @@ S21 Termux 의 `status_metrics` 모듈이 15분(900초)마다 최신 지표 1건
   `flags`(키 `^[a-z][a-z0-9_.-]{0,63}$` · 값 bool 또는 정수 · 최대 32개) ·
   `ai { provider:string\|null, configured:bool, groq:bool, openrouter:bool }` ·
   `ticker { morning, day, evening, night }` 각 `{ title, news, schedule, note }`(400자 이하 문자열, 제어문자 불가).
+- 선택 2필드(생략 또는 `null` 허용 — 기존 8필드만 보내는 클라이언트는 그대로 `200 OK`):
+  `news_status { date:"YYYY-MM-DD"\|null, issue:0~99999\|null, state:"published"\|"pr_open"\|"draft"\|"pending"\|"unknown", pr:1~999999\|null }` ·
+  `gh_status { open_prs, ci_ok, ci_fail, ci_pending }`(각 0~1000 정수 또는 `null`).
+  모르는 키·범위 밖 값·달력에 없는 날짜는 `400`. 없으면 저장 결과에도 키를 만들지 않는다.
 - `ghp_`·`github_pat_`·`sk-`·`AIza`·`xox`·JWT·텔레그램 봇 토큰·`Bearer …`·`api_key=`·`?token=` 같은
   비밀값 패턴이 문자열에 하나라도 보이면 `400`으로 거부한다(fail-closed). 알려진 필드만 새 객체로 다시 만들어 저장한다.
 - KV put 실패는 `503`으로 알리고 성공을 주장하지 않는다. `GET` KV 오류도 `503`.
@@ -81,7 +85,9 @@ S21 Termux 의 `status_metrics` 모듈이 15분(900초)마다 최신 지표 1건
     "day": { "title": "낮", "news": "…", "schedule": "…", "note": "…" },
     "evening": { "title": "저녁", "news": "…", "schedule": "…", "note": "…" },
     "night": { "title": "밤", "news": "…", "schedule": "…", "note": "…" }
-  }
+  },
+  "news_status": { "date": "2027-01-01", "issue": 366, "state": "published", "pr": null },
+  "gh_status": { "open_prs": 1, "ci_ok": 3, "ci_fail": 0, "ci_pending": 1 }
 }
 ```
 

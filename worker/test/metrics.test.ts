@@ -134,6 +134,14 @@ function samplePayload(): MetricsPayload {
   };
 }
 
+function sampleNewsStatus() {
+  return { date: "2027-01-01", issue: 366, state: "published" as const, pr: 104 };
+}
+
+function sampleGhStatus() {
+  return { open_prs: 1, ci_ok: 3, ci_fail: 0, ci_pending: 1 };
+}
+
 // ---- 순수 검증 -------------------------------------------------------------
 
 test("정상 payload는 그대로 통과하고 알려진 필드만 담는다", () => {
@@ -293,6 +301,105 @@ test("ticker는 4슬롯×4필드 문자열만 허용하고 길이·제어문자�
   const nonString = samplePayload();
   (nonString.ticker.day as unknown as Record<string, unknown>).news = 123;
   assert.equal(validateMetricsPayload(nonString).ok, false);
+});
+
+test("선택 필드 news_status·gh_status: 없으면 생략, 정상 객체·null 은 통과한다", () => {
+  // 기존 8필드만 있는 payload 는 결과에도 키가 생기지 않는다(하위 호환).
+  const base = validateMetricsPayload(samplePayload());
+  assert.equal(base.ok, true);
+  if (base.ok) {
+    assert.equal("news_status" in base.value, false);
+    assert.equal("gh_status" in base.value, false);
+  }
+
+  const withBoth = { ...samplePayload(), news_status: sampleNewsStatus(), gh_status: sampleGhStatus() };
+  const result = validateMetricsPayload(withBoth);
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.deepEqual(result.value.news_status, sampleNewsStatus());
+    assert.deepEqual(result.value.gh_status, sampleGhStatus());
+    assert.deepEqual(Object.keys(result.value).slice(0, 8), [
+      "updated_at", "slot", "device", "worker", "queue", "flags", "ai", "ticker",
+    ]);
+  }
+
+  const nulls = { ...samplePayload(), news_status: null, gh_status: null };
+  const nullResult = validateMetricsPayload(nulls);
+  assert.equal(nullResult.ok, true);
+  if (nullResult.ok) {
+    assert.equal(nullResult.value.news_status, null);
+    assert.equal(nullResult.value.gh_status, null);
+  }
+
+  // 모든 하위 필드 null 허용(단 state 는 enum 필수).
+  const allNull = {
+    ...samplePayload(),
+    news_status: { date: null, issue: null, state: "unknown", pr: null },
+    gh_status: { open_prs: null, ci_ok: null, ci_fail: null, ci_pending: null },
+  };
+  assert.equal(validateMetricsPayload(allNull).ok, true);
+});
+
+test("news_status 상태 enum·날짜·범위·모르는 키를 엄격 검증한다", () => {
+  for (const state of ["published", "pr_open", "draft", "pending", "unknown"]) {
+    const ok = { ...samplePayload(), news_status: { ...sampleNewsStatus(), state } };
+    assert.equal(validateMetricsPayload(ok).ok, true, state);
+  }
+  for (const state of ["failed", "PUBLISHED", "", null, 1]) {
+    const bad = { ...samplePayload(), news_status: { ...sampleNewsStatus(), state } };
+    assert.equal(validateMetricsPayload(bad).ok, false, String(state));
+  }
+  const boundaries: Array<Record<string, unknown>> = [
+    { ...sampleNewsStatus(), date: "2027-02-30" },
+    { ...sampleNewsStatus(), date: "2027-1-1" },
+    { ...sampleNewsStatus(), date: "" },
+    { ...sampleNewsStatus(), date: 20270101 },
+    { ...sampleNewsStatus(), issue: -1 },
+    { ...sampleNewsStatus(), issue: 100000 },
+    { ...sampleNewsStatus(), issue: 1.5 },
+    { ...sampleNewsStatus(), issue: "366" },
+    { ...sampleNewsStatus(), pr: 0 },
+    { ...sampleNewsStatus(), pr: 1_000_000 },
+    { ...sampleNewsStatus(), pr: true },
+    { ...sampleNewsStatus(), extra: 1 },
+    { date: "2027-01-01", issue: 366, state: "published" },
+  ];
+  for (const news of boundaries) {
+    const bad = { ...samplePayload(), news_status: news };
+    assert.equal(validateMetricsPayload(bad).ok, false, JSON.stringify(news));
+  }
+  const maxOk = {
+    ...samplePayload(),
+    news_status: { date: "2027-12-31", issue: 99999, state: "pr_open", pr: 999999 },
+  };
+  assert.equal(validateMetricsPayload(maxOk).ok, true);
+  const minOk = {
+    ...samplePayload(),
+    news_status: { date: null, issue: 0, state: "pending", pr: null },
+  };
+  assert.equal(validateMetricsPayload(minOk).ok, true);
+});
+
+test("gh_status 숫자 범위와 모르는 키를 엄격 검증한다", () => {
+  const okZero = { ...samplePayload(), gh_status: { open_prs: 0, ci_ok: 0, ci_fail: 0, ci_pending: 0 } };
+  assert.equal(validateMetricsPayload(okZero).ok, true);
+  const okMax = { ...samplePayload(), gh_status: { open_prs: 1000, ci_ok: 1000, ci_fail: 1000, ci_pending: 1000 } };
+  assert.equal(validateMetricsPayload(okMax).ok, true);
+  const badCases: Array<Record<string, unknown>> = [
+    { ...sampleGhStatus(), open_prs: -1 },
+    { ...sampleGhStatus(), open_prs: 1001 },
+    { ...sampleGhStatus(), ci_ok: 1.5 },
+    { ...sampleGhStatus(), ci_fail: "1" },
+    { ...sampleGhStatus(), ci_pending: true },
+    { ...sampleGhStatus(), extra: 0 },
+    { open_prs: 1, ci_ok: 1, ci_fail: 1 },
+  ];
+  for (const gh of badCases) {
+    const bad = { ...samplePayload(), gh_status: gh };
+    assert.equal(validateMetricsPayload(bad).ok, false, JSON.stringify(gh));
+  }
+  assert.equal(validateMetricsPayload({ ...samplePayload(), news_status: "published" }).ok, false);
+  assert.equal(validateMetricsPayload({ ...samplePayload(), gh_status: [] }).ok, false);
 });
 
 test("비밀값으로 보이는 문자열이 있으면 400으로 거부한다", () => {
@@ -473,6 +580,33 @@ test("POST → GET 왕복: 정규화 JSON을 RESULTS 단일 키에 TTL 없이 �
   assert.deepEqual([...results.entries.keys()], [METRICS_KEY]);
   assert.equal(results.counts.put, 2);
   assert.deepEqual(await jsonOf<MetricsPayload>(await call(env, { method: "GET", token: READ_TOKEN })), second);
+});
+
+test("POST → GET 왕복: 선택 2필드가 있으면 함께 저장하고 없으면 기존 8필드만 남긴다", async () => {
+  const { env, results } = makeEnv();
+  const payload = { ...samplePayload(), news_status: sampleNewsStatus(), gh_status: sampleGhStatus() };
+  const post = await call(env, { method: "POST", body: payload });
+  assert.equal(post.status, 200);
+  assert.deepEqual(await jsonOf<MetricsPayload>(await call(env, { method: "GET" })), payload);
+
+  const eightOnly = samplePayload();
+  const post2 = await call(env, { method: "POST", body: eightOnly });
+  assert.equal(post2.status, 200);
+  const stored = JSON.parse(results.entries.get(METRICS_KEY)?.value ?? "{}");
+  assert.deepEqual(Object.keys(stored), [
+    "updated_at", "slot", "device", "worker", "queue", "flags", "ai", "ticker",
+  ]);
+
+  const badNews = await call(env, {
+    method: "POST",
+    body: { ...samplePayload(), news_status: { ...sampleNewsStatus(), state: "weird" } },
+  });
+  assert.equal(badNews.status, 400);
+  const badGh = await call(env, {
+    method: "POST",
+    body: { ...samplePayload(), gh_status: { ...sampleGhStatus(), ci_fail: 2000 } },
+  });
+  assert.equal(badGh.status, 400);
 });
 
 test("POST 검증 실패: 잘못된 JSON 400 · 크기 초과 413 · 비밀값/모르는 필드 400 — 저장하지 않는다", async () => {

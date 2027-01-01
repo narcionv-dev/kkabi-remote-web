@@ -70,6 +70,8 @@ KWGT 수식 `$wg(...)$`는 **URL만 받고 헤더를 붙일 수 없다**(Kustom 
 | `flags.<이름>` | `true` / `20` | 모듈 on/off·한도 요약(bool/int만) |
 | `ai.provider` `configured` `groq` `openrouter` | `"gemini"` `true` … | AI provider 상태(키 원문 없음) |
 | `ticker.<slot>.title/news/schedule/note` | `"아침"`, `"…"` | 시간대별 위젯 문구(기본 최대 360자 · 뉴스는 헤드라인 5개를 `" · "` 로 이은 한 줄, 일정은 `/dinner/` 오늘·내일 휴무를 `" | "` 로 이은 한 줄 · `\n` 없음, 비밀값 마스킹됨) |
+| `news_status` (선택) | `{"date":"2027-01-01","issue":366,"state":"published","pr":null}` | 오늘 주니어 신문 발행 상태. `state`=`published`(✓ 제N호) · `pr_open`(PR 대기) · `draft` · `pending`(미발행) · `unknown`. 토큰·근거 없으면 필드 없음/`null` |
+| `gh_status` (선택) | `{"open_prs":1,"ci_ok":3,"ci_fail":0,"ci_pending":1}` | 열린 PR 수·최근 Actions run workflow별 최신 결과 집계. 토큰 없음·조회 실패 시 필드 없음/`null` |
 
 ## 4. 수식 예시 (`$wg(...)$`)
 

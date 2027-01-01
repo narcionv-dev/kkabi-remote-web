@@ -445,6 +445,9 @@ class Worker:
                     (self.state.get("modules") if isinstance(self.state.get("modules"), dict) else {})
                     .get("status_metrics") or {}
                 ),
+                modules_state_provider=lambda: (
+                    self.state.get("modules") if isinstance(self.state.get("modules"), dict) else {}
+                ),
                 **common,
             ),
         }
