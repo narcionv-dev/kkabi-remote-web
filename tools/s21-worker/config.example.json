@@ -299,6 +299,13 @@
       "flags": {},
       "flags_file": "",
       "allow_hosts": ["workers.dev"]
+    },
+    "widget_update": {
+      "enabled": false,
+      "interval_seconds": 60,
+      "relay_url": "",
+      "request_timeout_seconds": 10,
+      "allow_hosts": ["workers.dev"]
     }
   },
   "security": {

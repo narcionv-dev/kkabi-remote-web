@@ -13,6 +13,8 @@
  *   GET  /health     설정 확인(앱에서 연결 점검용) → { ok, service, time }
  *   POST /metrics    S21 지표(최신 1건) 덮어쓰기 → { ok, key, at }  (RELAY_TOKEN 필요 · 본문 최대 16KB)
  *   GET  /metrics    S21 지표 최신 JSON → 지표 JSON · 없으면 404  (METRICS_READ_TOKEN 또는 RELAY_TOKEN)
+ *   POST /widget/update-apply      위젯 1탭 원격 업데이트 고정 명령(빈 본문 또는 `{}` 만) → 202 · 쿨다운 429 (RELAY_TOKEN)
+ *   GET  /widget/update-apply/next S21 폴링용 대기 요청 1건 소비(at-most-once) → 200 · 없으면 204 (RELAY_TOKEN)
  *
  * 모든 경로가 `Authorization: Bearer <RELAY_TOKEN>`을 요구한다. 토큰이 틀리면 401.
  * (`GET /metrics`만 예외로, METRICS_READ_TOKEN이 설정돼 있으면 그 토큰만 허용한다.)
@@ -26,6 +28,7 @@
 
 import { isAuthorized } from "./auth.ts";
 import { METRICS_KEY, isMetricsReadAuthorized, readMetricsBody } from "./metrics.ts";
+import { handleUpdateApplyNext, handleUpdateApplyRequest } from "./widget_update.ts";
 import { createCommandBackend, resolveBackendSelection } from "./backend/factory.ts";
 import type { CommandBackendEnv } from "./backend/types.ts";
 import {
@@ -214,6 +217,15 @@ export default {
         return fail(503, "지표를 저장하지 못했습니다 — 잠시 뒤 다시 시도하세요");
       }
       return json({ ok: true, key: METRICS_KEY, at: Date.now() });
+    }
+
+    // ---- /widget/update-apply : 위젯 1탭 원격 업데이트 고정 명령 --------------
+    // 두 경로 모두 RELAY_TOKEN 인증을 각 핸들러 안에서 검사한다(임의 명령·본문 불가).
+    if (path === "/widget/update-apply") {
+      return handleUpdateApplyRequest(request, env);
+    }
+    if (path === "/widget/update-apply/next") {
+      return handleUpdateApplyNext(request, env);
     }
 
     if (!(await isAuthorized(request, env.RELAY_TOKEN))) {

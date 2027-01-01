@@ -37,6 +37,8 @@
 | `GET /health` | — | `200 { ok, service, time, backend, backendReason }` (`backend`: `kv\|do`, 앱은 `ok`·`service`만 봄) |
 | `POST /metrics` | S21 지표 JSON(최대 16KB, 아래 스키마) | `200 { ok, key, at }` · 인증은 `RELAY_TOKEN`만 · 400/413/503 |
 | `GET /metrics` | — | `200` 최신 지표 JSON (`application/json`, `Cache-Control: no-store`) · 없으면 `404 { ok:false, error:"not_found" }` · 인증은 `METRICS_READ_TOKEN`(설정 시) 또는 `RELAY_TOKEN` |
+| `POST /widget/update-apply` | 빈 본문 또는 `{}` 만(그 외 `400`) | `202 { ok:true, queued:true, cooldown_sec:60 }` · 60초 쿨다운 중이면 `429 { ok:false, error:"cooldown", retry_after_sec:N }` · 인증은 `RELAY_TOKEN`만 · 401/400/429/503 |
+| `GET /widget/update-apply/next` | — | `200 { ok:true, pending:true, requested_at, consumed_at }`(대기 요청 1건 소비 후 `pending:false` 로 바꿔 저장 — at-most-once) · 없으면 `204` · 인증은 `RELAY_TOKEN`만 · 401/503 |
 
 ### S21 지표 위젯 — `POST /metrics` · `GET /metrics` (opt-in)
 
@@ -92,6 +94,20 @@ S21 Termux 의 `status_metrics` 모듈이 15분(900초)마다 최신 지표 1건
 ```
 
 KWGT 위젯 수식·Flow 설정은 `tools/s21-worker/docs/kwgt-widget.md` 를 본다.
+
+### 위젯 1탭 원격 업데이트 — `POST /widget/update-apply` · `GET /widget/update-apply/next` (고정 명령)
+
+S26 Ultra 홈 화면 위젯의 “1탭 원격 업데이트” 버튼이 호출하는 **고정 명령** 엔드포인트입니다.
+임의 명령·파라미터를 받지 않습니다(본문은 빈 본문 또는 `{}` 뿐). `RESULTS` KV의 단일 키
+`s21_update_apply_request` 하나만 쓰며(`list` 0회, 기존 `/metrics` 키 불변), 인증은 두 경로 모두 `RELAY_TOKEN`만 허용합니다.
+
+- `POST`: 대기 요청(`pending: true`)을 TTL 300초로 저장하고 `202`를 돌려줍니다. 마지막 요청(소비 후 포함)로부터
+  **60초 쿨다운** 안의 `POST`는 `429 { ok:false, error:"cooldown", retry_after_sec:N }`(+ `Retry-After`)입니다.
+- `GET .../next`: S21 폴링용. `pending: true` 인 레코드를 **`pending: false` 로 바꿔 쿨다운 타임스탬프만 남기고**
+  TTL(요청 시각 기준 300초, 최소 60초)을 유지한 채 `200`으로 돌려줍니다(at-most-once 소비). 대기 요청이 없으면 `204`.
+  소비 뒤에도 남은 쿨다운 안에서는 새 `POST`가 `429`로 막힙니다.
+- S21 `widget_update` 모듈(기본 비활성)이 이 경로를 폴링해 대기 요청이 있을 때만 `self_update` apply 경로
+  (테스트 통과 후에만 재시작, 실패 시 롤백)를 호출합니다.
 
 ### 원격 파일 업로드 (v0.8.0) — `POST /upload` · `GET /file/:id` · `upload_file` 명령
 

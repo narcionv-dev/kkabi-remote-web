@@ -635,3 +635,33 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
 - `ai` 는 `LLM_PROVIDER`·`LLM_API_KEY`·`GROQ_API_KEY`·`OPENROUTER_API_KEY` 의 **존재 여부만** 요약하며 키 원문은 넣지 않습니다.
 - KWGT 위젯 수식·Flow 설정은 [`docs/kwgt-widget.md`](docs/kwgt-widget.md), Worker 계약은 `worker/README.md` 를 본다.
 - 테스트: `test_status_metrics.py` (시간대·배터리·sysfs 폴백·뉴스 RSS 파싱/TTL/실패 무시·휴무일정 파일·`/dinner/` 휴무 자동 파싱/6시간 TTL/실패 무시·Worker 400 교차 검증·선택 모듈 `news_status`/`gh_status`·크기/필드 검증·마스킹·push 실패 비전파·relay URL 폴백·`/digest` 진단·AST 무해성). `/flag` 의 `status_metrics.enabled` 1탭 토글(`flag:7:on|off`)로도 켜고 끌 수 있으며(기본 false · ON 직후 첫 push), 자세한 검증은 `test_flag_status_metrics.py`.
+
+## 16. 위젯 1탭 원격 업데이트 (`modules/widget_update.py` — 기본 비활성 · opt-in)
+
+S26 Ultra 홈 화면 위젯이 Worker `POST /widget/update-apply` 로 넣은 고정 요청 1건을
+**60초(`interval_seconds`)마다** `GET /widget/update-apply/next` 로 폴링해 가져오고, 대기 요청
+(`200` + JSON `pending: true`)이 있을 때만 기존 `self_update.py` 의 안전한 apply 경로
+(ff-only pull → unittest 통과 후에만 재시작, 실패 시 롤백)를 호출합니다.
+
+```json
+"widget_update": {
+  "enabled": false,
+  "interval_seconds": 60,
+  "relay_url": "",
+  "request_timeout_seconds": 10,
+  "allow_hosts": ["workers.dev"]
+}
+```
+
+- 기본은 `enabled: false` — 꺼져 있으면 네트워크 요청 0회·apply 0회. 켜려면 `config.json` 의
+  `modules.widget_update.enabled=true` 로 둡니다.
+- `relay_url` 은 `modules.widget_update.relay_url` → `.env` `RELAY_URL` → `.env` `WORKER_BASE_URL` 순으로 찾고
+  `status_metrics.validate_relay_url()` 로 https + `allow_hosts`(기본 `*.workers.dev`)만 허용합니다.
+  토큰은 `.env` `RELAY_TOKEN`(또는 `KKABI_REMOTE_RELAY_TOKEN`)만 씁니다. `/setkey relay`·`/setrelay` 직후 env 사본도 hot-reload 됩니다.
+- 응답 처리: `204` 대기 없음(무동작) · `200` + `pending: true` → apply 1회 · 그 밖의 200(형식 불일치)·
+  `401`/`429`/`5xx`·타임아웃 → apply 없이 오류만 기록(워커 비중단). `self_update.enabled=false` 면 apply 를 건너뜁니다.
+- apply 가 `restart_required=True` 를 돌려주면 텔레그램 `/update apply` 와 같은 `self_update.restart_requested`
+  상태를 세워 `os.execv` 로 재시작합니다. 로그·상태에는 상태 이름만 남기고 토큰·URL·응답 본문·명령 출력은 넣지 않습니다.
+- `/digest` 에 `🔁 위젯 원격 업데이트 — … · 마지막: 대기 없음 (HTTP 204)` 같은 진단 1줄이 붙습니다.
+- 테스트: `test_widget_update.py` (설정 기본값·`config.example.json` 미러·폴링 204/200/오류/타임아웃·apply 호출 조건·
+  비활성 무동작·토큰/URL 비노출·`worker.py` 배선·`self_update` 연동·AST 무해성).

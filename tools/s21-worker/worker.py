@@ -13,6 +13,8 @@
   디스크 여유·메모리 RSS 경고(쿨다운 6시간 · 0토큰 · 네트워크 0회).
 - 선택적 S21 지표 위젯 (modules/status_metrics.py, 기본 비활성) — 배터리·RSS·디스크·큐·플래그·
   시간대별 문구를 15분(900초)마다 Worker POST /metrics 로 덮어쓰기 push.
+- 선택적 위젯 원격 업데이트 (modules/widget_update.py, 기본 비활성) — Worker
+  GET /widget/update-apply/next 를 60초마다 폴링해 대기 요청이 있을 때만 self_update apply 경로를 호출.
 - 선택적 원격 스위치 (기본 비활성, remote_config.py) — 공개 remote-config.json 의 허용 키만 반영.
 - 선택적 AI 브리지 경로: `ask_llm` / `handoff` (기본 비활성 — LLM_API_KEY·HANDOFF_ENABLED 설정 시에만).
 - 상태는 state.json 에 atomic write. `WORKER_TRIGGER_ENABLED=false` 는 건드리지 않는다
@@ -76,6 +78,7 @@ from modules.junior_news import (AnswerKeyError, JuniorNewsError, JuniorNewsModu
                                  format_answer_key_telegram, format_live_issue,
                                  get_stored_answer_key)
 from modules.web_qa import WebQaModule
+from modules.widget_update import WidgetUpdateModule
 from modules.task_state import (STATE_RELATIVE_PATH as TASK_STATE_RELATIVE_PATH,
                                 TaskStateStore, resume_action)
 from modules.worker_health import WorkerHealthModule
@@ -121,6 +124,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "site_health": {"enabled": True, "interval_seconds": 300},
         "web_qa": {"enabled": False, "interval_seconds": 3600, "targets": []},
         "status_metrics": {"enabled": False, "interval_seconds": 900},
+        # 위젯 1탭 원격 업데이트 폴링 — 기본 비활성(opt-in). 꺼져 있으면 네트워크 요청 0회.
+        "widget_update": {
+            "enabled": False,
+            "interval_seconds": 60,
+            "relay_url": "",
+            "request_timeout_seconds": 10,
+            "allow_hosts": ["workers.dev"],
+        },
     },
     "security": {"allow_hosts": ["narcion-spec.github.io", "narcionv-dev.github.io", "ddalkak.work"]},
     "commands": {"enabled": True, "commands_file": "commands.json"},
@@ -450,6 +461,10 @@ class Worker:
                 ),
                 **common,
             ),
+            # 위젯 원격 업데이트(opt-in) — 대기 요청(200 pending:true)이 있을 때만 self_update apply 호출.
+            "widget_update": WidgetUpdateModule(
+                self.env, apply_fn=self._apply_widget_update, **common,
+            ),
         }
 
     def _send_junior_news(self, chat_id: str, text: str) -> bool:
@@ -538,6 +553,10 @@ class Worker:
         status_module = modules.get("status_metrics") if isinstance(modules, dict) else None
         if status_module is not None:
             status_module.env = dict(self.env)
+        # widget_update 도 env 사본으로 RELAY_TOKEN·RELAY_URL 을 읽으므로 최신 env 로 맞춘다.
+        widget_module = modules.get("widget_update") if isinstance(modules, dict) else None
+        if widget_module is not None:
+            widget_module.env = dict(self.env)
 
     def _save_memo_env(self, updates: Dict[str, str]) -> None:
         """카카오 메모 토큰 자동 갱신 결과를 메모리와 `.env`(0600)에 반영한다(재시작 불필요).
@@ -1703,6 +1722,38 @@ class Worker:
         self.save()
         self.log(f"[INFO] /update {result.status}")
         return result.message
+
+    def _apply_widget_update(self) -> Dict[str, Any]:
+        """위젯 1탭 원격 업데이트 — 위젯 폴링이 대기 요청을 받았을 때만 호출된다.
+
+        텔레그램 /update apply 와 같은 self_update.apply 안전 경로(ff-only pull → unittest 통과
+        후에만 재시작, 실패 시 롤백)를 그대로 쓴다. self_update.enabled=false 면 아무 것도 하지
+        않는다. 반환·로그에는 상태 이름만 남기고 메시지·토큰·URL·명령 출력은 넣지 않는다.
+        """
+        try:
+            cfg = self.self_update.load_config()
+        except Exception as exc:
+            self.log(f"[WARN] widget_update: self_update config error ({type(exc).__name__})")
+            return {"status": "config_error", "restart_required": False}
+        if not cfg["enabled"]:
+            self.log("[INFO] widget_update: self_update.enabled=false — apply skipped")
+            return {"status": "disabled", "restart_required": False}
+        try:
+            result = self.self_update.apply(cfg)
+        except Exception as exc:
+            self.log(f"[WARN] widget_update: apply failed ({type(exc).__name__})")
+            return {"status": "error", "restart_required": False}
+        su_state = self.state.setdefault("self_update", {})
+        su_state["last_status"] = result.status
+        su_state["last_action_at"] = self.now()
+        su_state["last_source"] = "widget"
+        if result.restart_required:
+            su_state["restart_requested"] = True
+            su_state["restart_pending"] = {"head": result.new_head, "at": self.now()}
+            self.restart_requested = True
+        self.save()
+        self.log(f"[INFO] widget_update: apply {result.status}")
+        return {"status": result.status, "restart_required": bool(result.restart_required)}
 
     def restart_argv(self) -> List[str]:
         """os.execv 로 자기 자신을 다시 실행할 argv — sys.executable + sys.argv 그대로."""
