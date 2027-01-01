@@ -92,12 +92,19 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg["interval_seconds"], 900)
         self.assertEqual(cfg["metrics_path"], "/metrics")
         self.assertEqual(cfg["request_timeout_seconds"], 10)
-        self.assertEqual(cfg["max_ticker_chars"], 120)
+        self.assertEqual(cfg["max_ticker_chars"], 360)
+        self.assertEqual(cfg["schedule_file"], "")
         self.assertEqual(cfg["allow_hosts"], ["workers.dev"])
         self.assertEqual(cfg["ticker"], {})
         self.assertEqual(cfg["queue"], {})
         self.assertEqual(cfg["flags"], {})
         self.assertEqual(cfg["relay_url"], "")
+        self.assertIs(cfg["news"]["enabled"], True)
+        self.assertEqual(cfg["news"]["max_items"], 5)
+        self.assertEqual(cfg["news"]["item_max_chars"], 60)
+        self.assertEqual(cfg["news"]["cache_ttl_seconds"], 1800)
+        self.assertEqual(cfg["news"]["timeout_seconds"], 5)
+        self.assertEqual(cfg["news"]["allow_hosts"], ["www.yna.co.kr", "news.google.com"])
 
     def test_input_dict_is_not_mutated(self):
         raw = {"enabled": True, "ticker": {"morning": {"news": "x"}}, "allow_hosts": ["workers.dev"]}
@@ -114,7 +121,22 @@ class ConfigTests(unittest.TestCase):
             {"request_timeout_seconds": 0},
             {"request_timeout_seconds": 121},
             {"max_ticker_chars": 0},
-            {"max_ticker_chars": 201},
+            {"max_ticker_chars": 401},
+            {"max_ticker_chars": True},
+            {"schedule_file": 123},
+            {"news": []},
+            {"news": {"enabled": "yes"}},
+            {"news": {"feeds": "x"}},
+            {"news": {"feeds": ["https://a.example/x", "b", "c", "d", "e"]}},
+            {"news": {"allow_hosts": []}},
+            {"news": {"allow_hosts": ["bad host"]}},
+            {"news": {"timeout_seconds": 0}},
+            {"news": {"timeout_seconds": 31}},
+            {"news": {"cache_ttl_seconds": -1}},
+            {"news": {"max_items": 0}},
+            {"news": {"max_items": 11}},
+            {"news": {"item_max_chars": 9}},
+            {"news": {"item_max_chars": 121}},
             {"relay_url": 123},
             {"metrics_path": "metrics"},
             {"metrics_path": "/../x"},
@@ -257,12 +279,31 @@ class BatteryTests(unittest.TestCase):
         self.assertFalse(kwargs.get("shell", False))
 
     def test_read_termux_battery_subprocess_failures_become_null(self):
-        with mock.patch.object(sm.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="")):
-            self.assertEqual(sm.read_termux_battery(), {"battery_pct": None, "charging": None, "temp_c": None})
-        with mock.patch.object(sm.subprocess, "run", side_effect=FileNotFoundError("termux-api 없음")):
-            self.assertEqual(sm.read_termux_battery(), {"battery_pct": None, "charging": None, "temp_c": None})
-        with mock.patch.object(sm.subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 5)):
-            self.assertEqual(sm.read_termux_battery(), {"battery_pct": None, "charging": None, "temp_c": None})
+        missing = "/nonexistent-power-supply-battery"
+        with mock.patch.object(sm, "DEFAULT_SYSFS_BATTERY_DIR", missing):
+            with mock.patch.object(sm.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="")):
+                self.assertEqual(sm.read_termux_battery(), {"battery_pct": None, "charging": None, "temp_c": None})
+            with mock.patch.object(sm.subprocess, "run", side_effect=FileNotFoundError("termux-api 없음")):
+                self.assertEqual(sm.read_termux_battery(), {"battery_pct": None, "charging": None, "temp_c": None})
+            with mock.patch.object(sm.subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 5)):
+                self.assertEqual(sm.read_termux_battery(), {"battery_pct": None, "charging": None, "temp_c": None})
+
+    def test_read_sysfs_battery_fallback_when_termux_command_missing(self):
+        import tempfile as _tempfile
+        with _tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "capacity").write_text("64\n", encoding="utf-8")
+            (base / "status").write_text("Charging\n", encoding="utf-8")
+            (base / "temp").write_text("305\n", encoding="utf-8")
+            self.assertEqual(sm.read_sysfs_battery(base),
+                             {"battery_pct": 64, "charging": True, "temp_c": 30.5})
+            with mock.patch.object(sm.subprocess, "run", side_effect=FileNotFoundError("no termux-api")):
+                self.assertEqual(sm.read_termux_battery(sysfs_dir=base),
+                                 {"battery_pct": 64, "charging": True, "temp_c": 30.5})
+            with mock.patch.object(sm.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="")):
+                self.assertEqual(sm.read_termux_battery(sysfs_dir=base)["battery_pct"], 64)
+        self.assertEqual(sm.read_sysfs_battery("/nonexistent-power-supply-battery"),
+                         {"battery_pct": None, "charging": None, "temp_c": None})
 
     def test_read_termux_battery_injected_runner(self):
         self.assertEqual(sm.read_termux_battery(lambda: {"percent": 10, "status": "CHARGING"})["battery_pct"], 10)
@@ -447,6 +488,254 @@ class TickerTests(unittest.TestCase):
                 self.assertIsInstance(out[slot][field], str)
             self.assertTrue(out[slot]["news"])
 
+    def test_ticker_removes_control_chars_and_respects_worker_utf16_limit(self):
+        raw = {
+            "day": {"news": "줄1\n줄2\x00\x7f 끝"},
+            "night": {"news": "😀" * 300},
+        }
+        out = sm.build_ticker(raw, redactor=self.redactor, max_chars=sm.MAX_TICKER_CHARS_LIMIT)
+        self.assertEqual(out["day"]["news"], "줄1 줄2 끝")
+        self.assertIsNone(sm.re.search(r"[\x00-\x1f\x7f]", out["day"]["news"]))
+        self.assertLessEqual(sm._utf16_units(out["night"]["news"]), sm.MAX_TICKER_UTF16_UNITS)
+
+
+# --------------------------------------------------------------------------- 뉴스 자동 채움·휴무일정
+
+NEWS_TITLES = [
+    "첫 번째 헤드라인", "두 번째 헤드라인", "세 번째 헤드라인",
+    "네 번째 헤드라인", "다섯 번째 헤드라인", "여섯 번째 헤드라인",
+]
+
+
+def rss_xml(titles, *, atom=False) -> bytes:
+    if atom:
+        entries = "".join(f"<entry><title>{t}</title></entry>" for t in titles)
+        return ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<feed xmlns=\"http://www.w3.org/2005/Atom\">" + entries + "</feed>").encode("utf-8")
+    items = "".join(
+        f"<item><title>{t}</title><link>https://www.yna.co.kr/n/{i}</link></item>"
+        for i, t in enumerate(titles)
+    )
+    return ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<rss version=\"2.0\"><channel><title>뉴스</title>" + items + "</channel></rss>").encode("utf-8")
+
+
+class NewsTickerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.logs = []
+        self.env = {"RELAY_TOKEN": TOKEN}
+        self.clock = {"t": NOW}
+
+    def resolver(self, host, port):
+        return ["93.184.216.34"]
+
+    def make_module(self, handler):
+        return sm.StatusMetricsModule(
+            self.env, base_dir=self.base,
+            battery_reader=lambda: {"percent": 77, "status": "DISCHARGING", "temperature": 30.2},
+            rss_fn=lambda: 40.0, disk_usage_fn=lambda _p: DiskUsage(2048 * 1024 * 1024),
+            now_fn=lambda: self.clock["t"], log=self.logs.append,
+            transport=RecordingTransport(handler), resolver=self.resolver,
+        )
+
+    def feed_and_metrics_handler(self, feed_body=None, feed_error=None, feed_status=200):
+        def handler(method, url, headers, body, timeout):
+            if url.endswith("/metrics"):
+                return HttpResponse(200, None, {"ok": True})
+            if "yna.co.kr" in url or "news.google.com" in url:
+                if feed_error is not None:
+                    raise feed_error
+                return HttpResponse(feed_status, {"content-type": "application/xml"},
+                                    feed_body if feed_body is not None else rss_xml(NEWS_TITLES))
+            raise AssertionError(f"unexpected url: {url}")
+        return handler
+
+    def base_config(self, **overrides):
+        cfg = {"enabled": True, "relay_url": RELAY_URL}
+        cfg.update(overrides)
+        return cfg
+
+    def test_rss_headlines_fill_every_empty_slot_with_five_items_one_line(self):
+        module = self.make_module(self.feed_and_metrics_handler())
+        alerts, state = module.check(self.base_config(), {})
+        self.assertEqual(alerts, [])
+        self.assertIs(state["last_push_ok"], True)
+        transport = module.transport
+        feed_reqs = [r for r in transport.requests if "yna.co.kr" in r["url"]]
+        metrics_reqs = [r for r in transport.requests if r["url"].endswith("/metrics")]
+        self.assertEqual(len(feed_reqs), 1)
+        self.assertEqual(len(metrics_reqs), 1)
+        self.assertEqual(feed_reqs[0]["method"], "GET")
+        self.assertEqual(feed_reqs[0]["timeout"], 5.0)
+        body = json.loads(metrics_reqs[0]["body"].decode("utf-8"))
+        expected = " · ".join(NEWS_TITLES[:5])
+        for slot in sm.SLOTS:
+            self.assertEqual(body["ticker"][slot]["news"], expected, slot)
+            self.assertNotIn("\n", body["ticker"][slot]["news"])
+            self.assertNotIn("여섯 번째", body["ticker"][slot]["news"])
+        self.assertEqual(body["ticker"]["morning"]["title"], "아침")
+
+    def test_rss_timeout_or_http_error_leaves_news_empty_and_push_still_succeeds(self):
+        for handler in (
+            self.feed_and_metrics_handler(feed_error=TimeoutError("slow rss")),
+            self.feed_and_metrics_handler(feed_status=503),
+        ):
+            self.logs.clear()
+            module = self.make_module(handler)
+            alerts, state = module.check(self.base_config(), {})
+            self.assertEqual(alerts, [])
+            self.assertIs(state["last_push_ok"], True)
+            metrics_reqs = [r for r in module.transport.requests if r["url"].endswith("/metrics")]
+            self.assertEqual(len(metrics_reqs), 1)
+            body = json.loads(metrics_reqs[0]["body"].decode("utf-8"))
+            for slot in sm.SLOTS:
+                self.assertEqual(body["ticker"][slot]["news"], "")
+            self.assertTrue(any("news" in line for line in self.logs))
+
+    def test_feed_host_not_in_allowlist_is_never_requested(self):
+        module = self.make_module(self.feed_and_metrics_handler())
+        cfg = self.base_config(news={"enabled": True, "feeds": ["https://evil.example/rss.xml"]})
+        alerts, state = module.check(cfg, {})
+        self.assertEqual(alerts, [])
+        self.assertIs(state["last_push_ok"], True)
+        self.assertFalse(any("evil.example" in r["url"] for r in module.transport.requests))
+        metrics_reqs = [r for r in module.transport.requests if r["url"].endswith("/metrics")]
+        body = json.loads(metrics_reqs[0]["body"].decode("utf-8"))
+        self.assertEqual(body["ticker"]["day"]["news"], "")
+
+    def test_manual_ticker_values_win_and_empty_slots_are_filled(self):
+        (self.base / "ticker.json").write_text(json.dumps({
+            "morning": {"news": "수동 뉴스", "schedule": "수동 일정"},
+            "day": {"note": "수동 메모"},
+        }, ensure_ascii=False), encoding="utf-8")
+        (self.base / "schedule.json").write_text(json.dumps({
+            "today": "오늘 휴무: 가나다", "tomorrow": "내일 휴무: 라마바",
+        }, ensure_ascii=False), encoding="utf-8")
+        module = self.make_module(self.feed_and_metrics_handler())
+        alerts, state = module.check(self.base_config(ticker_file="ticker.json",
+                                                      schedule_file="schedule.json"), {})
+        self.assertIs(state["last_push_ok"], True)
+        body = json.loads([r for r in module.transport.requests
+                           if r["url"].endswith("/metrics")][0]["body"].decode("utf-8"))
+        expected_news = " · ".join(NEWS_TITLES[:5])
+        self.assertEqual(body["ticker"]["morning"]["news"], "수동 뉴스")
+        self.assertEqual(body["ticker"]["morning"]["schedule"], "수동 일정")
+        self.assertEqual(body["ticker"]["day"]["note"], "수동 메모")
+        for slot in ("day", "evening", "night"):
+            self.assertEqual(body["ticker"][slot]["news"], expected_news, slot)
+            self.assertEqual(body["ticker"][slot]["schedule"],
+                             "오늘 휴무: 가나다 · 내일 휴무: 라마바", slot)
+
+    def test_ttl_cache_reuses_headlines_within_30_minutes_and_refetches_after(self):
+        module = self.make_module(self.feed_and_metrics_handler())
+        cfg = self.base_config()
+        first = module.build_payload_now(cfg)
+        self.assertTrue(first["ticker"]["day"]["news"].startswith("첫 번째 헤드라인"))
+        feed_count = lambda: sum(1 for r in module.transport.requests if "yna.co.kr" in r["url"])
+        self.assertEqual(feed_count(), 1)
+        self.clock["t"] = NOW + 900  # 15분 뒤 push — 캐시 재사용
+        module.build_payload_now(cfg)
+        self.assertEqual(feed_count(), 1)
+        self.clock["t"] = NOW + 1799
+        module.build_payload_now(cfg)
+        self.assertEqual(feed_count(), 1)
+        self.clock["t"] = NOW + 1800  # 30분 TTL 경과 — 재조회
+        module.build_payload_now(cfg)
+        self.assertEqual(feed_count(), 2)
+
+    def test_news_masking_length_limit_and_worker_safe_text(self):
+        long_title = "가" * 100
+        jwt = ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+               "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")
+        titles = [
+            f"Bearer {TOKEN} 기사",
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWX 기사",
+            jwt,
+            "줄1\n줄2\t제목",
+            long_title,
+        ]
+        module = self.make_module(self.feed_and_metrics_handler(feed_body=rss_xml(titles)))
+        cfg = self.base_config(ticker_file="")  # 수동 값 없음
+        payload = module.build_payload_now(cfg)
+        for slot in sm.SLOTS:
+            news = payload["ticker"][slot]["news"]
+            self.assertNotIn(TOKEN, news)
+            self.assertNotIn("ghp_ABCDEFGHIJKLMNOPQRSTUVWX", news)
+            self.assertNotIn(jwt, news)
+            self.assertIn("***", news)
+            self.assertIsNone(sm.re.search(r"[\x00-\x1f\x7f]", news))
+            self.assertLessEqual(len(news), 360)
+            self.assertLessEqual(sm._utf16_units(news), 400)
+            parts = news.split(" · ")
+            self.assertEqual(len(parts), 5)
+            for part in parts:
+                self.assertLessEqual(len(part), 60)
+
+    def test_schedule_file_date_keys_select_kst_today_and_tomorrow(self):
+        # NOW = 2027-01-15T17:00:00+09:00 → 오늘 2027-01-15, 내일 2027-01-16
+        (self.base / "schedule.json").write_text(json.dumps({
+            "2027-01-15": "오늘 휴무: 가나다",
+            "2027-01-16": "내일 휴무: 라마바",
+            "2027-01-17": "모레 일정",
+        }, ensure_ascii=False), encoding="utf-8")
+        module = self.make_module(self.feed_and_metrics_handler())
+        payload = module.build_payload_now(self.base_config(news={"enabled": False},
+                                                          schedule_file="schedule.json"))
+        for slot in sm.SLOTS:
+            self.assertEqual(payload["ticker"][slot]["schedule"],
+                             "오늘 휴무: 가나다 · 내일 휴무: 라마바")
+            self.assertNotIn("모레", payload["ticker"][slot]["schedule"])
+
+    def test_missing_schedule_file_never_invents_schedule_and_masks_secrets(self):
+        module = self.make_module(self.feed_and_metrics_handler())
+        payload = module.build_payload_now(self.base_config(news={"enabled": False},
+                                                          schedule_file="missing.json"))
+        for slot in sm.SLOTS:
+            self.assertEqual(payload["ticker"][slot]["schedule"], "")
+        (self.base / "schedule.json").write_text(json.dumps({
+            "today": f"Bearer {TOKEN} 휴무", "tomorrow": "",
+        }, ensure_ascii=False), encoding="utf-8")
+        payload2 = module.build_payload_now(self.base_config(news={"enabled": False},
+                                                           schedule_file="schedule.json"))
+        for slot in sm.SLOTS:
+            self.assertNotIn(TOKEN, payload2["ticker"][slot]["schedule"])
+            self.assertIn("***", payload2["ticker"][slot]["schedule"])
+            self.assertNotIn("·", payload2["ticker"][slot]["schedule"])
+
+    def test_parse_news_titles_rejects_unsafe_doctype_and_handles_atom(self):
+        unsafe = (b'<?xml version="1.0"?><!DOCTYPE rss [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+                  b'<rss><channel><item><title>&xxe;</title></item></channel></rss>')
+        with self.assertRaises(ValueError):
+            sm.parse_news_titles(unsafe)
+        atom = rss_xml(["아톰 제목 하나", "아톰 제목 하나", "아톰 제목 둘"], atom=True)
+        self.assertEqual(sm.parse_news_titles(atom), ["아톰 제목 하나", "아톰 제목 둘"])
+        huge = b"<rss>" + b"x" * (sm.MAX_NEWS_FEED_BYTES + 1) + b"</rss>"
+        with self.assertRaises(ValueError):
+            sm.parse_news_titles(huge)
+
+    def test_worker_ticker_field_limit_covers_news_five_headlines(self):
+        import re as _re
+        worker_src = HERE.parent.parent / "worker" / "src" / "metrics.ts"
+        if not worker_src.exists():
+            self.skipTest("worker/src/metrics.ts not present")
+        match = _re.search(r"MAX_TICKER_FIELD_CHARS\s*=\s*(\d+)", worker_src.read_text(encoding="utf-8"))
+        self.assertIsNotNone(match)
+        worker_limit = int(match.group(1))
+        self.assertGreaterEqual(worker_limit, sm.MAX_TICKER_CHARS_LIMIT)
+        self.assertGreaterEqual(worker_limit, sm.MAX_TICKER_UTF16_UNITS)
+        worst_case = ("가" * sm.DEFAULT_NEWS_ITEM_MAX_CHARS + sm.NEWS_SEPARATOR) * sm.DEFAULT_NEWS_MAX_ITEMS
+        self.assertLessEqual(sm._utf16_units(worst_case.rstrip(sm.NEWS_SEPARATOR)), worker_limit)
+
+    def test_schedule_example_file_is_valid_and_has_no_real_names(self):
+        example = json.loads((HERE / "schedule.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(example), {"today", "tomorrow"})
+        for value in example.values():
+            self.assertIsInstance(value, str)
+            self.assertTrue(value)
+
 
 # --------------------------------------------------------------------------- payload·인코딩·마스킹
 
@@ -629,6 +918,8 @@ class ModuleTests(unittest.TestCase):
             "relay_url": RELAY_URL,
             "ticker_file": "ticker.json",
             "queue_file": "queue.json",
+            # 기존 push 계약 테스트는 RSS 자동 채움을 끄고 ticker.json 만 검증한다.
+            "news": {"enabled": False},
         }
         cfg.update(overrides)
         return cfg
@@ -747,7 +1038,7 @@ class ModuleTests(unittest.TestCase):
         }, ensure_ascii=False), encoding="utf-8")
         transport = RecordingTransport(lambda *a: HttpResponse(200, None, {"ok": True}))
         module = self.build_module(transport)
-        alerts, state = module.check(self.module_config(), {})
+        alerts, state = module.check(self.module_config(news={"enabled": False}), {})
         body = transport.requests[0]["body"].decode("utf-8")
         self.assertNotIn(TOKEN, body)
         self.assertNotIn("ghp_ABCDEFGHIJKLMNOPQRSTUVWX", body)
@@ -802,7 +1093,7 @@ class RelayUrlFallbackTests(unittest.TestCase):
         module = self.build({"RELAY_URL": "https://relay-env.example.workers.dev",
                              "WORKER_BASE_URL": "https://worker-base.example.workers.dev",
                              "RELAY_TOKEN": TOKEN}, transport)
-        _, state = module.check({"enabled": True, "relay_url": RELAY_URL}, {})
+        _, state = module.check({"enabled": True, "relay_url": RELAY_URL, "news": {"enabled": False}}, {})
         self.assertTrue(state["last_push_ok"])
         self.assertEqual(transport.requests[0]["url"], RELAY_URL + "/metrics")
 
@@ -810,7 +1101,7 @@ class RelayUrlFallbackTests(unittest.TestCase):
         transport = RecordingTransport()
         module = self.build({"WORKER_BASE_URL": "  https://worker-base.example.workers.dev/  ",
                              "RELAY_TOKEN": TOKEN}, transport)
-        _, state = module.check({"enabled": True}, {})
+        _, state = module.check({"enabled": True, "news": {"enabled": False}}, {})
         self.assertTrue(state["last_push_ok"])
         self.assertEqual(len(transport.requests), 1)
         self.assertEqual(transport.requests[0]["url"], "https://worker-base.example.workers.dev/metrics")
@@ -830,7 +1121,7 @@ class RelayUrlFallbackTests(unittest.TestCase):
         for bad in bad_urls:
             transport = RecordingTransport()
             module = self.build({"WORKER_BASE_URL": bad, "RELAY_TOKEN": TOKEN}, transport)
-            alerts, state = module.check({"enabled": True}, {})
+            alerts, state = module.check({"enabled": True, "news": {"enabled": False}}, {})
             self.assertEqual(alerts, [])
             self.assertEqual(transport.requests, [], bad)
             self.assertEqual(state["last_error"], "invalid_relay_url", bad)
@@ -845,13 +1136,13 @@ class RelayUrlFallbackTests(unittest.TestCase):
         module = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev",
                              "RELAY_TOKEN": TOKEN,
                              "KKABI_REMOTE_RELAY_TOKEN": "kkabi-alias-token-0123456789"}, transport)
-        module.check({"enabled": True}, {})
+        module.check({"enabled": True, "news": {"enabled": False}}, {})
         self.assertEqual(transport.requests[0]["headers"]["Authorization"], f"Bearer {TOKEN}")
 
         transport2 = RecordingTransport()
         module2 = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev",
                               "KKABI_REMOTE_RELAY_TOKEN": "kkabi-alias-token-0123456789"}, transport2)
-        _, state2 = module2.check({"enabled": True}, {})
+        _, state2 = module2.check({"enabled": True, "news": {"enabled": False}}, {})
         self.assertTrue(state2["last_push_ok"])
         self.assertEqual(transport2.requests[0]["headers"]["Authorization"],
                          "Bearer kkabi-alias-token-0123456789")
@@ -861,7 +1152,7 @@ class RelayUrlFallbackTests(unittest.TestCase):
                     "WORKER_TRIGGER_SECRET", "OPENROUTER_API_KEY"):
             transport3 = RecordingTransport()
             module3 = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev", key: TOKEN}, transport3)
-            _, state3 = module3.check({"enabled": True}, {})
+            _, state3 = module3.check({"enabled": True, "news": {"enabled": False}}, {})
             self.assertEqual(transport3.requests, [], key)
             self.assertEqual(state3["last_error"], "missing_token", key)
             self.assertIn("token 미설정", module3.digest({"enabled": True})[0])
@@ -905,7 +1196,7 @@ class RelayUrlFallbackTests(unittest.TestCase):
         transport = RecordingTransport(lambda *a: HttpResponse(401, None, {"ok": False}))
         module3 = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev",
                               "RELAY_TOKEN": TOKEN}, transport)
-        module3.check({"enabled": True}, {})
+        module3.check({"enabled": True, "news": {"enabled": False}}, {})
         self.assertIn("마지막 전송: 실패 (http_401)", module3.digest({"enabled": True})[0])
 
     def test_last_push_text_never_echoes_untrusted_error_or_secret(self):
@@ -963,7 +1254,7 @@ class WorkerWiringTests(unittest.TestCase):
         self.assertEqual(worker.modules["status_metrics"].base_dir, self.base)
 
     def test_worker_digest_sees_persisted_module_state(self):
-        config = self.write_config({"enabled": True, "interval_seconds": 900})
+        config = self.write_config({"enabled": True, "interval_seconds": 900, "news": {"enabled": False}})
         transport = RecordingTransport(lambda *a: HttpResponse(200, None, {"ok": True}))
         env = {"WORKER_BASE_URL": RELAY_URL + "/", "RELAY_TOKEN": TOKEN}
         worker = self.make_worker(config, env, transport)
@@ -976,7 +1267,7 @@ class WorkerWiringTests(unittest.TestCase):
 
     def test_enabled_module_pushes_once_per_interval(self):
         config = self.write_config({"enabled": True, "interval_seconds": 900,
-                                    "relay_url": RELAY_URL})
+                                    "relay_url": RELAY_URL, "news": {"enabled": False}})
         transport = RecordingTransport(lambda *a: HttpResponse(200, None, {"ok": True}))
         env = {"RELAY_TOKEN": TOKEN}
         worker = self.make_worker(config, env, transport)

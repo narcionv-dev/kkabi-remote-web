@@ -19,8 +19,8 @@ import { isAuthorized } from "./auth.ts";
 
 export const METRICS_KEY = "s21_metrics_latest";
 export const MAX_METRICS_BODY_BYTES = 16 * 1024;
-/** 티커 문자열 1개(제목·뉴스·일정·메모 각각) 상한 — S21 빌더 기본값(120자)보다 여유를 둔다. */
-export const MAX_TICKER_FIELD_CHARS = 200;
+/** 티커 문자열 1개(제목·뉴스·일정·메모 각각) 상한 — S21 빌더 기본값(360자, 뉴스 헤드라인 5개)보다 여유를 둔다. */
+export const MAX_TICKER_FIELD_CHARS = 400;
 export const MAX_METRICS_FLAGS = 32;
 
 export const METRICS_SLOTS = ["morning", "day", "evening", "night"] as const;
