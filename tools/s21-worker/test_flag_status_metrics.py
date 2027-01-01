@@ -1,7 +1,7 @@
 """텔레그램 `/flag` status_metrics.enabled 1탭 ON/OFF 토글 테스트.
 
 - flag_store allowlist: `status_metrics.enabled` 는 boolean(True/False)만 허용 · 기존 7종(index 0..6) 순서 보존,
-  새 키는 맨 끝(index 7) → `flag:0:on` ~ `flag:6:off` 호환 100% 유지
+  `status_metrics.enabled` 는 index 7 (뒤에 `widget_update.enabled` index 8) → `flag:0:on` ~ `flag:6:off` 호환 100% 유지
 - 기본값·미설정 false(보수적 fail-closed) · 엄격 boolean allowlist · config.json 원자적 저장(0o600)
 - `/flag` 1탭 버튼(flag:7:on/off) — `🟢 상태 위젯 ON` / `⚪ 상태 위젯 OFF`
 - ON 즉시 런타임 `modules.status_metrics.enabled=true` 반영 + `state.last_run["status_metrics"]` 초기화로
@@ -128,9 +128,10 @@ class StatusMetricsFlagStoreTests(unittest.TestCase):
         self.assertEqual(STATUS_METRICS_FLAG_KEY, "status_metrics.enabled")
         self.assertEqual(FLAG_ALLOWLIST[STATUS_METRICS_FLAG_KEY],
                          ("modules", "status_metrics", "enabled"))
-        # 기존 7종(index 0..6) 순서 그대로 · 새 키는 맨 끝(index 7)
-        self.assertEqual(len(FLAG_KEYS), 8)
+        # 기존 7종(index 0..6) 순서 그대로 · status_metrics 는 index 7 (뒤에 widget_update.enabled index 8)
+        self.assertEqual(len(FLAG_KEYS), 9)
         self.assertEqual(FLAG_KEYS.index(STATUS_METRICS_FLAG_KEY), 7)
+        self.assertEqual(FLAG_KEYS.index("widget_update.enabled"), 8)
         expected_prefix = (
             "junior_news.html_enabled", "junior_news.dry_run", "giveaway_watch.enabled",
             "mini_coder.self_improve.enabled", "issue_queue.enabled",
@@ -203,7 +204,7 @@ class StatusMetricsFlagKeyboardTests(unittest.TestCase):
     def test_status_metrics_button_text_and_callback(self):
         keyboard = build_flag_keyboard({STATUS_METRICS_FLAG_KEY: False})
         rows = keyboard["inline_keyboard"]
-        self.assertEqual(len(rows), 8)
+        self.assertEqual(len(rows), 9)
         button = rows[7][0]
         self.assertEqual(button["text"], "⚪ 상태 위젯 OFF")
         self.assertEqual(button["callback_data"], "flag:7:on")
@@ -222,7 +223,7 @@ class StatusMetricsFlagKeyboardTests(unittest.TestCase):
         self.assertEqual(parse_flag_callback("flag:0:on"), ("junior_news.html_enabled", "on"))
 
     def test_index_8_and_out_of_range_rejected(self):
-        for bad in ("flag:8:on", "flag:8:off", "flag:9:on", "flag:7:maybe", "flag:7:toggle"):
+        for bad in ("flag:9:on", "flag:9:off", "flag:10:on", "flag:8:maybe", "flag:8:toggle", "flag:7:maybe", "flag:7:toggle"):
             with self.subTest(bad=bad):
                 self.assertIsNone(parse_flag_callback(bad))
 
@@ -273,7 +274,7 @@ class StatusMetricsFlagWorkerTests(unittest.TestCase):
                       False)
         listing = w._flag_list_text()
         self.assertIn("status_metrics.enabled = off", listing)
-        self.assertIn("8종", listing)
+        self.assertIn("9종", listing)
         self.assertEqual(self.world.metrics, [])
 
     def test_missing_key_in_config_also_defaults_to_false(self):
@@ -427,7 +428,7 @@ class StatusMetricsFlagWorkerTests(unittest.TestCase):
         self.assertEqual(self.world.sends(), [])
         self.assertEqual(self.config_path.read_bytes(), before)
 
-        w2 = self.make_worker([[callback_update(1, "flag:8:on", cb_id="bad")]])
+        w2 = self.make_worker([[callback_update(1, "flag:9:on", cb_id="bad")]])
         before2 = self.config_path.read_bytes()
         self.assertEqual(w2.poll_telegram(timeout=0), 1)
         for body in self.world.sends():

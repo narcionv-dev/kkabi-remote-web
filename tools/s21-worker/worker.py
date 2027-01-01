@@ -1319,7 +1319,7 @@ class Worker:
         return value
 
     def _flag_values(self) -> Dict[str, Any]:
-        """1탭 플래그 버튼 라벨용 안전 플래그 8종 + 일일 한도 현재값 (미설정은 None)."""
+        """1탭 플래그 버튼 라벨용 안전 플래그 9종 + 일일 한도 현재값 (미설정은 None)."""
         values: Dict[str, Any] = {key: self._read_flag_value(key)
                                   for key in flag_store.FLAG_KEYS}
         values[flag_store.LIMIT_FLAG_KEY] = flag_store.read_limit(self.config)
@@ -1501,7 +1501,8 @@ class Worker:
             self._base_config = base
             # 저장된 /toggle 덮어쓰기가 config 값을 가리지 않게 제거 — 이제 config 가 기준.
             flag_module = {"giveaway_watch.enabled": "giveaway_watch",
-                           flag_store.STATUS_METRICS_FLAG_KEY: "status_metrics"}.get(key)
+                           flag_store.STATUS_METRICS_FLAG_KEY: "status_metrics",
+                           flag_store.WIDGET_UPDATE_FLAG_KEY: "widget_update"}.get(key)
             if flag_module:
                 toggles = self.state.get("module_toggles")
                 if isinstance(toggles, dict) and flag_module in toggles:
@@ -1512,6 +1513,8 @@ class Worker:
                 return self._apply_issue_queue_runtime(value is True)
             if key == flag_store.STATUS_METRICS_FLAG_KEY:
                 return self._apply_status_metrics_runtime(value is True)
+            if key == flag_store.WIDGET_UPDATE_FLAG_KEY:
+                return self._apply_widget_update_runtime(value is True)
             if key == "mini_coder.self_improve.enabled":
                 settings = getattr(self.mini_coder, "settings", None)
                 si = settings.get("self_improve") if isinstance(settings, dict) else None
@@ -1582,6 +1585,32 @@ class Worker:
         last_run = self.state.get("last_run")
         if isinstance(last_run, dict) and "status_metrics" in last_run:
             last_run.pop("status_metrics", None)
+            self.save()
+            return True
+        return False
+
+    def _apply_widget_update_runtime(self, enabled: bool) -> bool:
+        """widget_update.enabled 토글 즉시 반영 — ON 이면 마지막 실행 시각을 지워 다음 사이클에 바로 첫 폴링.
+
+        모듈의 interval 쿨다운은 `state.last_run` 으로만 판단하므로(`due_modules`), 여기서
+        `last_run["widget_update"]` 를 비우면 다음 `run_once` 에서 due 로 잡혀 첫
+        `GET /widget/update-apply/next` 가 나간다. OFF 는 예약을 건드리지 않고 config 만 끄면
+        `enabled_module_names()` 에서 빠진다.
+        """
+        if enabled is not True:
+            return True
+        module = self.modules.get("widget_update")
+        if module is None:
+            return True
+        self._reset_widget_update_schedule()
+        self.log("[INFO] /flag widget_update.enabled=on — schedule reset for immediate first poll")
+        return True
+
+    def _reset_widget_update_schedule(self) -> bool:
+        """`state.last_run['widget_update']` 를 지워 다음 사이클에 곧바로 폴링되게 한다(예약 초기화)."""
+        last_run = self.state.get("last_run")
+        if isinstance(last_run, dict) and "widget_update" in last_run:
+            last_run.pop("widget_update", None)
             self.save()
             return True
         return False
@@ -1873,7 +1902,7 @@ class Worker:
                 if name in self.modules and isinstance(value, bool)}
 
     def _restore_persisted_flag_overrides(self) -> None:
-        """flag_store(config.json) 에 저장된 `issue_queue.enabled` · `status_metrics.enabled` · 관리형 저장소 허용 토글을 시작 시 되살린다.
+        """flag_store(config.json) 에 저장된 `issue_queue.enabled` · `status_metrics.enabled` · `widget_update.enabled` · 관리형 저장소 허용 토글을 시작 시 되살린다.
 
         호출자가 넘긴 config 사본이 오래됐어도 재시작 후 /flag 로 고른 ON/OFF 를 유지한다.
         config.json 이 없거나 깨졌거나 값이 boolean 이 아니면 아무 것도 바꾸지 않는다.
@@ -1885,8 +1914,10 @@ class Worker:
             return
         value = flag_store.read_flag(doc, flag_store.ISSUE_QUEUE_FLAG_KEY)
         metrics_value = flag_store.read_flag(doc, flag_store.STATUS_METRICS_FLAG_KEY)
+        widget_value = flag_store.read_flag(doc, flag_store.WIDGET_UPDATE_FLAG_KEY)
         repo_values = {key: flag_store.read_flag(doc, key) for key in flag_store.MANAGED_REPO_FLAGS}
         if (not isinstance(value, bool) and not isinstance(metrics_value, bool)
+                and not isinstance(widget_value, bool)
                 and not any(isinstance(v, bool) for v in repo_values.values())):
             return
         base = copy.deepcopy(self._base_config)
@@ -1896,6 +1927,9 @@ class Worker:
         if isinstance(metrics_value, bool):
             for path_tuple in flag_store.resolve_update_paths(base, flag_store.STATUS_METRICS_FLAG_KEY):
                 flag_store.set_path_value(base, path_tuple, metrics_value)
+        if isinstance(widget_value, bool):
+            for path_tuple in flag_store.resolve_update_paths(base, flag_store.WIDGET_UPDATE_FLAG_KEY):
+                flag_store.set_path_value(base, path_tuple, widget_value)
         for key, repo_value in repo_values.items():
             if not isinstance(repo_value, bool):
                 continue
