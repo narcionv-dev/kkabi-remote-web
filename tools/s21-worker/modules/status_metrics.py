@@ -20,6 +20,10 @@
     · 빈 `news` 칸은 무료 공개 한국 뉴스 RSS(기본 연합뉴스·Google 뉴스, 키 불필요)에서
       최신 헤드라인 최대 5개를 `" · "` 한 줄로 채운다(30분 TTL 캐시 · 실패/오프라인 시 빈 문자열 유지).
     · 빈 `schedule` 칸은 선택 `schedule_file`(오늘/내일 휴무일정 JSON)로 채운다(지어낸 일정 없음).
+    · `schedule_file` 이 없으면 `dinner_schedule` 이 `enabled: true`(기본)일 때 명동점 저녁식사 체크
+      공개 페이지(`https://narcionv-dev.github.io/kkabi-office/dinner/`)의 `DEFAULT_SCHEDULE` 에서
+      KST 오늘·내일 `d("off", "early", "memo")` 를 방어적으로 정규식 파싱해 한 줄(`" · "` 항목 구분 · `" | "` 오늘/내일 구분)로 채운다
+      (6시간 TTL 캐시 · 실패·타임아웃·날짜 미존재는 조용히 빈 값 유지 · Worker 400 제어문자 금지 때문에 `\n` 없음).
     · 수동 `ticker_file`/`ticker` 값은 항상 자동 채움보다 우선한다.
 - push 실패(HTTP 오류·타임아웃·URL 거부)는 예외를 삼키고 로그만 남긴다 — 워커를 중단시키지 않는다.
 - 외부 패키지 없음(표준 라이브러리만) · 셸 실행은 `termux-battery-status` 1개뿐 ·
@@ -76,6 +80,20 @@ DEFAULT_NEWS_TIMEOUT_SECONDS = 5
 DEFAULT_NEWS_CACHE_TTL_SECONDS = 1800
 NEWS_SEPARATOR = " · "
 DEFAULT_NEWS_ALLOW_HOSTS: Tuple[str, ...] = ("www.yna.co.kr", "news.google.com")
+# 명동점 저녁식사 체크(공개 GitHub Pages) — DEFAULT_SCHEDULE 의 오늘·내일 휴무·조퇴·메모를 토큰 0원으로 읽는다.
+DEFAULT_DINNER_URL = "https://narcionv-dev.github.io/kkabi-office/dinner/"
+DEFAULT_DINNER_ALLOW_HOSTS: Tuple[str, ...] = ("narcionv-dev.github.io",)
+DEFAULT_DINNER_TIMEOUT_SECONDS = 5
+DEFAULT_DINNER_CACHE_TTL_SECONDS = 21600
+DEFAULT_DINNER_MAX_BYTES = 262144
+MIN_DINNER_MAX_BYTES = 1024
+MAX_DINNER_MAX_BYTES = 1_048_576
+MAX_DINNER_DAYS = 400
+MAX_DINNER_ENTRIES_PER_DAY = 40
+DINNER_NAME_MAX_CHARS = 12
+DINNER_REASON_MAX_CHARS = 24
+DINNER_MEMO_MAX_CHARS = 80
+DINNER_DAY_SEPARATOR = " | "
 DEFAULT_NEWS_FEEDS: Tuple[str, ...] = (
     "https://www.yna.co.kr/rss/news.xml",
     "https://news.google.com/rss?hl=ko&gl=KR&ceid=KR:ko",
@@ -113,6 +131,13 @@ _EXTRA_WORKER_SECRET_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
 _TICKER_CONTROL_PATTERN = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
 _XML_TAG_PATTERN = re.compile(r"<[^>]{0,300}>")
 _SCHEDULE_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# `var DEFAULT_SCHEDULE = {` 블록과 그 안의 `"YYYY-MM-DD": d("off", "early", "memo"),` 줄만 뽑는다(방어적 정규식).
+_DINNER_BLOCK_PATTERN = re.compile(r"DEFAULT_SCHEDULE\s*=\s*\{")
+_DINNER_ENTRY_PATTERN = re.compile(
+    r'"(\d{4}-\d{2}-\d{2})"\s*:\s*d\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\)'
+)
+_DINNER_TIME_PATTERN = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d$")
+_DINNER_NAME_STRIP_PATTERN = re.compile(r"[|·]")
 
 
 def _mask_extra_secrets(text: str) -> str:
@@ -131,6 +156,14 @@ DEFAULTS: Dict[str, Any] = {
     "ticker_file": "",
     "schedule_file": "",
     "max_ticker_chars": DEFAULT_MAX_TICKER_CHARS,
+    "dinner_schedule": {
+        "enabled": True,
+        "url": DEFAULT_DINNER_URL,
+        "allow_hosts": list(DEFAULT_DINNER_ALLOW_HOSTS),
+        "cache_ttl_seconds": DEFAULT_DINNER_CACHE_TTL_SECONDS,
+        "timeout_seconds": DEFAULT_DINNER_TIMEOUT_SECONDS,
+        "max_bytes": DEFAULT_DINNER_MAX_BYTES,
+    },
     "news": {
         "enabled": True,
         "feeds": list(DEFAULT_NEWS_FEEDS),
@@ -158,7 +191,7 @@ _STRING_FIELDS: Tuple[str, ...] = (
     "relay_url", "metrics_path", "ticker_file", "schedule_file", "queue_file", "flags_file",
 )
 
-_DICT_FIELDS: Tuple[str, ...] = ("ticker", "news", "queue", "flags")
+_DICT_FIELDS: Tuple[str, ...] = ("ticker", "news", "dinner_schedule", "queue", "flags")
 
 
 # --------------------------------------------------------------------------- 설정
@@ -199,6 +232,54 @@ def _normalize_news_config(raw: Any) -> Dict[str, Any]:
     return out
 
 
+def _normalize_dinner_config(raw: Any) -> Dict[str, Any]:
+    """`dinner_schedule` 설정을 기본값과 병합하고 범위를 검증한다(모르는 키는 버린다).
+
+    url 은 https + `dinner_schedule.allow_hosts` 에 정확히 등록된 호스트만 허용한다(SSRF 가드는 요청 때 한 번 더).
+    """
+    out: Dict[str, Any] = copy.deepcopy(DEFAULTS["dinner_schedule"])
+    if isinstance(raw, dict):
+        for key in out:
+            if key in raw:
+                out[key] = copy.deepcopy(raw[key])
+    if not isinstance(out.get("enabled"), bool):
+        raise ModuleConfigError("config value must be a boolean: dinner_schedule.enabled")
+    hosts = out.get("allow_hosts")
+    if (not isinstance(hosts, (list, tuple)) or not hosts or len(hosts) > 16
+            or not all(_valid_host_pattern(h) for h in hosts)):
+        raise ModuleConfigError("config value must be a list of hostnames: dinner_schedule.allow_hosts")
+    out["allow_hosts"] = [str(h).strip().lower() for h in hosts]
+    url = out.get("url")
+    if not isinstance(url, str):
+        raise ModuleConfigError("config value must be a string: dinner_schedule.url")
+    url = url.strip()
+    if url:
+        if len(url) > 512 or any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in url):
+            raise ModuleConfigError("config value is invalid: dinner_schedule.url")
+        parsed = urlparse.urlsplit(url)
+        host = (parsed.hostname or "").strip().lower()
+        try:
+            port = parsed.port
+        except ValueError:
+            raise ModuleConfigError("config value is invalid: dinner_schedule.url") from None
+        if (parsed.scheme != "https" or parsed.username is not None or parsed.password is not None
+                or port not in (None, 443) or not host or not HOSTNAME_PATTERN.match(host)):
+            raise ModuleConfigError("config value is invalid: dinner_schedule.url")
+        if host not in out["allow_hosts"]:
+            raise ModuleConfigError(
+                "dinner_schedule.url host must be listed in dinner_schedule.allow_hosts")
+    out["url"] = url
+    for key, minimum, maximum in (
+        ("timeout_seconds", 1, 30),
+        ("cache_ttl_seconds", 0, 86_400),
+        ("max_bytes", MIN_DINNER_MAX_BYTES, MAX_DINNER_MAX_BYTES),
+    ):
+        value = out.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+            raise ModuleConfigError(f"config value out of range: dinner_schedule.{key}")
+    return out
+
+
 def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """modules.status_metrics 설정을 기본값과 병합하고 검증한다(입력 dict 는 변경하지 않는다)."""
     if raw is not None and not isinstance(raw, dict):
@@ -233,6 +314,7 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         raise ModuleConfigError("config value must be a list of hostnames: allow_hosts")
     cfg["allow_hosts"] = [str(h).strip().lower() for h in allow_hosts]
     cfg["news"] = _normalize_news_config(cfg.get("news"))
+    cfg["dinner_schedule"] = _normalize_dinner_config(cfg.get("dinner_schedule"))
     return cfg
 
 
@@ -667,6 +749,184 @@ def read_schedule_entries(schedule_file: Any, base_dir: Any, now_ts: float,
     return {"today": pick(today_key, "today"), "tomorrow": pick(tomorrow_key, "tomorrow")}
 
 
+# --------------------------------------------------------------------------- 저녁식사 휴무 자동
+
+
+def _dinner_plain_text(raw: Any) -> str:
+    """HTML/JS 에서 뽑은 문자열 조각을 제어문자·태그·과잉 공백 없이 정리한다(전부 평문으로 본다)."""
+    if not isinstance(raw, str):
+        return ""
+    text = _TICKER_CONTROL_PATTERN.sub(" ", _XML_TAG_PATTERN.sub(" ", raw))
+    return " ".join(text.split()).strip()
+
+
+def _js_string_unescape(raw: str) -> str:
+    """JS 문자열 리터럴의 최소 이스케이프(`\\\"`·`\\\\`·`\\n` 등)만 풀어낸다."""
+    if "\\" not in raw:
+        return raw
+    return re.sub(r"\\(.)", lambda m: " " if m.group(1) in "ntr" else m.group(1), raw)
+
+
+def _parse_dinner_pairs(raw: Any, name_max: int = DINNER_NAME_MAX_CHARS,
+                        reason_max: int = DINNER_REASON_MAX_CHARS) -> List[Tuple[str, str]]:
+    """`이름:사유,이름:사유` 를 `[(이름, 사유)]` 로 방어적으로 파싱한다(콜론 없는 조각·빈 값은 버림)."""
+    if not isinstance(raw, str) or not raw:
+        return []
+    out: List[Tuple[str, str]] = []
+    seen = set()
+    for piece in raw.split(","):
+        if len(out) >= MAX_DINNER_ENTRIES_PER_DAY:
+            break
+        if ":" not in piece:
+            continue
+        name_raw, reason_raw = piece.split(":", 1)
+        name = _DINNER_NAME_STRIP_PATTERN.sub(" ", _dinner_plain_text(name_raw))
+        name = _dinner_plain_text(name)
+        if name:
+            name = truncate_codepoints(name, name_max).strip()
+        reason = truncate_codepoints(_dinner_plain_text(reason_raw), reason_max).strip()
+        if not name or not reason or name in seen:
+            continue
+        seen.add(name)
+        out.append((name, reason))
+    return out
+
+
+def parse_dinner_schedule(html_text: Any) -> Dict[str, Dict[str, Any]]:
+    """저녁식사 체크 페이지 HTML 의 `DEFAULT_SCHEDULE` 에서 날짜별 `{off, early, memo}` 를 뽑는다.
+
+    - `var DEFAULT_SCHEDULE = { ... };` 블록 안의 `"YYYY-MM-DD": d("off", "early", "memo")` 만 본다.
+    - 실패(블록 없음·깨진 값·비문자열)해도 예외를 올리지 않고 빈 dict/빈 목록만 남긴다(지어내지 않는다).
+    - 사이트의 `computeDay` 와 같게, 쉬는 사람(`off`)은 `early` 에서 제외한다.
+    - 날짜·개수·길이 상한으로 거대하거나 악의적인 페이지도 상한 안에서만 처리한다.
+    """
+    if isinstance(html_text, (bytes, bytearray)):
+        html_text = bytes(html_text).decode("utf-8", errors="replace")
+    if not isinstance(html_text, str) or not html_text:
+        return {}
+    match = _DINNER_BLOCK_PATTERN.search(html_text)
+    if not match:
+        return {}
+    end = html_text.find("};", match.end())
+    if end < 0:
+        return {}
+    block = html_text[match.end():end]
+    out: Dict[str, Dict[str, Any]] = {}
+    for entry in _DINNER_ENTRY_PATTERN.finditer(block):
+        if len(out) >= MAX_DINNER_DAYS:
+            break
+        date_key = entry.group(1)
+        if not _SCHEDULE_DATE_PATTERN.match(date_key):
+            continue
+        off = _parse_dinner_pairs(_js_string_unescape(entry.group(2)))
+        off_names = {name for name, _reason in off}
+        early = [(name, reason) for name, reason in
+                 _parse_dinner_pairs(_js_string_unescape(entry.group(3))) if name not in off_names]
+        memo = truncate_codepoints(
+            _dinner_plain_text(_js_string_unescape(entry.group(4))), DINNER_MEMO_MAX_CHARS).strip()
+        out[date_key] = {"off": off, "early": early, "memo": memo}
+    return out
+
+
+def fetch_dinner_page(dinner_cfg: Any, *, transport: Any = None, resolver: Any = None,
+                      log: Optional[Callable[[str], None]] = None) -> str:
+    """저녁식사 체크 페이지 HTML 을 SSRF 가드(`follow_safe_request`)로만 가져온다.
+
+    허용 호스트 밖·타임아웃·HTTP 오류·크기 초과·비텍스트 응답은 모두 조용히 빈 문자열을 돌려준다.
+    """
+    if not isinstance(dinner_cfg, dict) or not dinner_cfg.get("enabled"):
+        return ""
+    url = str(dinner_cfg.get("url") or "").strip()
+    if not url:
+        return ""
+    allow_hosts = tuple(str(h).strip().lower() for h in (dinner_cfg.get("allow_hosts") or ()) if str(h).strip())
+    try:
+        timeout = float(dinner_cfg.get("timeout_seconds") or DEFAULT_DINNER_TIMEOUT_SECONDS)
+    except (TypeError, ValueError):
+        timeout = float(DEFAULT_DINNER_TIMEOUT_SECONDS)
+    try:
+        max_bytes = int(dinner_cfg.get("max_bytes") or DEFAULT_DINNER_MAX_BYTES)
+    except (TypeError, ValueError):
+        max_bytes = DEFAULT_DINNER_MAX_BYTES
+    max_bytes = max(MIN_DINNER_MAX_BYTES, min(max_bytes, MAX_DINNER_MAX_BYTES))
+
+    def _log(message: str) -> None:
+        if callable(log):
+            log(message)
+
+    try:
+        _, resp = follow_safe_request(
+            url, allow_hosts=allow_hosts or DEFAULT_DINNER_ALLOW_HOSTS, transport=transport,
+            timeout=timeout, max_bytes=max_bytes, resolver=resolver,
+            headers={"Accept": "text/html, application/xhtml+xml;q=0.9, */*;q=0.1"},
+        )
+        status = int(getattr(resp, "status", 0) or 0)
+        if not 200 <= status < 300:
+            _log(f"[WARN] status_metrics: dinner schedule HTTP {status}")
+            return ""
+        body = getattr(resp, "body", b"")
+        if isinstance(body, (bytes, bytearray)):
+            return bytes(body).decode("utf-8", errors="replace")
+        if isinstance(body, str):
+            return body
+        return ""
+    except Exception as exc:
+        _log(f"[WARN] status_metrics: dinner schedule fetch skipped ({type(exc).__name__})")
+        return ""
+
+
+def _dinner_date_label(date_key: str) -> str:
+    """`2027-01-01` → `1/1` (앞자리 0 없이)."""
+    parts = str(date_key).split("-")
+    if len(parts) == 3 and all(part.isdigit() for part in parts):
+        return f"{int(parts[1])}/{int(parts[2])}"
+    return str(date_key)
+
+
+def _dinner_early_label(reason: str) -> str:
+    """사이트의 `earlyLabelOf` 와 같게 `7:30` 같은 시각은 `조기출근` 으로 바꾼다."""
+    if _DINNER_TIME_PATTERN.match(reason):
+        return "조기출근"
+    return reason
+
+
+def _format_dinner_day(prefix: str, date_key: str, day: Dict[str, Any]) -> str:
+    """하루치를 `오늘(1/1) 휴무 승연·가빈 · 현석 경영자회의 · 민균 반차 · 메모 신정` 한 줄 조각으로 만든다."""
+    head = f"{prefix}({_dinner_date_label(date_key)})"
+    off = day.get("off") if isinstance(day.get("off"), list) else []
+    early = day.get("early") if isinstance(day.get("early"), list) else []
+    memo = _dinner_plain_text(day.get("memo"))
+    parts: List[str] = []
+    free_names = [str(name) for name, reason in off if reason == "휴무"]
+    if free_names:
+        parts.append("휴무 " + "·".join(free_names))
+    for name, reason in off:
+        if reason != "휴무":
+            parts.append(f"{name} {reason}")
+    for name, reason in early:
+        parts.append(f"{name} {_dinner_early_label(str(reason))}")
+    if memo:
+        parts.append(f"메모 {memo}")
+    if not parts:
+        return f"{head} 전원 출근"
+    return head + " " + " · ".join(parts)
+
+
+def dinner_schedule_text(schedule_map: Any, now_ts: float) -> str:
+    """파싱해 둔 날짜별 map 에서 KST 오늘·내일만 골라 한 줄 문구로 만든다(없는 날은 조용히 생략)."""
+    if not isinstance(schedule_map, dict) or not schedule_map:
+        return ""
+    today_dt = datetime.fromtimestamp(float(now_ts), tz=KST).date()
+    today_key = today_dt.isoformat()
+    tomorrow_key = (today_dt + timedelta(days=1)).isoformat()
+    pieces: List[str] = []
+    for prefix, date_key in (("오늘", today_key), ("내일", tomorrow_key)):
+        day = schedule_map.get(date_key)
+        if isinstance(day, dict):
+            pieces.append(_format_dinner_day(prefix, date_key, day))
+    return DINNER_DAY_SEPARATOR.join(pieces)
+
+
 def _reject_unsafe_feed_xml(data: bytes) -> None:
     """RSS prolog 의 DOCTYPE 내부 서브셋(ENTITY)·외부 DTD(SYSTEM/PUBLIC) 참조를 거부한다."""
     i = 3 if data[:3] == b"\xef\xbb\xbf" else 0
@@ -798,8 +1058,12 @@ def fetch_news_headlines(news_cfg: Any, *, transport: Any = None, resolver: Any 
 
 def apply_auto_ticker(ticker_source: Any, cfg: Dict[str, Any], *, base_dir: Any, now_ts: float,
                       news_fetcher: Optional[Callable[[Dict[str, Any], float], str]] = None,
+                      dinner_fetcher: Optional[Callable[[Dict[str, Any], float], str]] = None,
                       log: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
-    """수동 ticker 값은 그대로 두고, 빈 news/schedule 칸만 자동으로 채운다."""
+    """수동 ticker 값은 그대로 두고, 빈 news/schedule 칸만 자동으로 채운다.
+
+    schedule 우선순위: 수동 `ticker_file`/`ticker` > 로컬 `schedule_file` > `/dinner/` 자동 fetch.
+    """
     out: Dict[str, Any] = copy.deepcopy(ticker_source) if isinstance(ticker_source, dict) else {}
     for slot in SLOTS:
         if not isinstance(out.get(slot), dict):
@@ -824,6 +1088,19 @@ def apply_auto_ticker(ticker_source: Any, cfg: Dict[str, Any], *, base_dir: Any,
     entries = read_schedule_entries(cfg.get("schedule_file"), base_dir, now_ts, log=log)
     schedule_text = " · ".join(part for part in (entries.get("today", "").strip(),
                                                  entries.get("tomorrow", "").strip()) if part)
+    needs_schedule = any(_is_blank(out[slot].get("schedule")) for slot in SLOTS)
+    want_dinner = bool(not schedule_text and needs_schedule and callable(dinner_fetcher)
+                       and isinstance(cfg.get("dinner_schedule"), dict)
+                       and cfg["dinner_schedule"].get("enabled"))
+    if want_dinner:
+        try:
+            dinner_text = dinner_fetcher(cfg.get("dinner_schedule") or {}, now_ts)
+        except Exception as exc:
+            if callable(log):
+                log(f"[WARN] status_metrics: dinner schedule failed ({type(exc).__name__})")
+            dinner_text = ""
+        if isinstance(dinner_text, str) and dinner_text.strip():
+            schedule_text = dinner_text.strip()
     if schedule_text:
         for slot in SLOTS:
             if _is_blank(out[slot].get("schedule")):
@@ -1022,6 +1299,10 @@ class StatusMetricsModule(BaseModule):
         self._last_result_state: Dict[str, Any] = {}
         self._news_cache_text: Optional[str] = None
         self._news_cache_at: Optional[float] = None
+        # 저녁식사 페이지 캐시는 "파싱한 날짜별 map" 을 둔다 — 자정이 지나도 오늘/내일 선택은 매번 새 KST 날짜로 한다.
+        self._dinner_cache_map: Optional[Dict[str, Any]] = None
+        self._dinner_cache_at: Optional[float] = None
+        self._dinner_cache_url: Optional[str] = None
 
     def _read_battery(self) -> Dict[str, Any]:
         try:
@@ -1054,6 +1335,29 @@ class StatusMetricsModule(BaseModule):
         self._news_cache_text = text
         self._news_cache_at = float(now_ts)
         return text
+
+    def _cached_dinner_schedule(self, dinner_cfg: Dict[str, Any], now_ts: float) -> str:
+        """`/dinner/` 페이지를 6시간 TTL 캐시로 읽어 오늘·내일 한 줄로 돌려준다(실패 결과도 TTL 동안 캐시)."""
+        if not isinstance(dinner_cfg, dict) or not dinner_cfg.get("enabled"):
+            return ""
+        url = str(dinner_cfg.get("url") or "").strip()
+        if not url:
+            return ""
+        ttl = int(dinner_cfg.get("cache_ttl_seconds") or 0)
+        cache_fresh = (
+            self._dinner_cache_map is not None and self._dinner_cache_url == url
+            and self._dinner_cache_at is not None and ttl > 0
+            and 0 <= float(now_ts) - self._dinner_cache_at < ttl
+        )
+        if not cache_fresh:
+            html_text = fetch_dinner_page(dinner_cfg, transport=self.transport,
+                                          resolver=self.resolver, log=self.log)
+            self._dinner_cache_map = parse_dinner_schedule(html_text)
+            if html_text and not self._dinner_cache_map:
+                self.log("[WARN] status_metrics: dinner schedule not found in page")
+            self._dinner_cache_at = float(now_ts)
+            self._dinner_cache_url = url
+        return dinner_schedule_text(self._dinner_cache_map, now_ts)
 
     def _flags_summary(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
         flags: Dict[str, Any] = {}
@@ -1088,7 +1392,8 @@ class StatusMetricsModule(BaseModule):
         ticker_source = load_ticker_source(cfg, self.base_dir, log=self.log)
         ticker_source = apply_auto_ticker(
             ticker_source, cfg, base_dir=self.base_dir, now_ts=now,
-            news_fetcher=self._cached_news, log=self.log,
+            news_fetcher=self._cached_news,
+            dinner_fetcher=self._cached_dinner_schedule, log=self.log,
         )
         ticker = build_ticker(ticker_source, redactor=redactor, max_chars=int(cfg["max_ticker_chars"]))
         payload = build_payload(
