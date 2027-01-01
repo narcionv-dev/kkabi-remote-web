@@ -306,6 +306,80 @@
       "relay_url": "",
       "request_timeout_seconds": 10,
       "allow_hosts": ["workers.dev"]
+    },
+    "geo_audit": {
+      "enabled": false,
+      "interval_seconds": 21600,
+      "format_mode": "compact",
+      "mode": "public",
+      "targets": [
+        {"name": "kkabi-office", "url": "https://narcionv-dev.github.io/kkabi-office/"}
+      ],
+      "allow_hosts": ["narcionv-dev.github.io"],
+      "crawlers": ["GPTBot", "ClaudeBot", "PerplexityBot", "Google-Extended", "CCBot"],
+      "timeout_seconds": 15,
+      "max_redirects": 3,
+      "max_response_bytes": 2000000,
+      "notify_on_initial": true
+    },
+    "winner_watch": {
+      "enabled": false,
+      "interval_seconds": 600,
+      "format_mode": "compact",
+      "targets": [
+        {
+          "name": "example-notice",
+          "url": "https://example.com/notices",
+          "keywords": ["당첨", "발표", "선정"],
+          "allow_hosts": ["example.com"]
+        }
+      ],
+      "keywords": ["당첨", "발표", "선정"],
+      "allow_hosts": ["example.com"],
+      "timeout_seconds": 15,
+      "max_redirects": 3,
+      "max_response_bytes": 2000000,
+      "max_alerts_per_poll": 10,
+      "seen_ttl_seconds": 5184000,
+      "seen_max_entries": 2000,
+      "notify_on_initial": false
+    },
+    "security_scan": {
+      "enabled": false,
+      "interval_seconds": 21600,
+      "format_mode": "compact",
+      "root": "",
+      "paths": [],
+      "ignore_patterns": ["**/test_*.py", "**/fakes.py"],
+      "ignore_rules": [],
+      "allow_nosec": true,
+      "max_file_bytes": 262144,
+      "max_findings": 200,
+      "max_alerts_per_poll": 10,
+      "seen_ttl_seconds": 604800,
+      "seen_max_entries": 2000
+    },
+    "ssl_cert_watch": {
+      "enabled": false,
+      "interval_seconds": 21600,
+      "format_mode": "compact",
+      "targets": [
+        {"name": "example", "host": "example.com", "port": 443}
+      ],
+      "warn_days": [14, 7, 3, 1],
+      "timeout_seconds": 10
+    },
+    "release_watch": {
+      "enabled": false,
+      "interval_seconds": 3600,
+      "format_mode": "compact",
+      "repos": ["narcionv-dev/kkabi-remote-web"],
+      "include_prerelease": false,
+      "use_tags_fallback": true,
+      "notify_on_initial": false,
+      "timeout_seconds": 15,
+      "max_redirects": 3,
+      "max_response_bytes": 262144
     }
   },
   "security": {
