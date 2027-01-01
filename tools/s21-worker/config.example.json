@@ -258,6 +258,14 @@
       "ticker_file": "",
       "schedule_file": "",
       "max_ticker_chars": 360,
+      "dinner_schedule": {
+        "enabled": true,
+        "url": "https://narcionv-dev.github.io/kkabi-office/dinner/",
+        "allow_hosts": ["narcionv-dev.github.io"],
+        "cache_ttl_seconds": 21600,
+        "timeout_seconds": 5,
+        "max_bytes": 262144
+      },
       "news": {
         "enabled": true,
         "feeds": [

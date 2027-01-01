@@ -271,6 +271,7 @@ class StatusWidgetFlagWorkerTests(unittest.TestCase):
         cfg = copy.deepcopy(self.read_config() if config is None else config)
         return Worker(cfg, self.env, self.base, modules={}, config_path=self.config_path,
                       transport=transport, now_fn=lambda: self.now,
+                      resolver=fakes.public_resolver,
                       sleep_fn=lambda s: None, log=self.logs.append)
 
     def test_default_is_false_and_no_repo_added(self):

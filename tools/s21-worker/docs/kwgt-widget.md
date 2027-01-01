@@ -69,7 +69,7 @@ KWGT 수식 `$wg(...)$`는 **URL만 받고 헤더를 붙일 수 없다**(Kustom 
 | `queue.open` `running` `done` `failed` | `1` `0` `12` `2` | s21-task-queue 카운트 |
 | `flags.<이름>` | `true` / `20` | 모듈 on/off·한도 요약(bool/int만) |
 | `ai.provider` `configured` `groq` `openrouter` | `"gemini"` `true` … | AI provider 상태(키 원문 없음) |
-| `ticker.<slot>.title/news/schedule/note` | `"아침"`, `"…"` | 시간대별 위젯 문구(기본 최대 360자 · 뉴스는 헤드라인 5개를 `" · "` 로 이은 한 줄, 비밀값 마스킹됨) |
+| `ticker.<slot>.title/news/schedule/note` | `"아침"`, `"…"` | 시간대별 위젯 문구(기본 최대 360자 · 뉴스는 헤드라인 5개를 `" · "` 로 이은 한 줄, 일정은 `/dinner/` 오늘·내일 휴무를 `" | "` 로 이은 한 줄 · `\n` 없음, 비밀값 마스킹됨) |
 
 ## 4. 수식 예시 (`$wg(...)$`)
 

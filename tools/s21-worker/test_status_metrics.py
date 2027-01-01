@@ -6,6 +6,8 @@
 - termux-battery-status 파싱(정상/실패/명령 없음/타임아웃)과 null 대체
 - 워커 상태(RSS·디스크·로그) · 큐 카운트 · flags(bool/int만) · AI 요약(키 원문 0)
 - ticker 로컬 JSON/설정 읽기 · 길이 제한 · SecretRedactor 이중 마스킹
+- `/dinner/` 휴무 자동: 실제 페이지 HTML 스냅샷 파싱(2027-01-01/01-02 · 조퇴·반차·메모) · 6시간 TTL 캐시 · 수동/schedule_file 우선 ·
+  실패·호스트 거부 시 빈 값 + push 정상 · Worker `metrics.ts` 제어문자·400자 검증 교차 확인
 - payload 8필드 스키마 · 16KB 인코딩 상한
 - push: 성공·HTTP 오류·타임아웃 삼킴(워커 비중단)·토큰/URL 거부 · 토큰 비노출
 - worker.py 배선(기본 비활성 · enabled=true 일 때만 실행)
@@ -737,6 +739,604 @@ class NewsTickerTests(unittest.TestCase):
             self.assertTrue(value)
 
 
+# 2027-01-01 10:57 KST 실제 https://narcionv-dev.github.io/kkabi-office/dinner/ 페이지에서 그대로 떠 온
+# `var DEFAULT_SCHEDULE = { ... };` 블록(2026-12-01~2027-01-31, 62일). 네트워크 없이 실데이터로 파싱을 검증한다.
+DINNER_DEFAULT_SCHEDULE_SNAPSHOT = '''var DEFAULT_SCHEDULE = {
+    "2026-12-01": d("춘옥:휴무,현석:휴무,은찬:휴무,동희:휴무,용준:휴무,도용:결혼연차", "호년:조퇴", ""),
+    "2026-12-02": d("대원:휴무,준호:휴무,종형:휴무,규현:휴무,나현:휴무,민주:휴무,도용:결혼연차", "", ""),
+    "2026-12-03": d("민균:휴무,종원:휴무,석현:휴무,승연:휴무,도용:결혼연차", "지은:조퇴,동희:오전반차,호년:반차", "에어컨청소"),
+    "2026-12-04": d("민균:휴무,호년:휴무,지은:휴무,준섭:휴무,가빈:휴무,도용:결혼연차", "민주:7:30", ""),
+    "2026-12-05": d("나현:휴무,준섭:휴무,현석:휴무,형묵:휴무,가빈:휴무,도용:연차", "은찬:반차,종형:조퇴,승연:조퇴,민주:7:30", ""),
+    "2026-12-06": d("도용:휴무,승연:휴무,동희:휴무,종형:휴무,은찬:휴무,춘옥:휴무", "준호:조퇴,민주:7:30,가빈:7:30", ""),
+    "2026-12-07": d("승연:휴무,도용:휴무,용준:휴무,준호:휴무,규현:휴무,민주:휴무", "대원:조퇴", ""),
+    "2026-12-08": d("대원:휴무,종원:휴무,석현:휴무,형묵:휴무,용준:COO", "", "COO 워크숍 · 디케이수주회"),
+    "2026-12-09": d("현석:휴무,호년:휴무,형묵:휴무,은찬:휴무,춘옥:휴무", "민주:07:30,가빈:07:30", ""),
+    "2026-12-10": d("민균:휴무,종원:휴무,호년:휴무,지은:휴무,준섭:휴무,민주:휴무", "나현:조퇴,가빈:7:30", "까르띠에 담당자 방문"),
+    "2026-12-11": d("종형:휴무,승연:휴무,나현:휴무,동희:휴무,용준:휴무,가빈:연차", "현석:반차(12일→),석현:반차", ""),
+    "2026-12-12": d("준호:휴무,도용:휴무,대원:휴무,동희:휴무,현석:휴무", "규현:조퇴", ""),
+    "2026-12-13": d("규현:휴무,준호:휴무,형묵:휴무,지은:휴무,석현:휴무,춘옥:휴무", "용준:반차,준섭:반차,가빈:반차(4개남음)", ""),
+    "2026-12-14": d("춘옥:휴무,은찬:휴무,승연:휴무,용준:휴무,종원:휴무,민주:휴무", "동희:조퇴,가빈:07:30,규현:반차", ""),
+    "2026-12-15": d("은찬:휴무,동희:휴무,호년:휴무,준섭:휴무,가빈:휴무,현석:경영자회의,규현:병가 시작", "", "경영자회의"),
+    "2026-12-16": d("민균:휴무,현석:휴무,종형:휴무,지은:휴무,나현:휴무,규현:병가", "석현:조퇴,승연:반차", ""),
+    "2026-12-17": d("도용:휴무,석현:휴무,형묵:휴무,대원:휴무,민주:휴무,규현:병가", "가빈:07:30", "홍보미팅"),
+    "2026-12-18": d("종원:휴무,준호:휴무,호년:휴무,동희:휴무,대원:휴무,가빈:휴무,규현:병가", "현석:조퇴", ""),
+    "2026-12-19": d("현석:휴무,준섭:휴무,지은:휴무,승연:휴무,민균:휴무,규현:병가", "용준:조퇴", ""),
+    "2026-12-20": d("용준:휴무,나현:휴무,종형:휴무,지은:휴무,춘옥:휴무,규현:병가", "가빈:07:30,대원:반차,은찬:반차", ""),
+    "2026-12-21": d("대원:휴무,도용:휴무,석현:휴무,형묵:휴무,은찬:휴무,가빈:휴무,규현:병가", "준호:반차", ""),
+    "2026-12-22": d("민균:휴무,용준:휴무,준호:휴무,호년:휴무,승연:휴무,민주:휴무,규현:병가", "", "매장회식 · 하이스터 브랜드 담당자 방문(본사 브랜드)"),
+    "2026-12-23": d("현석:휴무,종원:휴무,동희:휴무,준섭:휴무,종형:휴무,춘옥:휴무,규현:병가", "용준:반차", ""),
+    "2026-12-24": d("석현:휴무,나현:휴무,은찬:휴무,종원:휴무,준혁:휴무,규현:병가", "민균:조퇴", "박나현생일"),
+    "2026-12-25": d("석현:휴무,나현:휴무,도용:휴무,민균:휴무,가빈:휴무,규현:병가", "형묵:조퇴", "성탄절"),
+    "2026-12-26": d("호년:휴무,형묵:휴무,용준:휴무,준섭:휴무,지은:휴무,가빈:휴무,규현:병가", "", ""),
+    "2026-12-27": d("춘옥:휴무,종원:휴무,준호:휴무,종형:휴무,승연:휴무,민주:휴무,규현:병가", "", ""),
+    "2026-12-28": d("대원:휴무,도용:휴무,준호:휴무,동희:휴무,준혁:휴무,현석:연차,규현:병가", "은찬:조퇴", "(도용실장님생일)"),
+    "2026-12-29": d("민균:휴무,현석:휴무,석현:휴무,형묵:휴무,은찬:휴무,규현:병가", "종원:조퇴", ""),
+    "2026-12-30": d("나현:휴무,준섭:휴무,종형:휴무,지은:휴무,가빈:휴무,준혁:휴무,규현:병가", "", ""),
+    "2026-12-31": d("대원:휴무,도용:휴무,호년:휴무,용준:휴무,민주:휴무,지은:연차,규현:병가", "준섭:조퇴", ""),
+    "2027-01-01": d("승연:휴무,가빈:휴무,현석:휴무,호년:휴무,형묵:휴무,도용:휴무", "", "신정"),
+    "2027-01-02": d("현석:휴무,호년:휴무,민주:휴무,춘옥:휴무,동희:휴무,종원:휴무", "", ""),
+    "2027-01-03": d("춘옥:휴무,준호:휴무,민균:휴무,종형:휴무,나현:휴무,준섭:휴무", "", ""),
+    "2027-01-04": d("대원:휴무,준호:휴무,석현:휴무,승연:휴무,은찬:휴무,준혁:휴무", "", ""),
+    "2027-01-05": d("가빈:휴무,현석:휴무,종원:휴무,석현:휴무,형묵:휴무,지은:휴무,규현:휴무", "", ""),
+    "2027-01-06": d("민주:휴무,민균:휴무,승연:휴무,석현:휴무,동희:휴무,도용:휴무", "", "CLM대면"),
+    "2027-01-07": d("대원:휴무,민주:휴무,종형:휴무,지은:휴무,준섭:휴무,준혁:휴무", "", "룩소티카"),
+    "2027-01-08": d("춘옥:휴무,나현:휴무,호년:휴무,준호:휴무,동희:휴무,규현:휴무", "", ""),
+    "2027-01-09": d("민균:휴무,현석:휴무,종원:휴무,지은:휴무,형묵:휴무,준혁:휴무", "준섭:조퇴", ""),
+    "2027-01-10": d("가빈:휴무,은찬:휴무,도용:휴무,석현:휴무,형묵:휴무,승연:휴무", "", ""),
+    "2027-01-11": d("도용:휴무,춘옥:휴무,종원:휴무,종형:휴무,나현:휴무,준섭:휴무", "", ""),
+    "2027-01-12": d("민주:휴무,대원:휴무,호년:휴무,나현:휴무,준호:휴무,용준:COO,규현:휴무", "", "COO회의"),
+    "2027-01-13": d("현석:휴무,종원:대전,석현:휴무,동희:휴무,은찬:휴무,준혁:휴무", "", ""),
+    "2027-01-14": d("대원:휴무,종원:대전,종형:휴무,형묵:휴무,승연:휴무,규현:휴무", "", "케어링수주회"),
+    "2027-01-15": d("가빈:휴무,민균:휴무,도용:휴무,호년:휴무,지은:휴무,나현:휴무,규현:휴무", "", ""),
+    "2027-01-16": d("민주:휴무,춘옥:휴무,종원:휴무,은찬:휴무,석현:휴무,준섭:휴무", "", ""),
+    "2027-01-17": d("준호:휴무,현석:휴무,호년:휴무,동희:휴무,은찬:휴무,준혁:휴무", "", ""),
+    "2027-01-18": d("대원:휴무,춘옥:휴무,승연:휴무,동희:휴무,나현:휴무,준혁:휴무,현석:연차", "", "현석 연차"),
+    "2027-01-19": d("가빈:휴무,종형:휴무,지은:휴무,준섭:휴무,규현:휴무,현석:경영자회의", "민균:반차", "민균 반차 · 경영자회의"),
+    "2027-01-20": d("민균:휴무,준호:휴무,도용:휴무,형묵:휴무,종원:휴무", "", ""),
+    "2027-01-21": d("민균:휴무,민주:휴무,종원:휴무,석현:휴무,지은:휴무,은찬:휴무", "", "봉사활동"),
+    "2027-01-22": d("대원:휴무,승연:휴무,호년:휴무,동희:휴무,나현:휴무,준혁:휴무", "준섭:반차", "반차 이준섭"),
+    "2027-01-23": d("가빈:휴무,춘옥:휴무,현석:휴무,도용:휴무,형묵:휴무,준섭:휴무,규현:휴무", "", ""),
+    "2027-01-24": d("민주:휴무,민균:휴무,지은:휴무,종형:휴무,형묵:휴무,도용:휴무", "", ""),
+    "2027-01-25": d("가빈:휴무,대원:휴무,석현:휴무,준호:휴무,동희:휴무,준혁:휴무", "", ""),
+    "2027-01-26": d("종원:휴무,춘옥:휴무,호년:휴무,나현:휴무,은찬:휴무,규현:휴무", "", ""),
+    "2027-01-27": d("승연:휴무,민균:휴무,현석:휴무,종형:휴무,준섭:휴무,준혁:휴무", "", ""),
+    "2027-01-28": d("가빈:휴무,대원:휴무,준호:휴무,석현:휴무,동희:휴무,도용:휴무", "", ""),
+    "2027-01-29": d("민주:휴무,종원:휴무,준호:휴무,호년:휴무,형묵:휴무,나현:휴무,규현:휴무", "민균:조퇴", ""),
+    "2027-01-30": d("춘옥:휴무,현석:휴무,은찬:휴무,종형:휴무,지은:휴무,준섭:휴무", "", ""),
+    "2027-01-31": d("가빈:휴무,대원:휴무,승연:휴무,종형:휴무,지은:휴무,은찬:휴무", "", "")
+  };'''
+
+
+# --------------------------------------------------------------------------- 저녁식사 /dinner/ 휴무 자동
+
+DINNER_URL = "https://narcionv-dev.github.io/kkabi-office/dinner/"
+DINNER_JAN1_TEXT = ("오늘(1/1) 휴무 승연·가빈·현석·호년·형묵·도용 · 메모 신정 | "
+                    "내일(1/2) 휴무 현석·호년·민주·춘옥·동희·종원")
+
+# worker/src/metrics.ts `validateMetricsPayload` 의 문자열 규칙을 Python 쪽에서 그대로 대조한다.
+_WORKER_CONTROL_RE = sm.re.compile(r"[\x00-\x1f\x7f]")
+_WORKER_CONTROL_CHAR_CLASS = "[\x00-\x1f\x7f]"
+_WORKER_LONE_SURROGATE_RE = sm.re.compile(
+    r"[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]")
+_WORKER_SECRET_RES = (
+    sm.re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    sm.re.compile(r"\bgh[pousr]_[A-Za-z0-9]{10,}\b"),
+    sm.re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    sm.re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    sm.re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+    sm.re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    sm.re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    sm.re.compile(r"\b\d{8,}:[A-Za-z0-9_-]{30,}\b"),
+    sm.re.compile(r"\bBearer\s+(?!\*\*\*)[A-Za-z0-9._~+/=-]{8,}", sm.re.IGNORECASE),
+    sm.re.compile(r"(?:api[_-]?key|access[_-]?token|relay[_-]?token|auth[_-]?token|password|passwd|secret)"
+                  r"\s*[:=]\s*(?!\*\*\*)\S+", sm.re.IGNORECASE),
+    sm.re.compile(r"[?&](?:key|api_key|token|access_token|secret|password)=(?!\*\*\*)[^&\s]+", sm.re.IGNORECASE),
+)
+
+
+def dinner_html(block: str = DINNER_DEFAULT_SCHEDULE_SNAPSHOT) -> bytes:
+    """실제 페이지와 같은 모양(평문 HTML + `<script>` 안 `var DEFAULT_SCHEDULE = {...};`)의 문서."""
+    return ("<!DOCTYPE html><html lang=\"ko\"><head><meta charset=\"UTF-8\">"
+            "<title>명동점 저녁식사 체크</title></head><body><script>\n"
+            "  (function () {\n  function d(off, early, memo) { return { off: off, early: early, memo: memo }; }\n  "
+            + block + "\n  })();\n</script></body></html>").encode("utf-8")
+
+
+def assert_worker_ticker_text(test: unittest.TestCase, text: str, *, max_chars: int = 400) -> None:
+    """Worker `validText` + `containsSecretLikeText` 규칙을 그대로 적용해 통과하는지 확인한다."""
+    test.assertIsInstance(text, str)
+    test.assertLessEqual(sm._utf16_units(text), max_chars, text)
+    test.assertIsNone(_WORKER_CONTROL_RE.search(text), repr(text))
+    test.assertIsNone(_WORKER_LONE_SURROGATE_RE.search(text), repr(text))
+    for pattern in _WORKER_SECRET_RES:
+        test.assertIsNone(pattern.search(text), f"{pattern.pattern} -> {text!r}")
+
+
+class DinnerConfigTests(unittest.TestCase):
+    def test_dinner_defaults_enabled_and_point_to_public_dinner_page(self):
+        cfg = sm.load_module_config({})
+        dinner = cfg["dinner_schedule"]
+        self.assertIs(dinner["enabled"], True)
+        self.assertEqual(dinner["url"], DINNER_URL)
+        self.assertEqual(dinner["allow_hosts"], ["narcionv-dev.github.io"])
+        self.assertEqual(dinner["cache_ttl_seconds"], 21600)
+        self.assertEqual(dinner["timeout_seconds"], 5)
+        self.assertEqual(dinner["max_bytes"], 262144)
+        self.assertEqual(dinner, sm.DEFAULTS["dinner_schedule"])
+
+    def test_unknown_keys_are_dropped_and_blank_url_is_allowed_when_disabled(self):
+        cfg = sm.load_module_config({"dinner_schedule": {"enabled": False, "url": "  ", "unknown": 1}})
+        self.assertIs(cfg["dinner_schedule"]["enabled"], False)
+        self.assertEqual(cfg["dinner_schedule"]["url"], "")
+        self.assertNotIn("unknown", cfg["dinner_schedule"])
+        self.assertEqual(set(cfg["dinner_schedule"]), set(sm.DEFAULTS["dinner_schedule"]))
+
+    def test_invalid_dinner_config_rejected(self):
+        bad_cases = [
+            "x",
+            [],
+            {"enabled": "yes"},
+            {"url": 123},
+            {"url": "http://narcionv-dev.github.io/kkabi-office/dinner/"},
+            {"url": "https://narcionv-dev.github.io@evil.example/kkabi-office/dinner/"},
+            {"url": "https://evil.example/kkabi-office/dinner/"},
+            {"url": "https://sub.narcionv-dev.github.io/kkabi-office/dinner/"},
+            {"url": "https://narcionv-dev.github.io:8443/kkabi-office/dinner/"},
+            {"url": "https://narcionv-dev.github.io/kkabi office/dinner/"},
+            {"allow_hosts": []},
+            {"allow_hosts": ["bad host"]},
+            {"allow_hosts": "narcionv-dev.github.io"},
+            {"timeout_seconds": 0},
+            {"timeout_seconds": 31},
+            {"timeout_seconds": True},
+            {"cache_ttl_seconds": -1},
+            {"cache_ttl_seconds": 86401},
+            {"max_bytes": 1023},
+            {"max_bytes": 1_048_577},
+            {"max_bytes": "262144"},
+        ]
+        for bad in bad_cases:
+            with self.assertRaises(sm.ModuleConfigError, msg=str(bad)):
+                sm.load_module_config({"dinner_schedule": bad})
+
+    def test_config_example_mirrors_dinner_defaults(self):
+        raw = json.loads((HERE / "config.example.json").read_text(encoding="utf-8"))
+        block = raw["modules"]["status_metrics"]["dinner_schedule"]
+        self.assertEqual(sm.load_module_config({"dinner_schedule": block})["dinner_schedule"],
+                         sm.DEFAULTS["dinner_schedule"])
+
+
+class DinnerScheduleParseTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.days = sm.parse_dinner_schedule(dinner_html())
+
+    def test_real_snapshot_parses_all_62_days(self):
+        self.assertEqual(len(self.days), 62)
+        keys = sorted(self.days)
+        self.assertEqual(keys[0], "2026-12-01")
+        self.assertEqual(keys[-1], "2027-01-31")
+        for key, day in self.days.items():
+            self.assertEqual(set(day), {"off", "early", "memo"}, key)
+            self.assertTrue(day["off"], key)
+            for name, reason in day["off"] + day["early"]:
+                self.assertTrue(name and reason, key)
+                self.assertNotIn(":", name, key)
+
+    def test_real_2027_01_01_and_01_02_match_site_data(self):
+        self.assertEqual(self.days["2027-01-01"],
+                         {"off": [("승연", "휴무"), ("가빈", "휴무"), ("현석", "휴무"),
+                                  ("호년", "휴무"), ("형묵", "휴무"), ("도용", "휴무")],
+                          "early": [], "memo": "신정"})
+        self.assertEqual(self.days["2027-01-02"],
+                         {"off": [("현석", "휴무"), ("호년", "휴무"), ("민주", "휴무"),
+                                  ("춘옥", "휴무"), ("동희", "휴무"), ("종원", "휴무")],
+                          "early": [], "memo": ""})
+        self.assertEqual(sm.dinner_schedule_text(self.days, kst_timestamp(2027, 1, 1, 10)),
+                         DINNER_JAN1_TEXT)
+        self.assertEqual(sm.dinner_schedule_text(self.days, kst_timestamp(2027, 1, 2, 0, 0)),
+                         "오늘(1/2) 휴무 현석·호년·민주·춘옥·동희·종원 | "
+                         "내일(1/3) 휴무 춘옥·준호·민균·종형·나현·준섭")
+
+    def test_kst_midnight_boundary_picks_kst_today_not_utc(self):
+        # 2026-12-31 15:00 UTC == 2027-01-01 00:00 KST → 오늘은 1/1.
+        start_of_day = datetime(2026, 12, 31, 15, 0, 0, tzinfo=timezone.utc).timestamp()
+        self.assertEqual(sm.dinner_schedule_text(self.days, start_of_day), DINNER_JAN1_TEXT)
+        # 2027-01-01 23:59:59 KST 도 아직 1/1.
+        self.assertEqual(sm.dinner_schedule_text(self.days, kst_timestamp(2027, 1, 1, 23, 59, 59)),
+                         DINNER_JAN1_TEXT)
+        # 2027-01-01 15:00 UTC == 2027-01-02 00:00 KST → 오늘은 1/2.
+        self.assertTrue(sm.dinner_schedule_text(self.days, kst_timestamp(2027, 1, 2, 0))
+                        .startswith("오늘(1/2) 휴무 현석·호년·민주·춘옥·동희·종원"))
+
+    def test_various_reasons_and_memo_formats(self):
+        # 조퇴·오전반차·반차·7:30(조기출근)·결혼연차·메모
+        self.assertEqual(
+            sm.dinner_schedule_text(self.days, kst_timestamp(2026, 12, 3, 9)),
+            "오늘(12/3) 휴무 민균·종원·석현·승연 · 도용 결혼연차 · 지은 조퇴 · 동희 오전반차 · "
+            "호년 반차 · 메모 에어컨청소 | "
+            "내일(12/4) 휴무 민균·호년·지은·준섭·가빈 · 도용 결혼연차 · 민주 조기출근")
+        # 경영자회의·반차·메모
+        self.assertEqual(
+            sm.dinner_schedule_text(self.days, kst_timestamp(2027, 1, 19, 12)),
+            "오늘(1/19) 휴무 가빈·종형·지은·준섭·규현 · 현석 경영자회의 · 민균 반차 · "
+            "메모 민균 반차 · 경영자회의 | 내일(1/20) 휴무 민균·준호·도용·형묵·종원")
+        # 대전(외근)·COO·긴 메모
+        self.assertEqual(
+            sm.dinner_schedule_text(self.days, kst_timestamp(2027, 1, 13, 0)),
+            "오늘(1/13) 휴무 현석·석현·동희·은찬·준혁 · 종원 대전 | "
+            "내일(1/14) 휴무 대원·종형·형묵·승연·규현 · 종원 대전 · 메모 케어링수주회")
+        self.assertEqual(
+            sm.dinner_schedule_text(self.days, kst_timestamp(2027, 1, 12, 18)),
+            "오늘(1/12) 휴무 민주·대원·호년·나현·준호·규현 · 용준 COO · 메모 COO회의 | "
+            "내일(1/13) 휴무 현석·석현·동희·은찬·준혁 · 종원 대전")
+        self.assertIn("메모 매장회식 · 하이스터 브랜드 담당자 방문(본사 브랜드)",
+                      sm.dinner_schedule_text(self.days, kst_timestamp(2026, 12, 22, 9)))
+
+    def test_missing_date_is_silently_omitted_and_never_invented(self):
+        # 2027-01-31 은 오늘만 있고 2/1 은 페이지에 없다 → 내일은 통째로 생략.
+        self.assertEqual(sm.dinner_schedule_text(self.days, kst_timestamp(2027, 1, 31, 9)),
+                         "오늘(1/31) 휴무 가빈·대원·승연·종형·지은·은찬")
+        # 페이지 범위 밖(2027-02-01)·직전 모두 빈 문자열, 11/30 은 "내일(12/1)" 만 표시.
+        self.assertEqual(sm.dinner_schedule_text(self.days, kst_timestamp(2027, 2, 1, 9)), "")
+        self.assertEqual(sm.dinner_schedule_text(self.days, kst_timestamp(2026, 11, 29, 9)), "")
+        self.assertTrue(sm.dinner_schedule_text(self.days, kst_timestamp(2026, 11, 30, 9)).startswith(
+            "내일(12/1) 휴무 춘옥·현석·은찬·동희·용준 · 도용 결혼연차 · 호년 조퇴"))
+        self.assertEqual(sm.dinner_schedule_text({}, kst_timestamp(2027, 1, 1, 9)), "")
+        self.assertEqual(sm.dinner_schedule_text(None, kst_timestamp(2027, 1, 1, 9)), "")
+
+    def test_day_without_off_or_memo_is_explicit_all_working(self):
+        days = sm.parse_dinner_schedule('var DEFAULT_SCHEDULE = {\n  "2027-01-01": d("", "", "")\n};')
+        self.assertEqual(sm.dinner_schedule_text(days, kst_timestamp(2027, 1, 1, 9)),
+                         "오늘(1/1) 전원 출근")
+
+    def test_missing_block_garbage_or_non_text_returns_empty_without_raising(self):
+        for raw in (None, 123, [], b"", "", "<html>no schedule</html>",
+                    "var DEFAULT_SCHEDULE = {", "DEFAULT_SCHEDULE = { };"):
+            self.assertEqual(sm.parse_dinner_schedule(raw), {}, repr(raw))
+
+    def test_broken_entries_are_skipped_and_valid_ones_kept(self):
+        html = ("var DEFAULT_SCHEDULE = {\n"
+                '  "2027-01-01": d("가나:휴무,콜론없음,다라:휴무,가나:반차,:빈이름,빈사유:", "빈: ", "메모"),\n'
+                '  "2027-01-02": d(unquoted, "", ""),\n'
+                '  "2027-01-03": d("사마:반차", "사마:조퇴,아자:7:30", ""),\n'
+                '  "not-a-date": d("누군가:휴무", "", "")\n};\n')
+        days = sm.parse_dinner_schedule(html)
+        self.assertEqual(set(days), {"2027-01-01", "2027-01-03"})
+        self.assertEqual(days["2027-01-01"]["off"], [("가나", "휴무"), ("다라", "휴무")])
+        self.assertEqual(days["2027-01-01"]["memo"], "메모")
+        # 쉬는 사람은 사이트(computeDay)와 같게 early 에서 빠진다. "7:30" 은 조기출근.
+        self.assertEqual(days["2027-01-03"]["early"], [("아자", "7:30")])
+        self.assertEqual(sm.dinner_schedule_text(days, kst_timestamp(2027, 1, 3, 9)),
+                         "오늘(1/3) 사마 반차 · 아자 조기출근")
+
+    def test_control_chars_and_separator_or_tag_injection_are_stripped(self):
+        html = ('var DEFAULT_SCHEDULE = {\n'
+                '  "2027-01-01": d("가나\x00:휴무,다\n라:휴무,마|바:휴무,사·아:휴무", "", '
+                '"메모\x7f\t정리<script>x</script>"),\n};\n')
+        days = sm.parse_dinner_schedule(html)
+        self.assertEqual([name for name, _ in days["2027-01-01"]["off"]],
+                         ["가나", "다 라", "마 바", "사 아"])
+        text = sm.dinner_schedule_text(days, kst_timestamp(2027, 1, 1, 9))
+        self.assertEqual(text, "오늘(1/1) 휴무 가나·다 라·마 바·사 아 · 메모 메모 정리 x")
+        self.assertIsNone(_WORKER_CONTROL_RE.search(text))
+        self.assertNotIn("<", text)
+        self.assertEqual(text.count("|"), 0)
+
+    def test_oversized_page_is_capped_and_long_names_truncated(self):
+        many = ",".join(f"이름{i}:휴무" for i in range(80))
+        base = datetime(2027, 1, 1)
+        lines = [f'  "{(base + timedelta(days=i)).strftime("%Y-%m-%d")}": d("{many}", "", "")'
+                 for i in range(sm.MAX_DINNER_DAYS + 20)]
+        days = sm.parse_dinner_schedule("var DEFAULT_SCHEDULE = {\n" + ",\n".join(lines) + "\n};")
+        self.assertEqual(len(days), sm.MAX_DINNER_DAYS)
+        first = days["2027-01-01"]["off"]
+        self.assertEqual(len(first), sm.MAX_DINNER_ENTRIES_PER_DAY)
+        self.assertTrue(all(len(name) <= sm.DINNER_NAME_MAX_CHARS for name, _ in first))
+        long_days = sm.parse_dinner_schedule(
+            'var DEFAULT_SCHEDULE = {\n  "2027-01-01": d("' + "가" * 50 + ':휴무", "", "' + "메" * 200 + '")\n};')
+        self.assertEqual([name[:5] for name, _ in long_days["2027-01-01"]["off"]], ["가가가가가"])
+        self.assertTrue(all(len(name) <= sm.DINNER_NAME_MAX_CHARS
+                            for name, _ in long_days["2027-01-01"]["off"]))
+        self.assertEqual(len(long_days["2027-01-01"]["memo"]), sm.DINNER_MEMO_MAX_CHARS)
+
+    def test_real_snapshot_text_is_worker_safe_for_every_day(self):
+        base = datetime(2026, 12, 1)
+        for offset in range(62):
+            now_ts = kst_timestamp(2027 if offset >= 31 else 2026,
+                                   12 if offset < 31 else 1,
+                                   (base + timedelta(days=offset)).day, 10)
+            text = sm.dinner_schedule_text(self.days, now_ts)
+            self.assertTrue(text, offset)
+            self.assertLessEqual(len(text), sm.DEFAULT_MAX_TICKER_CHARS, text)
+            assert_worker_ticker_text(self, text, max_chars=400)
+
+
+class DinnerScheduleTickerTests(unittest.TestCase):
+    """모듈(check/push) 에서 `/dinner/` 페이지를 실제 HTML 스냅샷으로 읽어 ticker.schedule 에 채운다."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.logs = []
+        self.env = {"RELAY_TOKEN": TOKEN, "LLM_API_KEY": "sk-SUPERSECRET0123456789"}
+        self.clock = {"t": kst_timestamp(2027, 1, 1, 10)}
+
+    def resolver(self, host, port):
+        return ["93.184.216.34"]
+
+    def make_module(self, handler, resolver=None):
+        return sm.StatusMetricsModule(
+            self.env, base_dir=self.base,
+            battery_reader=lambda: {"percent": 77, "status": "DISCHARGING", "temperature": 30.2},
+            rss_fn=lambda: 40.0, disk_usage_fn=lambda _p: DiskUsage(2048 * 1024 * 1024),
+            now_fn=lambda: self.clock["t"], log=self.logs.append,
+            transport=RecordingTransport(handler),
+            resolver=self.resolver if resolver is None else resolver,
+        )
+
+    def dinner_handler(self, html_body=None, dinner_error=None, dinner_status=200):
+        def handler(method, url, headers, body, timeout):
+            if url.endswith("/metrics"):
+                return HttpResponse(200, None, {"ok": True})
+            if url == DINNER_URL:
+                if dinner_error is not None:
+                    raise dinner_error
+                return HttpResponse(dinner_status, {"content-type": "text/html; charset=utf-8"},
+                                    dinner_html() if html_body is None else html_body)
+            raise AssertionError(f"unexpected url: {url}")
+        return handler
+
+    def base_config(self, **overrides):
+        cfg = {"enabled": True, "relay_url": RELAY_URL, "news": {"enabled": False}}
+        cfg.update(overrides)
+        return cfg
+
+    def dinner_requests(self, module):
+        return [r for r in module.transport.requests if r["url"] == DINNER_URL]
+
+    def metrics_body(self, module):
+        reqs = [r for r in module.transport.requests if r["url"] == RELAY_URL + "/metrics"]
+        self.assertEqual(len(reqs), 1)
+        return json.loads(reqs[0]["body"].decode("utf-8"))
+
+    def test_dinner_page_fills_every_empty_slot_schedule_as_one_worker_safe_line(self):
+        module = self.make_module(self.dinner_handler())
+        alerts, state = module.check(self.base_config(), {})
+        self.assertEqual(alerts, [])
+        self.assertIs(state["last_push_ok"], True)
+        self.assertEqual(len(module.transport.requests), 2)
+        dinner_req, metrics_req = module.transport.requests
+        self.assertEqual(dinner_req["method"], "GET")
+        self.assertEqual(dinner_req["url"], DINNER_URL)
+        self.assertEqual(dinner_req["timeout"], 5.0)
+        self.assertEqual(metrics_req["method"], "POST")
+        body = self.metrics_body(module)
+        for slot in sm.SLOTS:
+            schedule = body["ticker"][slot]["schedule"]
+            self.assertEqual(schedule, DINNER_JAN1_TEXT, slot)
+            self.assertNotIn("\n", schedule)
+            self.assertLessEqual(len(schedule), sm.DEFAULT_MAX_TICKER_CHARS)
+            assert_worker_ticker_text(self, schedule, max_chars=400)
+        self.assertEqual(body["ticker"]["morning"]["title"], "아침")
+        self.assertEqual(body["ticker"]["day"]["news"], "")
+
+    def test_manual_ticker_schedule_file_and_inline_still_win(self):
+        # 1) ticker.json 이 4슬롯 schedule 을 모두 채우면 /dinner/ 를 아예 부르지 않는다.
+        example = json.loads((HERE / "ticker.example.json").read_text(encoding="utf-8"))
+        (self.base / "ticker.json").write_text(json.dumps(example, ensure_ascii=False), encoding="utf-8")
+        module = self.make_module(self.dinner_handler())
+        payload = module.build_payload_now(self.base_config(ticker_file="ticker.json"))
+        self.assertEqual(self.dinner_requests(module), [])
+        for slot in sm.SLOTS:
+            self.assertEqual(payload["ticker"][slot]["schedule"], example[slot]["schedule"])
+
+        # 2) schedule_file 이 있으면 그 값이 이기고 /dinner/ 는 부르지 않는다.
+        (self.base / "schedule.json").write_text(json.dumps({
+            "today": "오늘 휴무: 가나다", "tomorrow": "내일 휴무: 라마바",
+        }, ensure_ascii=False), encoding="utf-8")
+        (self.base / "partial.json").write_text(json.dumps({
+            "morning": {"schedule": "수동 일정"},
+        }, ensure_ascii=False), encoding="utf-8")
+        module2 = self.make_module(self.dinner_handler())
+        payload2 = module2.build_payload_now(self.base_config(ticker_file="partial.json",
+                                                             schedule_file="schedule.json"))
+        self.assertEqual(self.dinner_requests(module2), [])
+        self.assertEqual(payload2["ticker"]["morning"]["schedule"], "수동 일정")
+        for slot in ("day", "evening", "night"):
+            self.assertEqual(payload2["ticker"][slot]["schedule"],
+                             "오늘 휴무: 가나다 · 내일 휴무: 라마바", slot)
+
+        # 3) 인라인 수동 슬롯만 남기고 나머지 빈 슬롯은 /dinner/ 로 채운다.
+        module3 = self.make_module(self.dinner_handler())
+        payload3 = module3.build_payload_now(self.base_config(
+            ticker={"morning": {"schedule": "인라인 수동"}}))
+        self.assertEqual(len(self.dinner_requests(module3)), 1)
+        self.assertEqual(payload3["ticker"]["morning"]["schedule"], "인라인 수동")
+        for slot in ("day", "evening", "night"):
+            self.assertEqual(payload3["ticker"][slot]["schedule"], DINNER_JAN1_TEXT, slot)
+
+    def test_six_hour_ttl_cache_reuses_page_and_refetches_after_ttl(self):
+        module = self.make_module(self.dinner_handler())
+        cfg = self.base_config()
+        first = module.build_payload_now(cfg)
+        self.assertEqual(first["ticker"]["day"]["schedule"], DINNER_JAN1_TEXT)
+        self.assertEqual(len(self.dinner_requests(module)), 1)
+        self.clock["t"] += 900  # 15분 뒤 push — 캐시 재사용
+        module.build_payload_now(cfg)
+        self.assertEqual(len(self.dinner_requests(module)), 1)
+        self.clock["t"] = kst_timestamp(2027, 1, 1, 10) + 21599
+        module.build_payload_now(cfg)
+        self.assertEqual(len(self.dinner_requests(module)), 1)
+        self.clock["t"] = kst_timestamp(2027, 1, 1, 10) + 21600  # 6시간 TTL 경과 — 재조회
+        module.build_payload_now(cfg)
+        self.assertEqual(len(self.dinner_requests(module)), 2)
+
+    def test_cached_day_map_reselects_today_and_tomorrow_after_midnight(self):
+        module = self.make_module(self.dinner_handler())
+        cfg = self.base_config()
+        self.clock["t"] = kst_timestamp(2027, 1, 1, 23, 0)
+        payload = module.build_payload_now(cfg)
+        self.assertEqual(payload["ticker"]["night"]["schedule"], DINNER_JAN1_TEXT)
+        self.assertEqual(len(self.dinner_requests(module)), 1)
+        # 자정이 지나도 6시간 TTL 안이면 재요청 없이 캐시된 날짜 map 에서 오늘/내일을 다시 고른다.
+        self.clock["t"] = kst_timestamp(2027, 1, 2, 0, 30)
+        payload2 = module.build_payload_now(cfg)
+        self.assertEqual(len(self.dinner_requests(module)), 1)
+        self.assertTrue(payload2["ticker"]["morning"]["schedule"].startswith(
+            "오늘(1/2) 휴무 현석·호년·민주·춘옥·동희·종원 | 내일(1/3) 휴무 춘옥·준호·민균·종형·나현·준섭"))
+
+    def test_fetch_failures_keep_schedule_empty_cache_failure_and_push_still_ok(self):
+        oversized = b"<html>" + b"x" * (sm.DEFAULT_DINNER_MAX_BYTES + 10) + b"</html>"
+        cases = [
+            ("timeout", self.dinner_handler(dinner_error=TimeoutError("slow dinner"))),
+            ("http503", self.dinner_handler(dinner_status=503)),
+            ("garbage", self.dinner_handler(html_body=b"<html>not a schedule</html>")),
+            ("oversized", self.dinner_handler(html_body=oversized)),
+        ]
+        for label, handler in cases:
+            self.logs.clear()
+            module = self.make_module(handler)
+            cfg = self.base_config()
+            alerts, state = module.check(cfg, {})
+            self.assertEqual(alerts, [], label)
+            self.assertIs(state["last_push_ok"], True, label)
+            body = self.metrics_body(module)
+            for slot in sm.SLOTS:
+                self.assertEqual(body["ticker"][slot]["schedule"], "", (label, slot))
+            self.assertEqual(len(self.dinner_requests(module)), 1, label)
+            # 실패 결과도 TTL(6시간) 동안 캐시 — 다음 push 에서 다시 두드리지 않는다.
+            self.clock["t"] += 900
+            module.build_payload_now(cfg)
+            self.assertEqual(len(self.dinner_requests(module)), 1, label)
+            self.clock["t"] = kst_timestamp(2027, 1, 1, 10)
+            self.assertTrue(any("dinner" in line for line in self.logs), label)
+
+    def test_private_ip_resolution_or_redirect_is_blocked_before_transport(self):
+        module = self.make_module(self.dinner_handler(), resolver=lambda host, port: ["10.0.0.5"])
+        payload = module.build_payload_now(self.base_config())
+        self.assertEqual(self.dinner_requests(module), [])
+        for slot in sm.SLOTS:
+            self.assertEqual(payload["ticker"][slot]["schedule"], "")
+        self.assertTrue(any("dinner" in line for line in self.logs))
+
+        # 허용 호스트 밖으로의 리다이렉트도 따라가지 않는다.
+        def redirect_handler(method, url, headers, body, timeout):
+            if url == DINNER_URL:
+                return HttpResponse(302, {"location": "https://evil.example/dinner/"}, b"")
+            raise AssertionError(f"unexpected url: {url}")
+
+        module2 = self.make_module(redirect_handler)
+        payload2 = module2.build_payload_now(self.base_config())
+        self.assertEqual(len(module2.transport.requests), 1)
+        self.assertEqual(payload2["ticker"]["day"]["schedule"], "")
+
+        # 설정 단계에서도 허용 외 호스트·http 는 거부한다.
+        with self.assertRaises(sm.ModuleConfigError):
+            sm.load_module_config({"dinner_schedule": {"url": "https://evil.example/dinner/"}})
+        with self.assertRaises(sm.ModuleConfigError):
+            sm.load_module_config({"dinner_schedule": {"url": "http://narcionv-dev.github.io/kkabi-office/dinner/"}})
+
+    def test_disabled_or_blank_url_skips_fetch(self):
+        for dinner in ({"enabled": False}, {"enabled": True, "url": ""}):
+            module = self.make_module(self.dinner_handler())
+            payload = module.build_payload_now(self.base_config(dinner_schedule=dinner))
+            self.assertEqual(self.dinner_requests(module), [], dinner)
+            for slot in sm.SLOTS:
+                self.assertEqual(payload["ticker"][slot]["schedule"], "", dinner)
+        self.assertEqual(sm.fetch_dinner_page({"enabled": False}), "")
+        self.assertEqual(sm.fetch_dinner_page({"enabled": True, "url": ""}), "")
+        self.assertEqual(sm.fetch_dinner_page(None), "")
+
+    def test_dinner_memo_and_names_are_masked_before_push(self):
+        jwt = ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+               "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")
+        html = ('var DEFAULT_SCHEDULE = {\n'
+                '  "2027-01-01": d("가나:휴무,다라:ghp_ABCDEFGHIJKLMNOPQRSTUVWX", "", '
+                f'"Bearer {TOKEN} 회식 xoxb-1234567890-abcdefghij"),\n'
+                f'  "2027-01-02": d("사마:휴무", "{jwt}:반차", "sk-ABCDEFGHIJKLMNOPQRSTUVWX")\n'
+                '};\n')
+        module = self.make_module(self.dinner_handler(html_body=html.encode("utf-8")))
+        alerts, state = module.check(self.base_config(), {})
+        self.assertIs(state["last_push_ok"], True)
+        body_text = json.dumps(self.metrics_body(module), ensure_ascii=False)
+        for secret in (TOKEN, "ghp_ABCDEFGHIJKLMNOPQRSTUVWX", "xoxb-1234567890-abcdefghij",
+                       jwt, "sk-ABCDEFGHIJKLMNOPQRSTUVWX"):
+            self.assertNotIn(secret, body_text)
+        self.assertIn("***", body_text)
+        for slot in sm.SLOTS:
+            assert_worker_ticker_text(self, self.metrics_body(module)["ticker"][slot]["schedule"])
+
+    def test_dinner_output_matches_worker_metrics_ts_rules(self):
+        worker_src = HERE.parent.parent / "worker" / "src" / "metrics.ts"
+        if not worker_src.exists():
+            self.skipTest("worker/src/metrics.ts not present")
+        source = worker_src.read_text(encoding="utf-8")
+        limit_match = sm.re.search(r"MAX_TICKER_FIELD_CHARS\s*=\s*(\d+)", source)
+        self.assertIsNotNone(limit_match)
+        worker_limit = int(limit_match.group(1))
+        self.assertEqual(worker_limit, 400)
+        control_match = sm.re.search(r"CONTROL_CHAR_PATTERN\s*=\s*/(.+?)/;", source)
+        self.assertIsNotNone(control_match)
+        control = sm.re.compile(control_match.group(1))
+        # Worker 는 \n(0x0a) 도 제어문자로 거부한다 → schedule 은 반드시 한 줄이어야 한다(교차 확인).
+        self.assertTrue(control.search("\n"))
+        self.assertIsNone(control.search(DINNER_JAN1_TEXT))
+        self.assertLessEqual(sm._utf16_units(DINNER_JAN1_TEXT), worker_limit)
+
+        module = self.make_module(self.dinner_handler())
+        module.check(self.base_config(), {})
+        body_bytes = [r for r in module.transport.requests
+                      if r["url"] == RELAY_URL + "/metrics"][0]["body"]
+        self.assertLessEqual(len(body_bytes), sm.MAX_PAYLOAD_BYTES)
+        body = json.loads(body_bytes.decode("utf-8"))
+        for slot in sm.SLOTS:
+            for field in sm.TICKER_FIELDS:
+                text = body["ticker"][slot][field]
+                self.assertIsInstance(text, str)
+                self.assertLessEqual(sm._utf16_units(text), worker_limit)
+                self.assertIsNone(control.search(text), (slot, field))
+                self.assertIsNone(_WORKER_LONE_SURROGATE_RE.search(text), (slot, field))
+                for pattern in _WORKER_SECRET_RES:
+                    self.assertIsNone(pattern.search(text), (slot, field, pattern.pattern))
+
+    def test_apply_auto_ticker_dinner_fetcher_priority_and_exception_safety(self):
+        calls = []
+
+        def fetcher(dinner_cfg, now_ts):
+            calls.append((dinner_cfg.get("url"), now_ts))
+            return "오늘(1/1) 휴무 가나"
+
+        cfg = sm.load_module_config({})
+        out = sm.apply_auto_ticker({}, cfg, base_dir=self.base, now_ts=NOW, dinner_fetcher=fetcher)
+        for slot in sm.SLOTS:
+            self.assertEqual(out[slot]["schedule"], "오늘(1/1) 휴무 가나")
+        self.assertEqual(calls, [(DINNER_URL, NOW)])
+
+        calls.clear()
+        manual = {slot: {"schedule": "수동"} for slot in sm.SLOTS}
+        out2 = sm.apply_auto_ticker(manual, cfg, base_dir=self.base, now_ts=NOW, dinner_fetcher=fetcher)
+        self.assertEqual(calls, [])
+        self.assertEqual(out2["day"]["schedule"], "수동")
+
+        def boom(dinner_cfg, now_ts):
+            raise RuntimeError("boom")
+
+        logs = []
+        out3 = sm.apply_auto_ticker({}, cfg, base_dir=self.base, now_ts=NOW,
+                                    dinner_fetcher=boom, log=logs.append)
+        self.assertEqual(out3["day"].get("schedule", ""), "")
+        self.assertTrue(any("dinner" in line for line in logs))
+
+        # dinner_schedule.enabled=false 면 fetcher 를 아예 부르지 않는다.
+        calls.clear()
+        cfg_off = sm.load_module_config({"dinner_schedule": {"enabled": False}})
+        out4 = sm.apply_auto_ticker({}, cfg_off, base_dir=self.base, now_ts=NOW, dinner_fetcher=fetcher)
+        self.assertEqual(calls, [])
+        self.assertEqual(out4["day"].get("schedule", ""), "")
+
+
 # --------------------------------------------------------------------------- payload·인코딩·마스킹
 
 
@@ -918,8 +1518,9 @@ class ModuleTests(unittest.TestCase):
             "relay_url": RELAY_URL,
             "ticker_file": "ticker.json",
             "queue_file": "queue.json",
-            # 기존 push 계약 테스트는 RSS 자동 채움을 끄고 ticker.json 만 검증한다.
+            # 기존 push 계약 테스트는 RSS·저녁식사 자동 채움을 끄고 ticker.json 만 검증한다.
             "news": {"enabled": False},
+            "dinner_schedule": {"enabled": False},
         }
         cfg.update(overrides)
         return cfg
@@ -1093,7 +1694,8 @@ class RelayUrlFallbackTests(unittest.TestCase):
         module = self.build({"RELAY_URL": "https://relay-env.example.workers.dev",
                              "WORKER_BASE_URL": "https://worker-base.example.workers.dev",
                              "RELAY_TOKEN": TOKEN}, transport)
-        _, state = module.check({"enabled": True, "relay_url": RELAY_URL, "news": {"enabled": False}}, {})
+        _, state = module.check({"enabled": True, "relay_url": RELAY_URL, "news": {"enabled": False},
+                                 "dinner_schedule": {"enabled": False}}, {})
         self.assertTrue(state["last_push_ok"])
         self.assertEqual(transport.requests[0]["url"], RELAY_URL + "/metrics")
 
@@ -1101,7 +1703,8 @@ class RelayUrlFallbackTests(unittest.TestCase):
         transport = RecordingTransport()
         module = self.build({"WORKER_BASE_URL": "  https://worker-base.example.workers.dev/  ",
                              "RELAY_TOKEN": TOKEN}, transport)
-        _, state = module.check({"enabled": True, "news": {"enabled": False}}, {})
+        _, state = module.check({"enabled": True, "news": {"enabled": False},
+                                 "dinner_schedule": {"enabled": False}}, {})
         self.assertTrue(state["last_push_ok"])
         self.assertEqual(len(transport.requests), 1)
         self.assertEqual(transport.requests[0]["url"], "https://worker-base.example.workers.dev/metrics")
@@ -1121,7 +1724,8 @@ class RelayUrlFallbackTests(unittest.TestCase):
         for bad in bad_urls:
             transport = RecordingTransport()
             module = self.build({"WORKER_BASE_URL": bad, "RELAY_TOKEN": TOKEN}, transport)
-            alerts, state = module.check({"enabled": True, "news": {"enabled": False}}, {})
+            alerts, state = module.check({"enabled": True, "news": {"enabled": False},
+                                         "dinner_schedule": {"enabled": False}}, {})
             self.assertEqual(alerts, [])
             self.assertEqual(transport.requests, [], bad)
             self.assertEqual(state["last_error"], "invalid_relay_url", bad)
@@ -1136,13 +1740,15 @@ class RelayUrlFallbackTests(unittest.TestCase):
         module = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev",
                              "RELAY_TOKEN": TOKEN,
                              "KKABI_REMOTE_RELAY_TOKEN": "kkabi-alias-token-0123456789"}, transport)
-        module.check({"enabled": True, "news": {"enabled": False}}, {})
+        module.check({"enabled": True, "news": {"enabled": False},
+                      "dinner_schedule": {"enabled": False}}, {})
         self.assertEqual(transport.requests[0]["headers"]["Authorization"], f"Bearer {TOKEN}")
 
         transport2 = RecordingTransport()
         module2 = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev",
                               "KKABI_REMOTE_RELAY_TOKEN": "kkabi-alias-token-0123456789"}, transport2)
-        _, state2 = module2.check({"enabled": True, "news": {"enabled": False}}, {})
+        _, state2 = module2.check({"enabled": True, "news": {"enabled": False},
+                                   "dinner_schedule": {"enabled": False}}, {})
         self.assertTrue(state2["last_push_ok"])
         self.assertEqual(transport2.requests[0]["headers"]["Authorization"],
                          "Bearer kkabi-alias-token-0123456789")
@@ -1152,7 +1758,8 @@ class RelayUrlFallbackTests(unittest.TestCase):
                     "WORKER_TRIGGER_SECRET", "OPENROUTER_API_KEY"):
             transport3 = RecordingTransport()
             module3 = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev", key: TOKEN}, transport3)
-            _, state3 = module3.check({"enabled": True, "news": {"enabled": False}}, {})
+            _, state3 = module3.check({"enabled": True, "news": {"enabled": False},
+                                       "dinner_schedule": {"enabled": False}}, {})
             self.assertEqual(transport3.requests, [], key)
             self.assertEqual(state3["last_error"], "missing_token", key)
             self.assertIn("token 미설정", module3.digest({"enabled": True})[0])
@@ -1196,7 +1803,8 @@ class RelayUrlFallbackTests(unittest.TestCase):
         transport = RecordingTransport(lambda *a: HttpResponse(401, None, {"ok": False}))
         module3 = self.build({"WORKER_BASE_URL": "https://worker-base.example.workers.dev",
                               "RELAY_TOKEN": TOKEN}, transport)
-        module3.check({"enabled": True, "news": {"enabled": False}}, {})
+        module3.check({"enabled": True, "news": {"enabled": False},
+                       "dinner_schedule": {"enabled": False}}, {})
         self.assertIn("마지막 전송: 실패 (http_401)", module3.digest({"enabled": True})[0])
 
     def test_last_push_text_never_echoes_untrusted_error_or_secret(self):
@@ -1254,7 +1862,8 @@ class WorkerWiringTests(unittest.TestCase):
         self.assertEqual(worker.modules["status_metrics"].base_dir, self.base)
 
     def test_worker_digest_sees_persisted_module_state(self):
-        config = self.write_config({"enabled": True, "interval_seconds": 900, "news": {"enabled": False}})
+        config = self.write_config({"enabled": True, "interval_seconds": 900, "news": {"enabled": False},
+                                    "dinner_schedule": {"enabled": False}})
         transport = RecordingTransport(lambda *a: HttpResponse(200, None, {"ok": True}))
         env = {"WORKER_BASE_URL": RELAY_URL + "/", "RELAY_TOKEN": TOKEN}
         worker = self.make_worker(config, env, transport)
@@ -1266,8 +1875,8 @@ class WorkerWiringTests(unittest.TestCase):
         self.assertNotIn(TOKEN, lines[0])
 
     def test_enabled_module_pushes_once_per_interval(self):
-        config = self.write_config({"enabled": True, "interval_seconds": 900,
-                                    "relay_url": RELAY_URL, "news": {"enabled": False}})
+        config = self.write_config({"enabled": True, "interval_seconds": 900, "relay_url": RELAY_URL,
+                                    "news": {"enabled": False}, "dinner_schedule": {"enabled": False}})
         transport = RecordingTransport(lambda *a: HttpResponse(200, None, {"ok": True}))
         env = {"RELAY_TOKEN": TOKEN}
         worker = self.make_worker(config, env, transport)

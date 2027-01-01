@@ -548,6 +548,14 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
   "ticker_file": "",
   "schedule_file": "",
   "max_ticker_chars": 360,
+  "dinner_schedule": {
+    "enabled": true,
+    "url": "https://narcionv-dev.github.io/kkabi-office/dinner/",
+    "allow_hosts": ["narcionv-dev.github.io"],
+    "cache_ttl_seconds": 21600,
+    "timeout_seconds": 5,
+    "max_bytes": 262144
+  },
   "news": {
     "enabled": true,
     "feeds": [
@@ -585,9 +593,16 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
 - **휴무일정**: `schedule_file`(예: `schedule.example.json`)에 `{"today": "오늘 휴무: (이름)", "tomorrow": "내일 휴무: (이름)"}`
   한 줄 JSON 을 두면 빈 `schedule` 칸에 KST 오늘·내일 일정을 `" · "` 로 채웁니다(날짜 키 `{"2027-01-01": "..."}` 형식도 지원).
   파일이 없거나 비어 있으면 지어내지 않고 빈 값으로 둡니다.
+- **`/dinner/` 휴무 자동 연동**(토큰 0원 · 기본 켜짐): `schedule_file` 이 비어 있으면 `dinner_schedule.enabled: true`(기본)일 때
+  명동점 저녁식사 체크 페이지(`https://narcionv-dev.github.io/kkabi-office/dinner/`) HTML 의 `DEFAULT_SCHEDULE` 에서
+  KST 오늘·내일 `d("off", "early", "memo")` 를 정규식으로 방어적으로 파싱해 `오늘(1/1) 휴무 승연·가빈·… · 메모 신정 | 내일(1/2) 휴무 …`
+  같은 **한 줄**(Worker 400 을 피하려 `\n` 없음 · 400자 상한)로 빈 `schedule` 칸을 채웁니다. 호스트는 `dinner_schedule.allow_hosts` 와
+  `security.follow_safe_request`(SSRF 가드)·타임아웃 5초·응답 256KB 상한으로 검증하고, `cache_ttl_seconds`(기본 21600초 = 6시간) TTL 캐시로
+  묶으며(실패 결과도 캐시 · 자정이 지나면 캐시된 날짜 map 에서 오늘/내일을 다시 고름) 실패·날짜 미존재는 조용히 빈 값으로 둡니다.
+  우선순위는 수동 `ticker_file`/`ticker` → `schedule_file` → `/dinner/` 자동입니다.
 - `slot` 은 KST 기준 `morning` 06~11 · `day` 11~19 · `evening` 19~24 · `night` 00~06 자동 판정.
 - `queue` 카운트는 `queue_file`(JSON: `{"open":0,"running":0,"done":0,"failed":0}`) 또는 인라인 `queue` 에서 읽고,
   `flags` 는 워커 config 의 모듈 on/off·`issue_queue.enabled`·`mini_coder.max_tasks_per_day` 와 `flags_file`/`flags` 를 요약합니다(값 bool/int만).
 - `ai` 는 `LLM_PROVIDER`·`LLM_API_KEY`·`GROQ_API_KEY`·`OPENROUTER_API_KEY` 의 **존재 여부만** 요약하며 키 원문은 넣지 않습니다.
 - KWGT 위젯 수식·Flow 설정은 [`docs/kwgt-widget.md`](docs/kwgt-widget.md), Worker 계약은 `worker/README.md` 를 본다.
-- 테스트: `test_status_metrics.py` (시간대·배터리·sysfs 폴백·뉴스 RSS 파싱/TTL/실패 무시·휴무일정 파일·크기/필드 검증·마스킹·push 실패 비전파·relay URL 폴백·`/digest` 진단·AST 무해성). `/flag` 의 `status_metrics.enabled` 1탭 토글(`flag:7:on|off`)로도 켜고 끌 수 있으며(기본 false · ON 직후 첫 push), 자세한 검증은 `test_flag_status_metrics.py`.
+- 테스트: `test_status_metrics.py` (시간대·배터리·sysfs 폴백·뉴스 RSS 파싱/TTL/실패 무시·휴무일정 파일·`/dinner/` 휴무 자동 파싱/6시간 TTL/실패 무시/Worker 400 교차 검증·크기/필드 검증·마스킹·push 실패 비전파·relay URL 폴백·`/digest` 진단·AST 무해성). `/flag` 의 `status_metrics.enabled` 1탭 토글(`flag:7:on|off`)로도 켜고 끌 수 있으며(기본 false · ON 직후 첫 push), 자세한 검증은 `test_flag_status_metrics.py`.
