@@ -203,7 +203,7 @@ class AiOfficeFlagKeyboardTests(unittest.TestCase):
     def test_ai_office_button_text_and_callback(self):
         keyboard = build_flag_keyboard({AI_OFFICE_FLAG_KEY: False})
         rows = keyboard["inline_keyboard"]
-        self.assertEqual(len(rows), 8)
+        self.assertEqual(len(rows), 9)
         button = rows[5][0]
         self.assertEqual(button["text"], "⚪ ai-office OFF")
         self.assertEqual(button["callback_data"], "flag:5:on")
@@ -404,7 +404,7 @@ class AiOfficeFlagWorkerTests(unittest.TestCase):
         self.assertIn("ai-office", w.mini_coder.settings["allowed_repos"])
 
     def test_forbidden_callback_index_rejected_without_change(self):
-        w = self.make_worker([[callback_update(1, "flag:8:on", cb_id="bad")]])
+        w = self.make_worker([[callback_update(1, "flag:9:on", cb_id="bad")]])
         before = self.config_path.read_bytes()
         self.assertEqual(w.poll_telegram(timeout=0), 1)
         for body in self.world.sends():
