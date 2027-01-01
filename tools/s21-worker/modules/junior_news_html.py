@@ -293,17 +293,18 @@ def _extract_archive_entries(html_text: str) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 def _rewrite_asset_path(val: str) -> str:
-    """`assets/...` 상대 경로만 `../assets/...` 로 바꾼다(중복 변환·외부 URL 금지)."""
+    """루트 정적 자원 상대 경로를 `../...` 로 바꾼다(중복 변환·외부 URL 금지)."""
     raw = val.strip()
     if not raw or raw.startswith(("#", "/", "//", "http://", "https://", "mailto:", "tel:", "data:", "javascript:")):
         return val
     lower = raw.lower()
-    if lower.startswith("../assets/") or lower.startswith("../../"):
+    if lower.startswith("../") or lower.startswith("../../"):
         return val
-    if raw.startswith("./assets/"):
-        return "../" + raw[2:]
-    if raw.startswith("assets/"):
-        return "../" + raw
+    for prefix in ("assets/", "icons/", "manifest.webmanifest", "sw.js"):
+        if lower.startswith("./" + prefix):
+            return "../" + raw[2:]
+        if lower.startswith(prefix):
+            return "../" + raw
     return val
 
 
