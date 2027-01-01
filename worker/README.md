@@ -60,7 +60,7 @@ S21 Termux 의 `status_metrics` 모듈이 15분(900초)마다 최신 지표 1건
   `queue { open, running, done, failed }`(모두 0 이상 정수) ·
   `flags`(키 `^[a-z][a-z0-9_.-]{0,63}$` · 값 bool 또는 정수 · 최대 32개) ·
   `ai { provider:string\|null, configured:bool, groq:bool, openrouter:bool }` ·
-  `ticker { morning, day, evening, night }` 각 `{ title, news, schedule, note }`(200자 이하 문자열, 제어문자 불가).
+  `ticker { morning, day, evening, night }` 각 `{ title, news, schedule, note }`(400자 이하 문자열, 제어문자 불가).
 - `ghp_`·`github_pat_`·`sk-`·`AIza`·`xox`·JWT·텔레그램 봇 토큰·`Bearer …`·`api_key=`·`?token=` 같은
   비밀값 패턴이 문자열에 하나라도 보이면 `400`으로 거부한다(fail-closed). 알려진 필드만 새 객체로 다시 만들어 저장한다.
 - KV put 실패는 `503`으로 알리고 성공을 주장하지 않는다. `GET` KV 오류도 `503`.

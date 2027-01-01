@@ -645,7 +645,7 @@ class SetRelayNextTickPushTests(unittest.TestCase):
         text = w.status_text()
         self.assertEqual(text.count("📊 S21 지표 위젯"), 1)
         self.assertIn("📊 S21 지표 위젯 — 900초마다 POST /metrics · relay_url 설정됨 (RELAY_URL) · "
-                      "token 설정됨 · 마지막 전송: OK (HTTP 200) · 티커 120자", text)
+                      "token 설정됨 · 마지막 전송: OK (HTTP 200) · 티커 360자", text)
         self.assertNotIn(NEW_HOST, text)
         self.assertNotIn(OLD_RELAY_URL, text)
         self.assertNotIn(RELAY_TOKEN, text)

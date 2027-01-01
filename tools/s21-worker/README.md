@@ -546,7 +546,20 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
   "request_timeout_seconds": 10,
   "ticker": {},
   "ticker_file": "",
-  "max_ticker_chars": 120,
+  "schedule_file": "",
+  "max_ticker_chars": 360,
+  "news": {
+    "enabled": true,
+    "feeds": [
+      "https://www.yna.co.kr/rss/news.xml",
+      "https://news.google.com/rss?hl=ko&gl=KR&ceid=KR:ko"
+    ],
+    "allow_hosts": ["www.yna.co.kr", "news.google.com"],
+    "timeout_seconds": 5,
+    "cache_ttl_seconds": 1800,
+    "max_items": 5,
+    "item_max_chars": 60
+  },
   "queue": {},
   "queue_file": "",
   "flags": {},
@@ -561,11 +574,20 @@ Termux 복붙 없이 설정을 바꾸기 위해, 공개 HTTPS URL 의 `remote-co
 - 텔레그램에서 URL 설정: `/setrelay <https://...workers.dev>` — `.env` 에 `RELAY_URL` 한 줄만 0o600 원자 저장(다른 줄 원문 보존)하고 `worker.env`·`status_metrics.env` hot-reload + `state.last_run["status_metrics"]` 예약을 비워 다음 사이클에 곧바로 `POST /metrics` 가 나갑니다. 끝 `/` 와 정확한 `/metrics` 경로만 정규화로 제거하며, 그 외 경로·쿼리·http·`*.workers.dev` 밖 호스트·비 443 포트·userinfo 는 거부하고 `.env` 를 건드리지 않습니다. `config.modules.status_metrics.relay_url` 이 비어 있지 않으면 config 가 우선임을 응답에 표시합니다.
 - `relay_url` 은 **https + `allow_hosts`(기본 `*.workers.dev`)** 만 허용하며 토큰은 `Authorization` 헤더로만 보냅니다.
 - `ticker` 는 `ticker.example.json` 모양의 4슬롯(`morning`·`day`·`evening`·`night`) × `title`·`news`·`schedule`·`note`.
-  `ticker_file`(기본 `base_dir` 기준 상대경로) → 인라인 `ticker` 덮어쓰기 순서로 읽고, 길이 제한(`max_ticker_chars`, 기본 120)과
-  `SecretRedactor` 이중 마스킹을 거칩니다.
+  `ticker_file`(기본 `base_dir` 기준 상대경로) → 인라인 `ticker` 덮어쓰기 순서로 읽고, 길이 제한(`max_ticker_chars`, 기본 360자 · 최대 400자)과
+  `SecretRedactor` 이중 마스킹을 거칩니다. 수동으로 적은 값이 항상 자동 채움보다 우선합니다.
+- **실시간 뉴스 5개 자동 채움**(토큰 0원): `news` 가 `enabled: true`(기본)이면 `news` 칸이 비어 있는 슬롯에만
+  무료 공개 한국 뉴스 RSS(기본 연합뉴스 `www.yna.co.kr/rss/news.xml` → Google 뉴스 `news.google.com`, 키 불필요)에서
+  최신 헤드라인 최대 5개(`max_items`)를 `" · "` 로 이은 한 줄로 채웁니다. 호스트는 `news.allow_hosts` 화이트리스트와
+  `security.follow_safe_request`(SSRF 가드)로 검증하고 타임아웃 5초·응답 512KB 상한·DOCTYPE/ENTITY 거부 XML 파싱을 씁니다.
+  RSS 는 `cache_ttl_seconds`(기본 1800초 = 30분) TTL 캐시로 묶고, 실패·오프라인은 조용히 빈 문자열을 유지하며
+  기존 `POST /metrics` push 는 절대 실패시키지 않습니다. 헤드라인 항목당 `item_max_chars`(기본 60자)로 자릅니다.
+- **휴무일정**: `schedule_file`(예: `schedule.example.json`)에 `{"today": "오늘 휴무: (이름)", "tomorrow": "내일 휴무: (이름)"}`
+  한 줄 JSON 을 두면 빈 `schedule` 칸에 KST 오늘·내일 일정을 `" · "` 로 채웁니다(날짜 키 `{"2027-01-01": "..."}` 형식도 지원).
+  파일이 없거나 비어 있으면 지어내지 않고 빈 값으로 둡니다.
 - `slot` 은 KST 기준 `morning` 06~11 · `day` 11~19 · `evening` 19~24 · `night` 00~06 자동 판정.
 - `queue` 카운트는 `queue_file`(JSON: `{"open":0,"running":0,"done":0,"failed":0}`) 또는 인라인 `queue` 에서 읽고,
   `flags` 는 워커 config 의 모듈 on/off·`issue_queue.enabled`·`mini_coder.max_tasks_per_day` 와 `flags_file`/`flags` 를 요약합니다(값 bool/int만).
 - `ai` 는 `LLM_PROVIDER`·`LLM_API_KEY`·`GROQ_API_KEY`·`OPENROUTER_API_KEY` 의 **존재 여부만** 요약하며 키 원문은 넣지 않습니다.
 - KWGT 위젯 수식·Flow 설정은 [`docs/kwgt-widget.md`](docs/kwgt-widget.md), Worker 계약은 `worker/README.md` 를 본다.
-- 테스트: `test_status_metrics.py` 66개(시간대·배터리·크기/필드 검증·마스킹·push 실패 비전파·relay URL 폴백·`/digest` 진단·AST 무해성). `/flag` 의 `status_metrics.enabled` 1탭 토글(`flag:7:on|off`)로도 켜고 끌 수 있으며(기본 false · ON 직후 첫 push), 자세한 검증은 `test_flag_status_metrics.py`.
+- 테스트: `test_status_metrics.py` (시간대·배터리·sysfs 폴백·뉴스 RSS 파싱/TTL/실패 무시·휴무일정 파일·크기/필드 검증·마스킹·push 실패 비전파·relay URL 폴백·`/digest` 진단·AST 무해성). `/flag` 의 `status_metrics.enabled` 1탭 토글(`flag:7:on|off`)로도 켜고 끌 수 있으며(기본 false · ON 직후 첫 push), 자세한 검증은 `test_flag_status_metrics.py`.

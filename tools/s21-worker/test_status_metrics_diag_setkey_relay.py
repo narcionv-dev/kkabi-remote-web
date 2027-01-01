@@ -145,7 +145,7 @@ class StatusTextDiagTests(unittest.TestCase):
         text = w.status_text()
         self.assertEqual(text.count("📊 S21 지표 위젯"), 1)
         self.assertIn("📊 S21 지표 위젯 — 900초마다 POST /metrics · relay_url 설정됨 (WORKER_BASE_URL) · "
-                      "token 설정됨 · 마지막 전송: OK (HTTP 200) · 티커 120자", text)
+                      "token 설정됨 · 마지막 전송: OK (HTTP 200) · 티커 360자", text)
         # 비밀값·URL 원문은 절대 노출하지 않는다.
         self.assertNotIn(RELAY_TOKEN, text)
         self.assertNotIn(RELAY_TOKEN[:8], text)
@@ -158,7 +158,7 @@ class StatusTextDiagTests(unittest.TestCase):
         text = w.status_text()
         self.assertEqual(text.count("📊 S21 지표 위젯"), 1)
         self.assertIn("📊 S21 지표 위젯 — 900초마다 POST /metrics · relay_url 미설정 · "
-                      "token 미설정 · 마지막 전송: 아직 없음 · 티커 120자", text)
+                      "token 미설정 · 마지막 전송: 아직 없음 · 티커 360자", text)
 
     def test_status_diag_shows_config_source_and_failure_code_without_leaking(self):
         config = make_config({"enabled": True, "interval_seconds": 900, "relay_url": RELAY_URL})
@@ -478,7 +478,7 @@ class SetKeyRelayWorkerWiringTests(unittest.TestCase):
         text = w.status_text()
         self.assertEqual(text.count("📊 S21 지표 위젯"), 1)
         self.assertIn("📊 S21 지표 위젯 — 900초마다 POST /metrics · relay_url 설정됨 (WORKER_BASE_URL) · "
-                      "token 설정됨 · 마지막 전송: OK (HTTP 200) · 티커 120자", text)
+                      "token 설정됨 · 마지막 전송: OK (HTTP 200) · 티커 360자", text)
         self.assertNotIn(RELAY_TOKEN, text)
         self.assertNotIn(RELAY_TOKEN[:8], text)
         self.assertNotIn(RELAY_URL, text)

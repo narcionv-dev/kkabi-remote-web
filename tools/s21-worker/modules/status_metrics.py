@@ -9,33 +9,42 @@
 - payload 필드(Worker `worker/src/metrics.ts` 가 같은 스키마를 엄격 검증):
   - `updated_at` ISO 8601 KST (`+09:00`)
   - `slot` 현재 KST 시각 기준 자동 판정 — morning 06~11 · day 11~19 · evening 19~24 · night 00~06
-  - `device` `battery_pct` · `charging` · `temp_c` (`termux-battery-status` 파서, 미지원 환경은 null)
+  - `device` `battery_pct` · `charging` · `temp_c` (`termux-battery-status` 파서, 미지원 환경은
+    `/sys/class/power_supply/battery` 읽기 전용 폴백, 그래도 없으면 null)
   - `worker` `rss_mb`(worker_health.read_rss_mb 재사용) · `disk_free_mb` · `log_bytes` · `interval_seconds`
   - `queue` `open` · `running` · `done` · `failed` (s21-task-queue 카운트 구조, 로컬 JSON/설정에서 읽기)
   - `flags` 요약 dict (bool/int 값만, 최대 32개)
   - `ai` provider 상태 요약 (`provider`·`configured`·`groq`·`openrouter` — 키 원문 절대 금지)
   - `ticker` 시간대별 문구 4슬롯 × `title`·`news`·`schedule`·`note`
     (로컬 JSON 파일/설정에서 읽기 · 최대 길이 제한 · `SecretRedactor` 이중 마스킹)
+    · 빈 `news` 칸은 무료 공개 한국 뉴스 RSS(기본 연합뉴스·Google 뉴스, 키 불필요)에서
+      최신 헤드라인 최대 5개를 `" · "` 한 줄로 채운다(30분 TTL 캐시 · 실패/오프라인 시 빈 문자열 유지).
+    · 빈 `schedule` 칸은 선택 `schedule_file`(오늘/내일 휴무일정 JSON)로 채운다(지어낸 일정 없음).
+    · 수동 `ticker_file`/`ticker` 값은 항상 자동 채움보다 우선한다.
 - push 실패(HTTP 오류·타임아웃·URL 거부)는 예외를 삼키고 로그만 남긴다 — 워커를 중단시키지 않는다.
 - 외부 패키지 없음(표준 라이브러리만) · 셸 실행은 `termux-battery-status` 1개뿐 ·
   relay_url 은 https + `allow_hosts`(기본 `workers.dev`)만 허용해 토큰이 다른 호스트로 나가지 않는다.
+- RSS 요청도 `news.allow_hosts` 화이트리스트 + `security.follow_safe_request`(SSRF 가드·리다이렉트 검증)
+  + 5초 타임아웃 + 크기 제한으로만 보내고, XML 은 DOCTYPE/ENTITY 를 거부한 뒤 ElementTree 로 파싱한다.
 """
 
 from __future__ import annotations
 
 import copy
+import html
 import ipaddress
 import json
 import math
 import re
 import shutil
 import subprocess
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib import parse as urlparse
 
-from security import UrllibTransport
+from security import UrllibTransport, follow_safe_request
 
 try:
     from .base import BaseModule, ModuleConfigError, ModuleMetadata
@@ -46,7 +55,7 @@ except ImportError:  # pragma: no cover
     from modules.formatting import make_redactor, mask_secrets, truncate_codepoints
     from modules.worker_health import read_rss_mb
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 KST = timezone(timedelta(hours=9))
 DEFAULT_INTERVAL_SECONDS = 900
@@ -54,8 +63,23 @@ METRICS_PATH = "/metrics"
 MAX_PAYLOAD_BYTES = 16 * 1024
 MAX_TICKER_FILE_BYTES = 64 * 1024
 MAX_JSON_FILE_BYTES = 64 * 1024
-DEFAULT_MAX_TICKER_CHARS = 120
-MAX_TICKER_CHARS_LIMIT = 200
+# 뉴스 헤드라인 5개(항목당 60자 + " · " 구분자)가 기본 360자, Worker 상한 400자(UTF-16) 안에 들어간다.
+DEFAULT_MAX_TICKER_CHARS = 360
+MAX_TICKER_CHARS_LIMIT = 400
+MAX_TICKER_UTF16_UNITS = 400
+DEFAULT_SYSFS_BATTERY_DIR = "/sys/class/power_supply/battery"
+MAX_NEWS_FEED_BYTES = 512 * 1024
+MAX_NEWS_FEEDS = 4
+DEFAULT_NEWS_MAX_ITEMS = 5
+DEFAULT_NEWS_ITEM_MAX_CHARS = 60
+DEFAULT_NEWS_TIMEOUT_SECONDS = 5
+DEFAULT_NEWS_CACHE_TTL_SECONDS = 1800
+NEWS_SEPARATOR = " · "
+DEFAULT_NEWS_ALLOW_HOSTS: Tuple[str, ...] = ("www.yna.co.kr", "news.google.com")
+DEFAULT_NEWS_FEEDS: Tuple[str, ...] = (
+    "https://www.yna.co.kr/rss/news.xml",
+    "https://news.google.com/rss?hl=ko&gl=KR&ceid=KR:ko",
+)
 MAX_FLAGS = 32
 MAX_QUEUE_COUNT = 1_000_000
 DEFAULT_ALLOW_HOSTS: Tuple[str, ...] = ("workers.dev",)
@@ -85,6 +109,11 @@ _EXTRA_WORKER_SECRET_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "xox***"),
 )
 
+# Worker `/metrics` 가 거부하는 제어문자(\x00-\x1f, \x7f)와 고아 서로게이트를 공백으로 바꾼다.
+_TICKER_CONTROL_PATTERN = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
+_XML_TAG_PATTERN = re.compile(r"<[^>]{0,300}>")
+_SCHEDULE_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
 
 def _mask_extra_secrets(text: str) -> str:
     out = text
@@ -100,7 +129,17 @@ DEFAULTS: Dict[str, Any] = {
     "request_timeout_seconds": 10,
     "ticker": {},
     "ticker_file": "",
+    "schedule_file": "",
     "max_ticker_chars": DEFAULT_MAX_TICKER_CHARS,
+    "news": {
+        "enabled": True,
+        "feeds": list(DEFAULT_NEWS_FEEDS),
+        "allow_hosts": list(DEFAULT_NEWS_ALLOW_HOSTS),
+        "timeout_seconds": DEFAULT_NEWS_TIMEOUT_SECONDS,
+        "cache_ttl_seconds": DEFAULT_NEWS_CACHE_TTL_SECONDS,
+        "max_items": DEFAULT_NEWS_MAX_ITEMS,
+        "item_max_chars": DEFAULT_NEWS_ITEM_MAX_CHARS,
+    },
     "queue": {},
     "queue_file": "",
     "flags": {},
@@ -116,10 +155,10 @@ _INT_FIELDS: Tuple[Tuple[str, int, Optional[int]], ...] = (
 )
 
 _STRING_FIELDS: Tuple[str, ...] = (
-    "relay_url", "metrics_path", "ticker_file", "queue_file", "flags_file",
+    "relay_url", "metrics_path", "ticker_file", "schedule_file", "queue_file", "flags_file",
 )
 
-_DICT_FIELDS: Tuple[str, ...] = ("ticker", "queue", "flags")
+_DICT_FIELDS: Tuple[str, ...] = ("ticker", "news", "queue", "flags")
 
 
 # --------------------------------------------------------------------------- 설정
@@ -127,6 +166,37 @@ _DICT_FIELDS: Tuple[str, ...] = ("ticker", "queue", "flags")
 
 def _valid_host_pattern(host: Any) -> bool:
     return isinstance(host, str) and bool(HOSTNAME_PATTERN.match(host.strip().lower()))
+
+
+def _normalize_news_config(raw: Any) -> Dict[str, Any]:
+    """`news` 설정을 기본값과 병합하고 범위를 검증한다(모르는 키는 버린다)."""
+    out: Dict[str, Any] = copy.deepcopy(DEFAULTS["news"])
+    if isinstance(raw, dict):
+        for key in out:
+            if key in raw:
+                out[key] = copy.deepcopy(raw[key])
+    if not isinstance(out.get("enabled"), bool):
+        raise ModuleConfigError("config value must be a boolean: news.enabled")
+    feeds = out.get("feeds")
+    if (not isinstance(feeds, (list, tuple)) or len(feeds) > MAX_NEWS_FEEDS
+            or not all(isinstance(feed, str) and feed.strip() for feed in feeds)):
+        raise ModuleConfigError("config value must be a list of feed URLs: news.feeds")
+    out["feeds"] = [str(feed).strip() for feed in feeds]
+    hosts = out.get("allow_hosts")
+    if (not isinstance(hosts, (list, tuple)) or not hosts or len(hosts) > 16
+            or not all(_valid_host_pattern(h) for h in hosts)):
+        raise ModuleConfigError("config value must be a list of hostnames: news.allow_hosts")
+    out["allow_hosts"] = [str(h).strip().lower() for h in hosts]
+    for key, minimum, maximum in (
+        ("timeout_seconds", 1, 30),
+        ("cache_ttl_seconds", 0, 86_400),
+        ("max_items", 1, 10),
+        ("item_max_chars", 10, 120),
+    ):
+        value = out.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+            raise ModuleConfigError(f"config value out of range: news.{key}")
+    return out
 
 
 def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -162,6 +232,7 @@ def load_module_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             or len(allow_hosts) > 16 or not all(_valid_host_pattern(h) for h in allow_hosts)):
         raise ModuleConfigError("config value must be a list of hostnames: allow_hosts")
     cfg["allow_hosts"] = [str(h).strip().lower() for h in allow_hosts]
+    cfg["news"] = _normalize_news_config(cfg.get("news"))
     return cfg
 
 
@@ -239,9 +310,45 @@ def parse_battery_status(raw: Any) -> Dict[str, Any]:
     return out
 
 
+def read_sysfs_battery(base_dir: Any = None) -> Dict[str, Any]:
+    """표준 리눅스/안드로이드 sysfs 배터리 노드 읽기 전용 폴백(없으면 전부 None).
+
+    - `capacity`(0~100) → battery_pct
+    - `status`(Charging/Full/Discharging/Not charging) → charging
+    - `temp`(1/10 ℃ 단위) → temp_c
+    """
+    base = Path(base_dir) if base_dir else Path(DEFAULT_SYSFS_BATTERY_DIR)
+    out = _empty_device()
+    try:
+        capacity = (base / "capacity").read_text(encoding="utf-8", errors="ignore").strip()
+        value = float(capacity)
+        if math.isfinite(value) and 0 <= value <= 100:
+            out["battery_pct"] = int(value) if value.is_integer() else round(value, 1)
+    except (OSError, ValueError):
+        pass
+    try:
+        status = (base / "status").read_text(encoding="utf-8", errors="ignore").strip().lower()
+        if status in ("charging", "full"):
+            out["charging"] = True
+        elif status in ("discharging", "not charging"):
+            out["charging"] = False
+    except OSError:
+        pass
+    try:
+        raw_temp = float((base / "temp").read_text(encoding="utf-8", errors="ignore").strip())
+        temp_c = raw_temp / 10.0
+        if math.isfinite(temp_c) and -50 <= temp_c <= 150:
+            out["temp_c"] = round(temp_c, 1)
+    except (OSError, ValueError):
+        pass
+    return out
+
+
 def read_termux_battery(runner: Optional[Callable[[], Any]] = None, *,
-                        timeout: float = 5.0) -> Dict[str, Any]:
-    """`termux-battery-status` 를 실행해 파싱한다. 명령이 없거나 실패하면 전부 None."""
+                        timeout: float = 5.0,
+                        sysfs_dir: Any = None) -> Dict[str, Any]:
+    """`termux-battery-status` 를 실행해 파싱한다. 명령이 없거나 실패하면 sysfs 폴백, 그래도 없으면 None."""
+    out = _empty_device()
     try:
         if runner is not None:
             raw = runner()
@@ -251,11 +358,18 @@ def read_termux_battery(runner: Optional[Callable[[], Any]] = None, *,
                 timeout=float(timeout), check=False,
             )
             if getattr(proc, "returncode", 1) != 0:
-                return _empty_device()
-            raw = proc.stdout
+                raw = ""
+            else:
+                raw = proc.stdout
+        out = parse_battery_status(raw)
     except Exception:  # 명령 없음·타임아웃·OS 오류 — 모두 null 로 대체
-        return _empty_device()
-    return parse_battery_status(raw)
+        out = _empty_device()
+    if runner is None and out.get("battery_pct") is None:
+        fallback = read_sysfs_battery(sysfs_dir)
+        for key, value in fallback.items():
+            if out.get(key) is None and value is not None:
+                out[key] = value
+    return out
 
 
 def normalize_device(raw: Any) -> Dict[str, Any]:
@@ -446,13 +560,36 @@ def default_ticker() -> Dict[str, Dict[str, str]]:
     }
 
 
+def _utf16_units(text: str) -> int:
+    return len(text.encode("utf-16-le", errors="ignore")) // 2
+
+
+def _truncate_utf16(text: str, max_units: int) -> str:
+    """Worker(JS UTF-16 length) 상한을 넘지 않도록 코드 유닛 단위로만 자른다."""
+    if max_units <= 0:
+        return ""
+    if _utf16_units(text) <= max_units:
+        return text
+    out: List[str] = []
+    total = 0
+    for ch in text:
+        units = 2 if ord(ch) > 0xFFFF else 1
+        if total + units > max_units:
+            break
+        out.append(ch)
+        total += units
+    return "".join(out)
+
+
 def _mask_ticker_text(value: Any, max_chars: int, redactor: Any) -> str:
-    """비밀값 마스킹 → 공백 정리 → 길이 절단 → 다시 마스킹(이중 마스킹)."""
+    """비밀값 마스킹 → 제어문자 제거·공백 정리 → 길이 절단(UTF-16 상한 포함) → 다시 마스킹."""
     if not isinstance(value, str):
         return ""
     masked = _mask_extra_secrets(mask_secrets(value, redactor=redactor))
-    collapsed = " ".join(masked.split())
+    cleaned = _TICKER_CONTROL_PATTERN.sub(" ", masked)
+    collapsed = " ".join(cleaned.split())
     truncated = truncate_codepoints(collapsed, max(0, int(max_chars)))
+    truncated = _truncate_utf16(truncated, MAX_TICKER_UTF16_UNITS)
     return _mask_extra_secrets(redactor.redact(truncated))
 
 
@@ -498,6 +635,200 @@ def load_ticker_source(cfg: Dict[str, Any], base_dir: Any,
     if isinstance(inline, dict):
         raw = _merge_ticker(raw, inline)
     return raw
+
+
+def read_schedule_entries(schedule_file: Any, base_dir: Any, now_ts: float,
+                          log: Optional[Callable[[str], None]] = None) -> Dict[str, str]:
+    """`schedule_file`(JSON)에서 KST 오늘·내일 휴무일정을 읽는다(없으면 빈 문자열).
+
+    허용 두 가지 형식(둘 다 문자열 값):
+    - 날짜 키: `{"2027-01-01": "오늘 휴무: 홍길동", "2027-01-02": "내일 휴무: 김철수"}` (KST 날짜로 자동 선택)
+    - 고정 키: `{"today": "오늘 휴무: 홍길동", "tomorrow": "내일 휴무: 김철수"}`
+    지어낸 일정은 절대 만들지 않는다 — 파일이 없거나 비어 있으면 빈 값이 그대로 남는다.
+    """
+    empty = {"today": "", "tomorrow": ""}
+    if not isinstance(schedule_file, str) or not schedule_file.strip():
+        return empty
+    data = _read_json_object(_resolve_path(base_dir, schedule_file.strip()),
+                             max_bytes=MAX_JSON_FILE_BYTES, log=log, label="schedule_file")
+    if not data:
+        return empty
+    today_dt = datetime.fromtimestamp(float(now_ts), tz=KST).date()
+    today_key = today_dt.isoformat()
+    tomorrow_key = (today_dt + timedelta(days=1)).isoformat()
+
+    def pick(date_key: str, fixed_key: str) -> str:
+        for key in (date_key, fixed_key):
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+
+    return {"today": pick(today_key, "today"), "tomorrow": pick(tomorrow_key, "tomorrow")}
+
+
+def _reject_unsafe_feed_xml(data: bytes) -> None:
+    """RSS prolog 의 DOCTYPE 내부 서브셋(ENTITY)·외부 DTD(SYSTEM/PUBLIC) 참조를 거부한다."""
+    i = 3 if data[:3] == b"\xef\xbb\xbf" else 0
+    n = len(data)
+    while i < n:
+        while i < n and data[i:i + 1] in b" \t\r\n":
+            i += 1
+        if data[i:i + 2] == b"<?":
+            end = data.find(b"?>", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if data[i:i + 4] == b"<!--":
+            end = data.find(b"-->", i + 4)
+            i = n if end < 0 else end + 3
+            continue
+        if data[i:i + 9].upper() == b"<!DOCTYPE":
+            end = data.find(b">", i)
+            doctype = data[i:(n if end < 0 else end + 1)].upper()
+            if (b"[" in doctype or b"<!ENTITY" in doctype
+                    or b"SYSTEM" in doctype or b"PUBLIC" in doctype):
+                raise ValueError("unsafe XML DOCTYPE")
+            return
+        return
+
+
+def _clean_news_title(raw: Any, max_chars: int) -> str:
+    if not isinstance(raw, str):
+        return ""
+    text = html.unescape(_XML_TAG_PATTERN.sub(" ", raw[:1000]))
+    text = _TICKER_CONTROL_PATTERN.sub(" ", text)
+    text = " ".join(text.split()).strip()
+    return truncate_codepoints(text, max_chars).strip()
+
+
+def parse_news_titles(xml_bytes: Any, *, max_items: int = DEFAULT_NEWS_MAX_ITEMS,
+                      item_max_chars: int = DEFAULT_NEWS_ITEM_MAX_CHARS,
+                      max_bytes: int = MAX_NEWS_FEED_BYTES) -> List[str]:
+    """RSS 2.0 / Atom XML 에서 헤드라인 제목만 안전하게 추출한다.
+
+    - 크기 제한 · DOCTYPE/ENTITY 거부 · ElementTree 파싱(외부 엔티티 미해석)
+    - 태그·제어문자 제거, 공백 정리, 항목당 길이 제한, 중복 제거
+    """
+    if not isinstance(xml_bytes, (bytes, bytearray)):
+        raise ValueError("RSS body must be bytes")
+    data = bytes(xml_bytes)
+    if len(data) > max_bytes:
+        raise ValueError("RSS body too large")
+    _reject_unsafe_feed_xml(data)
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise ValueError("RSS XML parse failed") from exc
+
+    raw_titles: List[str] = []
+    if root.tag == "rss" or root.find("channel") is not None:
+        for item in root.findall(".//item"):
+            raw_titles.append(item.findtext("title") or "")
+    else:
+        atom = "{http://www.w3.org/2005/Atom}"
+        for entry in root.iter(atom + "entry"):
+            raw_titles.append(entry.findtext(atom + "title") or "")
+
+    out: List[str] = []
+    seen = set()
+    for raw in raw_titles:
+        if len(out) >= max_items:
+            break
+        title = _clean_news_title(raw, item_max_chars)
+        if not title:
+            continue
+        key = title.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(title)
+    return out
+
+
+def fetch_news_headlines(news_cfg: Any, *, transport: Any = None, resolver: Any = None,
+                         log: Optional[Callable[[str], None]] = None) -> str:
+    """공개 RSS 에서 최신 헤드라인 최대 N개를 모아 `" · "` 한 줄로 돌려준다.
+
+    모든 실패(타임아웃·HTTP 오류·파싱 실패·호스트 거부)는 조용히 건너뛰고 빈 문자열/부분 결과만 돌려준다.
+    """
+    if not isinstance(news_cfg, dict):
+        return ""
+    feeds = news_cfg.get("feeds") or []
+    allow_hosts = tuple(news_cfg.get("allow_hosts") or ())
+    max_items = int(news_cfg.get("max_items") or DEFAULT_NEWS_MAX_ITEMS)
+    item_max_chars = int(news_cfg.get("item_max_chars") or DEFAULT_NEWS_ITEM_MAX_CHARS)
+    timeout = float(news_cfg.get("timeout_seconds") or DEFAULT_NEWS_TIMEOUT_SECONDS)
+
+    def _log(message: str) -> None:
+        if callable(log):
+            log(message)
+
+    collected: List[str] = []
+    seen = set()
+    for feed_url in feeds:
+        if len(collected) >= max_items:
+            break
+        if not isinstance(feed_url, str) or not feed_url.strip():
+            continue
+        try:
+            _, resp = follow_safe_request(
+                feed_url.strip(), allow_hosts=allow_hosts, transport=transport,
+                timeout=timeout, max_bytes=MAX_NEWS_FEED_BYTES, resolver=resolver,
+                headers={"Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1"},
+            )
+            status = int(getattr(resp, "status", 0) or 0)
+            if not 200 <= status < 300:
+                _log(f"[WARN] status_metrics: news feed HTTP {status}")
+                continue
+            titles = parse_news_titles(resp.body, max_items=max_items,
+                                       item_max_chars=item_max_chars)
+        except Exception as exc:
+            _log(f"[WARN] status_metrics: news fetch skipped ({type(exc).__name__})")
+            continue
+        for title in titles:
+            if len(collected) >= max_items:
+                break
+            key = title.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            collected.append(title)
+    return NEWS_SEPARATOR.join(collected)
+
+
+def apply_auto_ticker(ticker_source: Any, cfg: Dict[str, Any], *, base_dir: Any, now_ts: float,
+                      news_fetcher: Optional[Callable[[Dict[str, Any], float], str]] = None,
+                      log: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+    """수동 ticker 값은 그대로 두고, 빈 news/schedule 칸만 자동으로 채운다."""
+    out: Dict[str, Any] = copy.deepcopy(ticker_source) if isinstance(ticker_source, dict) else {}
+    for slot in SLOTS:
+        if not isinstance(out.get(slot), dict):
+            out[slot] = {}
+
+    def _is_blank(value: Any) -> bool:
+        return not (isinstance(value, str) and value.strip())
+
+    needs_news = any(_is_blank(out[slot].get("news")) for slot in SLOTS)
+    if needs_news and callable(news_fetcher):
+        try:
+            news_text = news_fetcher(cfg.get("news") or {}, now_ts)
+        except Exception as exc:
+            if callable(log):
+                log(f"[WARN] status_metrics: news fetch failed ({type(exc).__name__})")
+            news_text = ""
+        if isinstance(news_text, str) and news_text.strip():
+            for slot in SLOTS:
+                if _is_blank(out[slot].get("news")):
+                    out[slot]["news"] = news_text.strip()
+
+    entries = read_schedule_entries(cfg.get("schedule_file"), base_dir, now_ts, log=log)
+    schedule_text = " · ".join(part for part in (entries.get("today", "").strip(),
+                                                 entries.get("tomorrow", "").strip()) if part)
+    if schedule_text:
+        for slot in SLOTS:
+            if _is_blank(out[slot].get("schedule")):
+                out[slot]["schedule"] = schedule_text
+    return out
 
 
 # --------------------------------------------------------------------------- payload
@@ -689,6 +1020,8 @@ class StatusMetricsModule(BaseModule):
         self._disk_usage_fn = disk_usage_fn
         self._state_provider = state_provider
         self._last_result_state: Dict[str, Any] = {}
+        self._news_cache_text: Optional[str] = None
+        self._news_cache_at: Optional[float] = None
 
     def _read_battery(self) -> Dict[str, Any]:
         try:
@@ -707,6 +1040,20 @@ class StatusMetricsModule(BaseModule):
             self.log(f"[WARN] status_metrics: rss read failed ({type(exc).__name__})")
             return None
         return _optional_number(value, maximum=10_000_000)
+
+    def _cached_news(self, news_cfg: Dict[str, Any], now_ts: float) -> str:
+        """RSS 헤드라인을 TTL 캐시와 함께 읽는다(기본 30분 · 실패 결과도 TTL 동안 캐시해 매 push 마다 두드리지 않는다)."""
+        if not isinstance(news_cfg, dict) or not news_cfg.get("enabled"):
+            return ""
+        ttl = int(news_cfg.get("cache_ttl_seconds") or 0)
+        if (self._news_cache_text is not None and self._news_cache_at is not None
+                and ttl > 0 and 0 <= float(now_ts) - self._news_cache_at < ttl):
+            return self._news_cache_text
+        text = fetch_news_headlines(news_cfg, transport=self.transport,
+                                    resolver=self.resolver, log=self.log)
+        self._news_cache_text = text
+        self._news_cache_at = float(now_ts)
+        return text
 
     def _flags_summary(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
         flags: Dict[str, Any] = {}
@@ -739,6 +1086,10 @@ class StatusMetricsModule(BaseModule):
         flags = self._flags_summary(cfg)
         ai = build_ai_summary(self.env)
         ticker_source = load_ticker_source(cfg, self.base_dir, log=self.log)
+        ticker_source = apply_auto_ticker(
+            ticker_source, cfg, base_dir=self.base_dir, now_ts=now,
+            news_fetcher=self._cached_news, log=self.log,
+        )
         ticker = build_ticker(ticker_source, redactor=redactor, max_chars=int(cfg["max_ticker_chars"]))
         payload = build_payload(
             now=now, device=device, worker=worker, queue=queue, flags=flags, ai=ai, ticker=ticker,

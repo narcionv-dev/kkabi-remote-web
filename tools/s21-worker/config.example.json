@@ -256,7 +256,20 @@
       "request_timeout_seconds": 10,
       "ticker": {},
       "ticker_file": "",
-      "max_ticker_chars": 120,
+      "schedule_file": "",
+      "max_ticker_chars": 360,
+      "news": {
+        "enabled": true,
+        "feeds": [
+          "https://www.yna.co.kr/rss/news.xml",
+          "https://news.google.com/rss?hl=ko&gl=KR&ceid=KR:ko"
+        ],
+        "allow_hosts": ["www.yna.co.kr", "news.google.com"],
+        "timeout_seconds": 5,
+        "cache_ttl_seconds": 1800,
+        "max_items": 5,
+        "item_max_chars": 60
+      },
       "queue": {},
       "queue_file": "",
       "flags": {},
