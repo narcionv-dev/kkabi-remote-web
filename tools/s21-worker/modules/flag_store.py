@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """modules/flag_store.py — 텔레그램 `/flag` 안전 플래그 저장소.
 
-- **명시적 allowlist 의 boolean 플래그 9종만** 조회·변경할 수 있다.
+- **명시적 allowlist 의 boolean 플래그 13종만** 조회·변경할 수 있다.
   - `junior_news.html_enabled`        → `modules.junior_news.html_enabled`
   - `junior_news.dry_run`             → `modules.junior_news.dry_run`
   - `giveaway_watch.enabled`          → `modules.giveaway_watch.enabled`
@@ -16,6 +16,14 @@
     ON 이면 15분 지표 위젯 모듈(`modules/status_metrics.py`)이 즉시 첫 `POST /metrics` 를 보낸다)
   - `widget_update.enabled`           → `modules.widget_update.enabled` (기본 false ·
     ON 이면 60초 위젯 원격 업데이트 폴링(`modules/widget_update.py`)이 즉시 다음 사이클부터 폴링한다)
+  - `geo_audit.enabled`               → `modules.geo_audit.enabled` (기본 false ·
+    ON 이면 GEO/SEO 감사(`modules/geo_audit.py`)가 다음 사이클부터 즉시 실행된다)
+  - `release_watch.enabled`           → `modules.release_watch.enabled` (기본 false ·
+    ON 이면 GitHub 릴리스 감시(`modules/release_watch.py`)가 다음 사이클부터 즉시 실행된다)
+  - `ssl_cert_watch.enabled`          → `modules.ssl_cert_watch.enabled` (기본 false ·
+    ON 이면 HTTPS 인증서 만료 감시(`modules/ssl_cert_watch.py`)가 다음 사이클부터 즉시 실행된다)
+  - `security_scan.enabled`           → `modules.security_scan.enabled` (기본 false ·
+    ON 이면 시크릿·위험 패턴 스캔(`modules/security_scan.py`)이 다음 사이클부터 즉시 실행된다)
 - 숫자 플래그 `mini_coder.max_tasks_per_day` (1탭 5↔20 토글)만 별도 allowlist 로 변경할 수 있다.
   값은 아래 허용 상수 `LIMIT_VALUES = (5, 20)` 만 가능 — 그 밖의 숫자 입력은 전부 거부한다.
 - `auto_merge` · `allowed_repos` · `allow_hosts` · `telegram` · API 키·토큰·경로·명령어·비밀값·
@@ -53,8 +61,19 @@ STATUS_METRICS_FLAG_KEY = "status_metrics.enabled"
 # 위젯 1탭 원격 업데이트 ON/OFF — config.json `modules.widget_update.enabled` (기본 false · opt-in).
 # ON 이면 런타임에서 스케줄을 비워 60초 대기 없이 다음 사이클에 첫 폴링이 나간다.
 WIDGET_UPDATE_FLAG_KEY = "widget_update.enabled"
+# 신규 독립 모듈 4종 1탭 ON/OFF — config.json `modules.<name>.enabled` (기본 false · opt-in).
+# 기존 9종(index 0..8) 순서는 그대로 두고 새 키는 맨 끝(index 9..12)에만 붙인다.
+GEO_AUDIT_FLAG_KEY = "geo_audit.enabled"
+RELEASE_WATCH_FLAG_KEY = "release_watch.enabled"
+SSL_CERT_WATCH_FLAG_KEY = "ssl_cert_watch.enabled"
+SECURITY_SCAN_FLAG_KEY = "security_scan.enabled"
+OPTIN_MODULE_FLAG_KEYS: Tuple[str, ...] = (
+    GEO_AUDIT_FLAG_KEY, RELEASE_WATCH_FLAG_KEY, SSL_CERT_WATCH_FLAG_KEY, SECURITY_SCAN_FLAG_KEY,
+)
 # 미설정(None)도 기본 false 로 보는 키 — 버튼 라벨 ⚪ OFF · `read_flag` 원문은 그대로 None.
-DEFAULT_FALSE_FLAGS: Tuple[str, ...] = (STATUS_METRICS_FLAG_KEY, WIDGET_UPDATE_FLAG_KEY)
+DEFAULT_FALSE_FLAGS: Tuple[str, ...] = (
+    STATUS_METRICS_FLAG_KEY, WIDGET_UPDATE_FLAG_KEY, *OPTIN_MODULE_FLAG_KEYS,
+)
 # 관리형 저장소 토글 키 → (allowed_repos alias, repo). 여기의 키는 미설정도 기본 false 로 본다.
 MANAGED_REPO_FLAGS: Dict[str, Tuple[str, str]] = {
     AI_OFFICE_FLAG_KEY: (AI_OFFICE_ALIAS, AI_OFFICE_REPO),
@@ -74,8 +93,13 @@ FLAG_ALLOWLIST: Dict[str, Tuple[str, ...]] = {
     STATUS_WIDGET_FLAG_KEY: ("mini_coder", "allow_status_widget"),
     # S21 지표 위젯 토글 — 기존 7종(index 0..6) 순서는 그대로, index 7.
     STATUS_METRICS_FLAG_KEY: ("modules", "status_metrics", "enabled"),
-    # 위젯 원격 업데이트 토글 — 기존 8종(index 0..7) 순서는 그대로, 새 키는 맨 끝(index 8).
+    # 위젯 원격 업데이트 토글 — 기존 8종(index 0..7) 순서는 그대로, index 8.
     WIDGET_UPDATE_FLAG_KEY: ("modules", "widget_update", "enabled"),
+    # 신규 독립 모듈 4종 토글 — 기존 9종(index 0..8) 순서는 그대로, 새 키는 맨 끝(index 9..12).
+    GEO_AUDIT_FLAG_KEY: ("modules", "geo_audit", "enabled"),
+    RELEASE_WATCH_FLAG_KEY: ("modules", "release_watch", "enabled"),
+    SSL_CERT_WATCH_FLAG_KEY: ("modules", "ssl_cert_watch", "enabled"),
+    SECURITY_SCAN_FLAG_KEY: ("modules", "security_scan", "enabled"),
 }
 # 예전 배치 경로 — config 에 이미 존재할 때만 같이 읽고 같이 갱신한다(없는 경로는 새로 만들지 않음).
 FLAG_LEGACY_PATHS: Dict[str, Tuple[str, ...]] = {

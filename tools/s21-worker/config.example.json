@@ -313,14 +313,15 @@
       "format_mode": "compact",
       "mode": "public",
       "targets": [
-        {"name": "kkabi-office", "url": "https://narcionv-dev.github.io/kkabi-office/"}
+        {"name": "kkabi-office", "url": "https://narcionv-dev.github.io/kkabi-office/"},
+        {"name": "option-pro", "url": "https://narcion-spec.github.io/option-pro/"}
       ],
-      "allow_hosts": ["narcionv-dev.github.io"],
+      "allow_hosts": ["narcionv-dev.github.io", "narcion-spec.github.io"],
       "crawlers": ["GPTBot", "ClaudeBot", "PerplexityBot", "Google-Extended", "CCBot"],
       "timeout_seconds": 15,
       "max_redirects": 3,
       "max_response_bytes": 2000000,
-      "notify_on_initial": true
+      "notify_on_initial": false
     },
     "winner_watch": {
       "enabled": false,
@@ -348,7 +349,7 @@
       "enabled": false,
       "interval_seconds": 21600,
       "format_mode": "compact",
-      "root": "",
+      "root": ".",
       "paths": [],
       "ignore_patterns": ["**/test_*.py", "**/fakes.py"],
       "ignore_rules": [],
@@ -364,7 +365,9 @@
       "interval_seconds": 21600,
       "format_mode": "compact",
       "targets": [
-        {"name": "example", "host": "example.com", "port": 443}
+        {"name": "option-pro", "host": "narcion-spec.github.io", "port": 443},
+        {"name": "kkabi-office", "host": "narcionv-dev.github.io", "port": 443},
+        {"name": "relay-worker", "host": "kkabi-remote-web-relay-kkaba.narcionv.workers.dev", "port": 443}
       ],
       "warn_days": [14, 7, 3, 1],
       "timeout_seconds": 10
@@ -373,7 +376,7 @@
       "enabled": false,
       "interval_seconds": 3600,
       "format_mode": "compact",
-      "repos": ["narcionv-dev/kkabi-remote-web"],
+      "repos": ["narcionv-dev/kkabi-remote-web", "narcionv-dev/kkabi-status-widget-android"],
       "include_prerelease": false,
       "use_tags_fallback": true,
       "notify_on_initial": false,

@@ -134,8 +134,8 @@ class WidgetUpdateFlagStoreTests(unittest.TestCase):
         self.assertEqual(WIDGET_UPDATE_FLAG_KEY, "widget_update.enabled")
         self.assertEqual(FLAG_ALLOWLIST[WIDGET_UPDATE_FLAG_KEY],
                          ("modules", "widget_update", "enabled"))
-        # 기존 8종(index 0..7) 순서 그대로 · 새 키는 맨 끝(index 8)
-        self.assertEqual(len(FLAG_KEYS), 9)
+        # 기존 8종(index 0..7) 순서 그대로 · widget_update 는 index 8 (뒤에 신규 4종 index 9..12)
+        self.assertEqual(len(FLAG_KEYS), 13)
         self.assertEqual(FLAG_KEYS.index(WIDGET_UPDATE_FLAG_KEY), 8)
         expected_prefix = (
             "junior_news.html_enabled", "junior_news.dry_run", "giveaway_watch.enabled",
@@ -218,7 +218,7 @@ class WidgetUpdateFlagKeyboardTests(unittest.TestCase):
     def test_widget_update_button_text_and_callback(self):
         keyboard = build_flag_keyboard({WIDGET_UPDATE_FLAG_KEY: False})
         rows = keyboard["inline_keyboard"]
-        self.assertEqual(len(rows), 9)
+        self.assertEqual(len(rows), 13)
         button = rows[8][0]
         self.assertEqual(button["text"], "⚪ 원격 업데이트 OFF")
         self.assertEqual(button["callback_data"], "flag:8:on")
@@ -246,7 +246,9 @@ class WidgetUpdateFlagKeyboardTests(unittest.TestCase):
         self.assertEqual(parse_flag_callback("flag:0:on"), ("junior_news.html_enabled", "on"))
 
     def test_index_9_and_out_of_range_rejected(self):
-        for bad in ("flag:9:on", "flag:9:off", "flag:10:on", "flag:8:maybe", "flag:8:toggle",
+        for bad in ("flag:13:on", "flag:13:off", "flag:14:on", "flag:12:maybe", "flag:12:toggle",
+                    "flag:9:maybe", "flag:9:toggle", "flag:10:toggle", "flag:11:toggle",
+                    "flag:8:maybe", "flag:8:toggle",
                     "flag:8:ON", "flag:08:on", "flag:8:on:extra"):
             with self.subTest(bad=bad):
                 self.assertIsNone(parse_flag_callback(bad))
@@ -298,7 +300,7 @@ class WidgetUpdateFlagWorkerTests(unittest.TestCase):
                       False)
         listing = w._flag_list_text()
         self.assertIn("widget_update.enabled = off", listing)
-        self.assertIn("9종", listing)
+        self.assertIn("13종", listing)
         self.assertEqual(self.world.polls, [])
 
     def test_missing_key_in_config_also_defaults_to_false(self):
@@ -461,7 +463,7 @@ class WidgetUpdateFlagWorkerTests(unittest.TestCase):
         self.assertEqual(self.world.sends(), [])
         self.assertEqual(self.config_path.read_bytes(), before)
 
-        w2 = self.make_worker([[callback_update(1, "flag:9:on", cb_id="bad")]])
+        w2 = self.make_worker([[callback_update(1, "flag:13:on", cb_id="bad")]])
         before2 = self.config_path.read_bytes()
         self.assertEqual(w2.poll_telegram(timeout=0), 1)
         for body in self.world.sends():

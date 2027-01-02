@@ -219,7 +219,7 @@ class StatusWidgetFlagKeyboardTests(unittest.TestCase):
     def test_status_widget_button_text_and_callback(self):
         keyboard = build_flag_keyboard({STATUS_WIDGET_FLAG_KEY: False})
         rows = keyboard["inline_keyboard"]
-        self.assertEqual(len(rows), 9)
+        self.assertEqual(len(rows), 13)
         button = rows[6][0]
         self.assertEqual(button["text"], "⚪ status-widget OFF")
         self.assertEqual(button["callback_data"], "flag:6:on")
@@ -455,7 +455,7 @@ class StatusWidgetFlagWorkerTests(unittest.TestCase):
         self.assertIn("status-widget", w.mini_coder.settings["allowed_repos"])
 
     def test_forbidden_callback_index_rejected_without_change(self):
-        w = self.make_worker([[callback_update(1, "flag:9:on", cb_id="bad")]])
+        w = self.make_worker([[callback_update(1, "flag:13:on", cb_id="bad")]])
         before = self.config_path.read_bytes()
         self.assertEqual(w.poll_telegram(timeout=0), 1)
         for body in self.world.sends():
