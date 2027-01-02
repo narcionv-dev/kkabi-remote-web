@@ -667,3 +667,26 @@ S26 Ultra 홈 화면 위젯이 Worker `POST /widget/update-apply` 로 넣은 고
   (기본 false · ON 직후 첫 폴링이 다음 사이클에 바로 나감 · 재시작 시 config.json 값 복원), 자세한 검증은 `test_flag_widget_update.py`.
 - 테스트: `test_widget_update.py` (설정 기본값·`config.example.json` 미러·폴링 204/200/오류/타임아웃·apply 호출 조건·
   비활성 무동작·토큰/URL 비노출·`worker.py` 배선·`self_update` 연동·AST 무해성).
+
+## 17. 신규 선택 모듈 5종 (`geo_audit` · `winner_watch` · `security_scan` · `ssl_cert_watch` · `release_watch` — 기본 비활성 · opt-in)
+
+`config.example.json` 에 설정 예시가 있는 신규 독립 모듈 5종을 `worker.py` 에 **지연 로더(`OptionalModuleProxy`)** 로 배선했습니다.
+
+| 모듈 | 기본 주기 | 하는 일 |
+| --- | --- | --- |
+| `geo_audit` | 21600s | robots.txt AI 크롤러 정책·meta·JSON-LD·llms.txt·본문 구조 감사 |
+| `winner_watch` | 600s | 경품 당첨 발표 페이지에서 '당첨·발표·선정' 글 감지 |
+| `security_scan` | 21600s | 로컬 파일에서 시크릿·위험 코드 패턴 스캔(원문 미노출) |
+| `ssl_cert_watch` | 21600s | HTTPS 인증서 만료 D-day 단계 알림·오류 경보 |
+| `release_watch` | 3600s | GitHub 저장소 새 릴리스·태그 감시(읽기 전용) |
+
+- **기본 `enabled: false`** — 꺼져 있으면 5종 모듈은 **import·인스턴스 생성·실행·네트워크 호출·예외가 모두 0회**입니다(지연 로더만 등록).
+  켜려면 `config.json` 의 `modules.<name>.enabled=true` 로 둡니다(불리언 `true` 만 활성).
+- 켠 모듈은 첫 실행(`check()`) 때 실제 모듈을 import 해 기존 `check(config, state) -> (alerts, state)` 계약 그대로 실행하고,
+  알림은 기존 `deliver_alerts`(dedupe·unchanged 억제·redactor) 경로를 그대로 탑니다.
+- 모듈별 실패 격리: 설정 오류(`ModuleError` 계열)·import 실패·`check()` 밖(알림 발송·후처리)의 예기치 못한 예외도
+  해당 모듈만 `ok: false` 로 기록하고 다른 모듈·메인 루프는 계속 돕니다. 로그·state 에 토큰·시크릿 원문은 남지 않습니다.
+- `/status` 의 `모듈:` 목록에 5종이 기존 모듈과 같은 형식(` - geo_audit: 비활성 · 21600s · 아직 실행 안 함`)으로 표시됩니다.
+- `/setkey` 등으로 env 가 바뀌면 프록시와 이미 로드된 실제 모듈의 env 사본도 함께 갱신됩니다.
+- 테스트: `test_worker_five_modules_wiring.py` (기본 비활성 무 import·무 실행·무 네트워크 · DEFAULT_CONFIG/config.example.json 정합성 ·
+  worker.py top-level import 없음(AST) · 5종 enabled 시 지연 import·실행 · 설정/import/예상 외 예외 격리 · 시크릿 비노출 · `/status` · env 동기화).
