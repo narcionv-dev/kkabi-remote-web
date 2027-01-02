@@ -4,7 +4,8 @@
 - 기본 enabled=false(미설정 포함) → 5종 import 0회 · check 0회 · 네트워크 0회 · 예외 0
 - DEFAULT_CONFIG · config.example.json 정합성(5종 enabled false · 간격 일치 · 각 모듈 로더 검증 통과)
 - worker.py AST: 5종 모듈 top-level import 없음(지연 import 계약)
-- enabled=true 각 모듈 → 첫 check 때 지연 import·실행, 요약 ok, 빈 targets 는 네트워크 0회
+- enabled=true 각 모듈 → 첫 check 때 지연 import·실행, 요약 ok · 신규 토글 대상 4종은 빈 targets 여도
+  실제 기본 대상이 자동 보완되어 실행(winner_watch 는 그대로 빈 targets → 네트워크 0회)
 - 한 모듈 오류(설정 오류 · import 실패 · 예기치 못한 예외)를 격리해 다른 모듈·메인 루프 계속
 - 시크릿·토큰 원문은 로그·state 에 남지 않는다(기존 redactor 경유)
 - /status 모듈 목록에 5종 활성/비활성 표시
@@ -25,6 +26,7 @@ import worker as worker_mod
 from modules.base import Alert, BaseModule, ModuleMetadata
 from security import HttpResponse
 from worker import OPTIN_FIVE_MODULES, OptionalModuleProxy, Worker
+import fakes
 
 HERE = Path(__file__).resolve().parent
 WORKER_PATH = HERE / "worker.py"
@@ -222,6 +224,13 @@ class EnabledExecutionTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.logs = []
+        # ssl_cert_watch 는 기본 대상 자동 보완으로 3개 호스트를 검사한다 — 테스트에서는 실제 TLS 연결 대신
+        # 가짜 인증서 로더를 쓴다(오프라인·CI 안정성).
+        import modules.ssl_cert_watch as ssl_mod
+        patcher = mock.patch.object(ssl_mod, "default_cert_loader",
+                                    lambda host, port, timeout: {"notAfter": 1_900_000_000})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _build(self, base: Path, name=None, module_cfg=None, env=None, spy=None):
         overrides = {}
@@ -238,6 +247,7 @@ class EnabledExecutionTests(unittest.TestCase):
             config, env or {}, base, state_path=base / "state.json",
             env_path=base / ".env", commands_path=base / "commands.json",
             transport=transport, now_fn=lambda: NOW, log=self.logs.append,
+            resolver=fakes.public_resolver,
         )
         return worker, transport
 
@@ -258,8 +268,23 @@ class EnabledExecutionTests(unittest.TestCase):
                 impl = worker.modules[name]._impl
                 self.assertIsNotNone(impl)
                 self.assertEqual(type(impl).__name__, class_name)
-                # 빈 targets 설정 → 네트워크 요청 0회
-                self.assertEqual(transport.requests, [])
+                # /flag 1탭 토글 대상 4종은 config.json 에 대상이 비어 있어도 실제 기본 대상으로 실행된다.
+                # winner_watch 는 그대로 빈 targets → 네트워크 요청 0회.
+                if name == "geo_audit":
+                    urls = [r["url"] for r in transport.requests]
+                    self.assertIn("https://narcionv-dev.github.io/kkabi-office/", urls)
+                    self.assertIn("https://narcion-spec.github.io/option-pro/", urls)
+                elif name == "release_watch":
+                    urls = [r["url"] for r in transport.requests]
+                    self.assertIn("https://api.github.com/repos/narcionv-dev/kkabi-remote-web/releases/latest",
+                                  urls)
+                    self.assertIn("https://api.github.com/repos/narcionv-dev/kkabi-status-widget-android/releases/latest",
+                                  urls)
+                elif name == "ssl_cert_watch":
+                    self.assertEqual(transport.requests, [])
+                    self.assertEqual(worker.state["modules"]["ssl_cert_watch"]["last_summary"]["targets"], 3)
+                else:
+                    self.assertEqual(transport.requests, [])
                 self.assertIn(f" - {name}: 활성 · ", worker.status_text())
 
     def test_enabled_module_without_valid_targets_runs_and_sets_state(self):

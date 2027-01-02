@@ -1,6 +1,6 @@
 """텔레그램 /flag 안전 플래그 테스트.
 
-- 명시적 allowlist boolean 9종만 조회/ON/OFF · 금지 키(auto_merge·allowed_repos·임의 경로) 차단
+- 명시적 allowlist boolean 13종만 조회/ON/OFF · 금지 키(auto_merge·allowed_repos·임의 경로) 차단
 - 관리자 TELEGRAM_CHAT_ID 인가 가드(비관리자 거부 · 응답 없음)
 - 원자적 쓰기(같은 폴더 .tmp → os.replace · chmod 0o600 · 다른 키 보존)
 - 감사 로그 state/flag_audit.jsonl(비밀값 없음 · 200건 FIFO 회전)
@@ -77,7 +77,7 @@ def tg_update(update_id: int, text: str, chat_id=CHAT_ID):
 
 
 class AllowlistTests(unittest.TestCase):
-    def test_allowlist_is_exact_nine_boolean_flags(self):
+    def test_allowlist_is_exact_thirteen_boolean_flags(self):
         self.assertEqual(FLAG_ALLOWLIST, {
             "junior_news.html_enabled": ("modules", "junior_news", "html_enabled"),
             "junior_news.dry_run": ("modules", "junior_news", "dry_run"),
@@ -92,8 +92,13 @@ class AllowlistTests(unittest.TestCase):
             "mini_coder.allow_status_widget": ("mini_coder", "allow_status_widget"),
             # S21 지표 위젯 ON/OFF — 기존 7종(index 0..6) 순서 보존, index 7
             "status_metrics.enabled": ("modules", "status_metrics", "enabled"),
-            # 위젯 원격 업데이트 ON/OFF — 기존 8종(index 0..7) 순서 보존, 맨 끝(index 8)
+            # 위젯 원격 업데이트 ON/OFF — 기존 8종(index 0..7) 순서 보존, index 8
             "widget_update.enabled": ("modules", "widget_update", "enabled"),
+            # 신규 모듈 4종 ON/OFF — 기존 9종(index 0..8) 순서 보존, 맨 끝(index 9..12)
+            "geo_audit.enabled": ("modules", "geo_audit", "enabled"),
+            "release_watch.enabled": ("modules", "release_watch", "enabled"),
+            "ssl_cert_watch.enabled": ("modules", "ssl_cert_watch", "enabled"),
+            "security_scan.enabled": ("modules", "security_scan", "enabled"),
         })
         self.assertEqual(set(FLAG_KEYS), set(FLAG_ALLOWLIST))
         for forbidden in ("auto_merge", "allowed_repos", "allow_hosts", "telegram",
@@ -119,9 +124,9 @@ class AllowlistTests(unittest.TestCase):
         self.assertEqual(flag_store.LIMIT_ALLOWLIST,
                          {"mini_coder.max_tasks_per_day": ("mini_coder", "max_tasks_per_day")})
         self.assertEqual(flag_store.LIMIT_VALUES, (5, 20))
-        # 한도 키는 boolean allowlist 와 별도 — 9종 FLAG_KEYS 는 그대로
+        # 한도 키는 boolean allowlist 와 별도 — 13종 FLAG_KEYS 는 그대로
         self.assertNotIn(flag_store.LIMIT_FLAG_KEY, FLAG_ALLOWLIST)
-        self.assertEqual(len(FLAG_KEYS), 9)
+        self.assertEqual(len(FLAG_KEYS), 13)
         for good, expected in (("5", 5), ("20", 20), (5, 5), (20, 20), (" 20 ", 20)):
             with self.subTest(good=good):
                 self.assertEqual(flag_store.parse_limit_word(good), expected)
@@ -379,7 +384,7 @@ class FlagWorkerTests(unittest.TestCase):
     def new_store(self):
         return FlagStore(self.config_path, self.base / "state" / "flag_audit.jsonl")
 
-    def test_list_shows_all_nine_flags(self):
+    def test_list_shows_all_thirteen_flags(self):
         w = self.build()
         for arg in ("", "list", "LIST"):
             with self.subTest(arg=arg):
@@ -393,6 +398,10 @@ class FlagWorkerTests(unittest.TestCase):
                 self.assertIn("mini_coder.allow_status_widget = off", reply)
                 self.assertIn("status_metrics.enabled = off", reply)
                 self.assertIn("widget_update.enabled = off", reply)
+                self.assertIn("geo_audit.enabled = off", reply)
+                self.assertIn("release_watch.enabled = off", reply)
+                self.assertIn("ssl_cert_watch.enabled = off", reply)
+                self.assertIn("security_scan.enabled = off", reply)
                 self.assertIn("/flag <키> on|off", reply)
 
     def test_allowed_flags_toggle_on_off_and_reflect_runtime(self):
@@ -419,8 +428,8 @@ class FlagWorkerTests(unittest.TestCase):
                 self.assertIs(flag_store.read_flag(self.read_config(), key), second_word == "on")
                 self.assertIs(flag_store.read_flag(w.config, key), second_word == "on")
         audit = self.audit()
-        self.assertEqual(len(audit), before_audit + 18)
-        self.assertEqual([a["key"] for a in audit[-2:]], [flag_store.WIDGET_UPDATE_FLAG_KEY] * 2)
+        self.assertEqual(len(audit), before_audit + 26)
+        self.assertEqual([a["key"] for a in audit[-2:]], [flag_store.SECURITY_SCAN_FLAG_KEY] * 2)
         self.assertIs(audit[-1]["old"], audit[-1]["new"] is False)
 
     def test_true_false_words_accepted(self):
@@ -453,6 +462,14 @@ class FlagWorkerTests(unittest.TestCase):
         self.assertIs(w.module_cfg("widget_update")["enabled"], True)
         self.dispatched(w, "widget_update.enabled off")
         self.assertIs(w.module_cfg("widget_update")["enabled"], False)
+        for key, name in ((flag_store.GEO_AUDIT_FLAG_KEY, "geo_audit"),
+                          (flag_store.RELEASE_WATCH_FLAG_KEY, "release_watch"),
+                          (flag_store.SSL_CERT_WATCH_FLAG_KEY, "ssl_cert_watch"),
+                          (flag_store.SECURITY_SCAN_FLAG_KEY, "security_scan")):
+            self.dispatched(w, f"{key} on")
+            self.assertIs(w.module_cfg(name)["enabled"], True)
+            self.dispatched(w, f"{key} off")
+            self.assertIs(w.module_cfg(name)["enabled"], False)
         # mini_coder.enabled 같은 다른 설정은 그대로
         self.assertIs(w.mini_coder.settings["enabled"], True)
 
@@ -462,6 +479,10 @@ class FlagWorkerTests(unittest.TestCase):
         self.dispatched(w, "mini_coder.self_improve.enabled on")
         self.dispatched(w, "status_metrics.enabled on")
         self.dispatched(w, "widget_update.enabled on")
+        self.dispatched(w, "geo_audit.enabled on")
+        self.dispatched(w, "release_watch.enabled on")
+        self.dispatched(w, "ssl_cert_watch.enabled on")
+        self.dispatched(w, "security_scan.enabled on")
         cfg2 = load_worker_config(self.config_path)
         w2 = self.build(config=cfg2)
         self.assertIs(w2.module_cfg("junior_news")["html_enabled"], True)
@@ -469,11 +490,19 @@ class FlagWorkerTests(unittest.TestCase):
         self.assertIs(w2.mini_coder.settings["enabled"], True)
         self.assertIs(w2.module_cfg("status_metrics")["enabled"], True)
         self.assertIs(w2.module_cfg("widget_update")["enabled"], True)
+        self.assertIs(w2.module_cfg("geo_audit")["enabled"], True)
+        self.assertIs(w2.module_cfg("release_watch")["enabled"], True)
+        self.assertIs(w2.module_cfg("ssl_cert_watch")["enabled"], True)
+        self.assertIs(w2.module_cfg("security_scan")["enabled"], True)
         reply = self.dispatched(w2, "")
         self.assertIn("junior_news.html_enabled = on", reply)
         self.assertIn("mini_coder.self_improve.enabled = on", reply)
         self.assertIn("status_metrics.enabled = on", reply)
         self.assertIn("widget_update.enabled = on", reply)
+        self.assertIn("geo_audit.enabled = on", reply)
+        self.assertIn("release_watch.enabled = on", reply)
+        self.assertIn("ssl_cert_watch.enabled = on", reply)
+        self.assertIn("security_scan.enabled = on", reply)
 
     def test_limit_text_command_5_20_toggle_and_runtime(self):
         w = self.build()

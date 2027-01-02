@@ -43,6 +43,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib import parse as urlparse
 
 from security import SecretRedactor, UrllibTransport, collect_env_secrets, make_safe_logger
 from storage import (
@@ -221,6 +222,94 @@ OPTIN_FIVE_MODULES: Dict[str, Tuple[str, str, int]] = {
     "release_watch": ("modules.release_watch", "ReleaseWatchModule", 3600),
 }
 
+# /flag 1탭 토글 키 → 신규 독립 모듈 이름 (winner_watch 는 토글 대상이 아니다).
+OPTIN_FLAG_MODULES: Dict[str, str] = {
+    flag_store.GEO_AUDIT_FLAG_KEY: "geo_audit",
+    flag_store.RELEASE_WATCH_FLAG_KEY: "release_watch",
+    flag_store.SSL_CERT_WATCH_FLAG_KEY: "ssl_cert_watch",
+    flag_store.SECURITY_SCAN_FLAG_KEY: "security_scan",
+}
+
+# /flag 1탭 ON 만으로 실제 대상이 없는 config.json 도 바로 동작하게 보완하는 기본값.
+GEO_AUDIT_DEFAULT_TARGETS: Tuple[Dict[str, str], ...] = (
+    {"name": "kkabi-office", "url": "https://narcionv-dev.github.io/kkabi-office/"},
+    {"name": "option-pro", "url": "https://narcion-spec.github.io/option-pro/"},
+)
+GEO_AUDIT_DEFAULT_ALLOW_HOSTS: Tuple[str, ...] = (
+    "narcionv-dev.github.io", "narcion-spec.github.io",
+)
+RELEASE_WATCH_DEFAULT_REPOS: Tuple[str, ...] = (
+    "narcionv-dev/kkabi-remote-web", "narcionv-dev/kkabi-status-widget-android",
+)
+SSL_CERT_WATCH_DEFAULT_TARGETS: Tuple[Dict[str, Any], ...] = (
+    {"name": "option-pro", "host": "narcion-spec.github.io", "port": 443},
+    {"name": "kkabi-office", "host": "narcionv-dev.github.io", "port": 443},
+    {"name": "relay-worker", "host": "kkabi-remote-web-relay-kkaba.narcionv.workers.dev",
+     "port": 443},
+)
+SSL_CERT_WATCH_PLACEHOLDER_HOST = "example.com"
+SECURITY_SCAN_DEFAULT_ROOT = "."
+
+
+def _ssl_target_host(item: Any) -> str:
+    """ssl_cert_watch targets 항목(str/dict)에서 호스트만 뽑는다 — 형식이 아니면 ""."""
+    if isinstance(item, str):
+        text = item.strip()
+        if "://" in text:
+            return (urlparse.urlsplit(text).hostname or "").strip().lower()
+        if text.count(":") == 1 and not text.startswith("["):
+            left, right = text.rsplit(":", 1)
+            if right.isdigit():
+                return left.strip().lower()
+        return text.lower()
+    if isinstance(item, dict):
+        host = str(item.get("host") or "").strip()
+        if "://" in host:
+            host = (urlparse.urlsplit(host).hostname or "").strip()
+        return host.lower()
+    return ""
+
+
+def _is_placeholder_ssl_target(item: Any) -> bool:
+    """config.example.json 자리표시자(example.com) 항목인지 — 예: {"host": "example.com"}."""
+    return _ssl_target_host(item).rstrip(".") == SSL_CERT_WATCH_PLACEHOLDER_HOST
+
+
+def apply_optin_module_defaults(name: str, config: Any) -> Dict[str, Any]:
+    """신규 모듈 4종이 `/flag` 1탭 ON 만으로 바로 동작하도록 실제 대상 기본값을 보완한다.
+
+    - 입력 config 는 변경하지 않고 복사본을 돌려준다(다른 모듈·다른 키는 그대로).
+    - 사용자가 config.json 에 직접 넣은 값(비어 있지 않은 targets·repos·root)은 덮어쓰지 않는다.
+    - 단, `ssl_cert_watch` 의 example.com 자리표시자와 `security_scan` 의 빈 root "" 는 보완한다.
+    - 토글 대상 4종이 아니면 복사본만 돌려준다(winner_watch 등 다른 모듈 영향 0).
+    """
+    cfg: Dict[str, Any] = dict(config) if isinstance(config, dict) else {}
+    if name == "geo_audit":
+        targets = cfg.get("targets")
+        if not isinstance(targets, list) or not targets:
+            cfg["targets"] = [dict(target) for target in GEO_AUDIT_DEFAULT_TARGETS]
+            allow = cfg.get("allow_hosts")
+            if not isinstance(allow, list) or not allow:
+                cfg["allow_hosts"] = list(GEO_AUDIT_DEFAULT_ALLOW_HOSTS)
+            if not isinstance(cfg.get("notify_on_initial"), bool):
+                cfg["notify_on_initial"] = False
+    elif name == "release_watch":
+        repos = cfg.get("repos")
+        if not isinstance(repos, list) or not repos:
+            cfg["repos"] = list(RELEASE_WATCH_DEFAULT_REPOS)
+            if not isinstance(cfg.get("notify_on_initial"), bool):
+                cfg["notify_on_initial"] = False
+    elif name == "ssl_cert_watch":
+        targets = cfg.get("targets")
+        if (not isinstance(targets, list) or not targets
+                or all(_is_placeholder_ssl_target(item) for item in targets)):
+            cfg["targets"] = [dict(target) for target in SSL_CERT_WATCH_DEFAULT_TARGETS]
+    elif name == "security_scan":
+        root = cfg.get("root")
+        if not isinstance(root, str) or not root.strip():
+            cfg["root"] = SECURITY_SCAN_DEFAULT_ROOT
+    return cfg
+
 
 class ConfigError(Exception):
     """워커 설정 오류."""
@@ -259,7 +348,7 @@ class OptionalModuleProxy(BaseModule):
               state: Optional[Dict[str, Any]]) -> Tuple[List[Alert], Dict[str, Any]]:
         if not self.enabled(config):
             return [], self.copy_state(state)
-        return self._load().check(config, state)
+        return self._load().check(apply_optin_module_defaults(self.name, config), state)
 
     def on_alerts_sent(self, state: Dict[str, Any], alerts: List[Alert]) -> None:
         if self._impl is not None:
@@ -1405,7 +1494,7 @@ class Worker:
         return value
 
     def _flag_values(self) -> Dict[str, Any]:
-        """1탭 플래그 버튼 라벨용 안전 플래그 9종 + 일일 한도 현재값 (미설정은 None)."""
+        """1탭 플래그 버튼 라벨용 안전 플래그 13종 + 일일 한도 현재값 (미설정은 None)."""
         values: Dict[str, Any] = {key: self._read_flag_value(key)
                                   for key in flag_store.FLAG_KEYS}
         values[flag_store.LIMIT_FLAG_KEY] = flag_store.read_limit(self.config)
@@ -1589,6 +1678,8 @@ class Worker:
             flag_module = {"giveaway_watch.enabled": "giveaway_watch",
                            flag_store.STATUS_METRICS_FLAG_KEY: "status_metrics",
                            flag_store.WIDGET_UPDATE_FLAG_KEY: "widget_update"}.get(key)
+            if key in OPTIN_FLAG_MODULES:
+                flag_module = OPTIN_FLAG_MODULES[key]
             if flag_module:
                 toggles = self.state.get("module_toggles")
                 if isinstance(toggles, dict) and flag_module in toggles:
@@ -1601,6 +1692,8 @@ class Worker:
                 return self._apply_status_metrics_runtime(value is True)
             if key == flag_store.WIDGET_UPDATE_FLAG_KEY:
                 return self._apply_widget_update_runtime(value is True)
+            if key in OPTIN_FLAG_MODULES:
+                return self._apply_optin_module_runtime(key, value is True)
             if key == "mini_coder.self_improve.enabled":
                 settings = getattr(self.mini_coder, "settings", None)
                 si = settings.get("self_improve") if isinstance(settings, dict) else None
@@ -1700,6 +1793,29 @@ class Worker:
             self.save()
             return True
         return False
+
+    def _apply_optin_module_runtime(self, key: str, enabled: bool) -> bool:
+        """신규 모듈 4종 /flag 토글 즉시 반영 — ON 이면 last_run 을 비워 다음 사이클에 바로 실행.
+
+        지연 로더(`OptionalModuleProxy`)는 `enabled_module_names()`·`due_modules()` 가 같은
+        config 를 보므로 별도 재시작 없이 다음 사이클 `check()` 때 실제 모듈을 import 해
+        보완된 기본 대상으로 실행한다. OFF 는 config 만 끄면 enabled 목록에서 빠지고
+        프록시는 import 하지 않는다.
+        """
+        name = OPTIN_FLAG_MODULES.get(key)
+        if name is None:
+            return False
+        if enabled is not True:
+            return True
+        module = self.modules.get(name)
+        if module is None:
+            return True
+        last_run = self.state.get("last_run")
+        if isinstance(last_run, dict) and name in last_run:
+            last_run.pop(name, None)
+            self.save()
+        self.log(f"[INFO] /flag {key}=on — schedule reset for immediate first run")
+        return True
 
     def _status_metrics_enabled(self) -> bool:
         """status_metrics 모듈이 지금 켜져 있는지 — /setkey relay 응답 문구용(실패는 꺼짐으로)."""
@@ -1988,7 +2104,7 @@ class Worker:
                 if name in self.modules and isinstance(value, bool)}
 
     def _restore_persisted_flag_overrides(self) -> None:
-        """flag_store(config.json) 에 저장된 `issue_queue.enabled` · `status_metrics.enabled` · `widget_update.enabled` · 관리형 저장소 허용 토글을 시작 시 되살린다.
+        """flag_store(config.json) 에 저장된 `issue_queue.enabled` · `status_metrics.enabled` · `widget_update.enabled` · 신규 모듈 4종 토글 · 관리형 저장소 허용 토글을 시작 시 되살린다.
 
         호출자가 넘긴 config 사본이 오래됐어도 재시작 후 /flag 로 고른 ON/OFF 를 유지한다.
         config.json 이 없거나 깨졌거나 값이 boolean 이 아니면 아무 것도 바꾸지 않는다.
@@ -2001,9 +2117,12 @@ class Worker:
         value = flag_store.read_flag(doc, flag_store.ISSUE_QUEUE_FLAG_KEY)
         metrics_value = flag_store.read_flag(doc, flag_store.STATUS_METRICS_FLAG_KEY)
         widget_value = flag_store.read_flag(doc, flag_store.WIDGET_UPDATE_FLAG_KEY)
+        optin_values = {key: flag_store.read_flag(doc, key)
+                        for key in flag_store.OPTIN_MODULE_FLAG_KEYS}
         repo_values = {key: flag_store.read_flag(doc, key) for key in flag_store.MANAGED_REPO_FLAGS}
         if (not isinstance(value, bool) and not isinstance(metrics_value, bool)
                 and not isinstance(widget_value, bool)
+                and not any(isinstance(v, bool) for v in optin_values.values())
                 and not any(isinstance(v, bool) for v in repo_values.values())):
             return
         base = copy.deepcopy(self._base_config)
@@ -2016,6 +2135,11 @@ class Worker:
         if isinstance(widget_value, bool):
             for path_tuple in flag_store.resolve_update_paths(base, flag_store.WIDGET_UPDATE_FLAG_KEY):
                 flag_store.set_path_value(base, path_tuple, widget_value)
+        for key, optin_value in optin_values.items():
+            if not isinstance(optin_value, bool):
+                continue
+            for path_tuple in flag_store.resolve_update_paths(base, key):
+                flag_store.set_path_value(base, path_tuple, optin_value)
         for key, repo_value in repo_values.items():
             if not isinstance(repo_value, bool):
                 continue
