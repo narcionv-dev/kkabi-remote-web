@@ -15,6 +15,8 @@
   시간대별 문구를 15분(900초)마다 Worker POST /metrics 로 덮어쓰기 push.
 - 선택적 위젯 원격 업데이트 (modules/widget_update.py, 기본 비활성) — Worker
   GET /widget/update-apply/next 를 60초마다 폴링해 대기 요청이 있을 때만 self_update apply 경로를 호출.
+- 선택적 신규 모듈 5종 (geo_audit · winner_watch · security_scan · ssl_cert_watch · release_watch, 기본 비활성) —
+  config.modules.<name>.enabled=true 인 모듈만 첫 실행 때 지연 import 한다(꺼져 있으면 import·실행·네트워크 0회).
 - 선택적 원격 스위치 (기본 비활성, remote_config.py) — 공개 remote-config.json 의 허용 키만 반영.
 - 선택적 AI 브리지 경로: `ask_llm` / `handoff` (기본 비활성 — LLM_API_KEY·HANDOFF_ENABLED 설정 시에만).
 - 상태는 state.json 에 atomic write. `WORKER_TRIGGER_ENABLED=false` 는 건드리지 않는다
@@ -31,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import importlib
 import json
 import os
 import re
@@ -53,7 +56,7 @@ import llm_client
 import remote_config
 import setkey
 import telegram_bot
-from modules.base import Alert, ModuleError
+from modules.base import Alert, BaseModule, ModuleError, ModuleMetadata
 from modules import flag_store
 from modules.build_pipeline import BuildPipeline, BuildRequest
 from modules.ddalkak_watcher import DdalkakWatcherModule
@@ -132,6 +135,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "request_timeout_seconds": 10,
             "allow_hosts": ["workers.dev"],
         },
+        # 신규 독립 모듈 5종 — 기본 비활성(opt-in). enabled=true 인 모듈만 첫 실행 때 지연 import 한다.
+        "geo_audit": {"enabled": False, "interval_seconds": 21600},
+        "winner_watch": {"enabled": False, "interval_seconds": 600},
+        "security_scan": {"enabled": False, "interval_seconds": 21600},
+        "ssl_cert_watch": {"enabled": False, "interval_seconds": 21600},
+        "release_watch": {"enabled": False, "interval_seconds": 3600},
     },
     "security": {"allow_hosts": ["narcion-spec.github.io", "narcionv-dev.github.io", "ddalkak.work"]},
     "commands": {"enabled": True, "commands_file": "commands.json"},
@@ -201,9 +210,71 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
 }
 
+# 신규 독립 모듈 5종 — name -> (모듈 경로, 클래스 이름, 기본 주기초).
+# 기본 비활성(opt-in): config.modules.<name>.enabled 가 True 일 때만 첫 check() 에서 지연 import 한다.
+# 꺼져 있으면 import·실행·네트워크 호출·예외가 모두 0회다(기존 S21 동작 영향 0).
+OPTIN_FIVE_MODULES: Dict[str, Tuple[str, str, int]] = {
+    "geo_audit": ("modules.geo_audit", "GeoAuditModule", 21600),
+    "winner_watch": ("modules.winner_watch", "WinnerWatchModule", 600),
+    "security_scan": ("modules.security_scan", "SecurityScanModule", 21600),
+    "ssl_cert_watch": ("modules.ssl_cert_watch", "SslCertWatchModule", 21600),
+    "release_watch": ("modules.release_watch", "ReleaseWatchModule", 3600),
+}
+
 
 class ConfigError(Exception):
     """워커 설정 오류."""
+
+
+class OptionalModuleProxy(BaseModule):
+    """기본 비활성(opt-in) 신규 모듈 5종용 지연 로더.
+
+    - 꺼져 있으면(enabled=false, 기본) import·인스턴스 생성·네트워크 호출을 전혀 하지 않는다.
+    - 켜져 있을 때만 첫 check() 에서 실제 모듈을 import 해 위임한다.
+    - import/초기화 실패는 ModuleError 로 바꿔 한 모듈 오류가 워커·다른 모듈을 멈추지 않게 한다.
+    """
+
+    def __init__(self, module_path: str, class_name: str, metadata: ModuleMetadata,
+                 env: Optional[Dict[str, Any]] = None, **kwargs: Any) -> None:
+        super().__init__(env, **kwargs)
+        self.metadata = metadata
+        self._module_path = module_path
+        self._class_name = class_name
+        self._impl: Optional[BaseModule] = None
+
+    def _load(self) -> BaseModule:
+        if self._impl is not None:
+            return self._impl
+        try:
+            imported = importlib.import_module(self._module_path)
+            module_cls = getattr(imported, self._class_name)
+            impl = module_cls(self.env, transport=self.transport, now_fn=self.now_fn,
+                              log=self.log, resolver=self.resolver)
+        except Exception as exc:
+            raise ModuleError(f"optional module load failed: {self.name}: {type(exc).__name__}") from None
+        self._impl = impl
+        return impl
+
+    def check(self, config: Optional[Dict[str, Any]],
+              state: Optional[Dict[str, Any]]) -> Tuple[List[Alert], Dict[str, Any]]:
+        if not self.enabled(config):
+            return [], self.copy_state(state)
+        return self._load().check(config, state)
+
+    def on_alerts_sent(self, state: Dict[str, Any], alerts: List[Alert]) -> None:
+        if self._impl is not None:
+            self._impl.on_alerts_sent(state, alerts)
+
+    def digest(self, config: Optional[Dict[str, Any]]) -> List[str]:
+        if self._impl is None or not self.enabled(config):
+            return []
+        return self._impl.digest(config)
+
+    def sync_env(self, env: Dict[str, Any]) -> None:
+        """/setkey 등 env 변경 직후 env 사본을 최신값으로 맞춘다(로드 전/후 모두)."""
+        self.env = dict(env)
+        if self._impl is not None:
+            self._impl.env = dict(env)
 
 
 def default_worker_state() -> Dict[str, Any]:
@@ -435,7 +506,7 @@ class Worker:
     def _build_modules(self) -> Dict[str, Any]:
         common = dict(transport=self.transport, now_fn=self.now_fn, log=self.log,
                       resolver=self.resolver)
-        return {
+        modules: Dict[str, Any] = {
             "github_watcher": GitHubWatcherModule(self.env, **common),
             "ddalkak_watcher": DdalkakWatcherModule(self.env, **common),
             "giveaway_watch": GiveawayWatchModule(self.env, **common),
@@ -466,6 +537,15 @@ class Worker:
                 self.env, apply_fn=self._apply_widget_update, **common,
             ),
         }
+        # 신규 독립 모듈 5종(기본 비활성 · opt-in) — 지연 로더만 등록하고 꺼져 있으면 import 하지 않는다.
+        for name, (module_path, class_name, interval) in OPTIN_FIVE_MODULES.items():
+            metadata = ModuleMetadata(
+                name=name, title=name, default_interval_seconds=interval,
+                enabled_by_default=False,
+            )
+            modules[name] = OptionalModuleProxy(module_path, class_name, metadata,
+                                                self.env, **common)
+        return modules
 
     def _send_junior_news(self, chat_id: str, text: str) -> bool:
         """주니어 오늘 신문 07:30 발송 — 지정 chat_id 로 기존 telegram_bot sendMessage 를 호출한다."""
@@ -557,6 +637,12 @@ class Worker:
         widget_module = modules.get("widget_update") if isinstance(modules, dict) else None
         if widget_module is not None:
             widget_module.env = dict(self.env)
+        # 신규 선택 모듈 5종(지연 로더 + 이미 로드된 실제 모듈)도 최신 env 사본으로 맞춘다.
+        for name in OPTIN_FIVE_MODULES:
+            optin_module = modules.get(name) if isinstance(modules, dict) else None
+            sync_env = getattr(optin_module, "sync_env", None)
+            if callable(sync_env):
+                sync_env(self.env)
 
     def _save_memo_env(self, updates: Dict[str, str]) -> None:
         """카카오 메모 토큰 자동 갱신 결과를 메모리와 `.env`(0600)에 반영한다(재시작 불필요).
@@ -2088,7 +2174,17 @@ class Worker:
                     self.log(f"[ERROR] issue_queue: {type(exc).__name__}: {reason}")
                     self._record_error("issue_queue")
             for name in self.due_modules(now_ts):
-                result = self.run_module(name)
+                try:
+                    result = self.run_module(name)
+                except Exception as exc:
+                    # 모듈 하나의 예기치 못한 오류(알림 발송·후처리 포함)가 다른 모듈·메인 루프를 멈추지 않는다.
+                    reason = self.redactor.redact(str(exc))[:200]
+                    self.log(f"[ERROR] module {name}: {type(exc).__name__}: {reason}")
+                    self._record_error(name)
+                    self.state.setdefault("last_run", {})[name] = now_ts
+                    self.save()
+                    result = {"module": name, "ok": False, "error": type(exc).__name__,
+                              "alerts": 0, "delivered": 0}
                 summary["modules"][name] = result
 
         try:
